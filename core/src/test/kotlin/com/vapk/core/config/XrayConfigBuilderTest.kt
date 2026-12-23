@@ -89,15 +89,21 @@ class XrayConfigBuilderTest {
         assertEquals("/ws", stream.getJSONObject("wsSettings").getString("path"))
         assertEquals("edge.example.com", stream.getJSONObject("tlsSettings").getString("serverName"))
 
+        assertEquals("104.19.39.165", vless.getJSONObject("settings").getString("address"))
+        assertEquals(2083, vless.getJSONObject("settings").getInt("port"))
+        assertEquals("none", vless.getJSONObject("settings").getString("encryption"))
+
         val reality = outbounds.getJSONObject(1)
         val realityStream = reality.getJSONObject("streamSettings")
         assertEquals("reality", realityStream.getString("security"))
         assertEquals("PUBLICKEY", realityStream.getJSONObject("realitySettings").getString("publicKey"))
-        assertEquals("xtls-rprx-vision", reality.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0).getJSONArray("users").getJSONObject(0).getString("flow"))
+        assertEquals("xtls-rprx-vision", reality.getJSONObject("settings").getString("flow"))
+        assertEquals("22222222-2222-2222-2222-222222222222", reality.getJSONObject("settings").getString("id"))
 
         val ss = outbounds.getJSONObject(2)
-        assertEquals("ss", ss.getString("protocol"))
-        assertEquals("aes-256-gcm", ss.getJSONObject("settings").getJSONArray("servers").getJSONObject(0).getString("method"))
+        assertEquals("shadowsocks", ss.getString("protocol"))
+        assertEquals("aes-256-gcm", ss.getJSONObject("settings").getString("method"))
+        assertEquals("104.225.238.178", ss.getJSONObject("settings").getString("address"))
 
         val api = root.getJSONObject("api")
         assertEquals("127.0.0.1:10815", api.getString("listen"))

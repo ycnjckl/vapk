@@ -201,17 +201,14 @@ class XrayConfigBuilder {
 
     private fun JsonObj.vlessOutbound(node: ProxyNode, warnings: MutableList<String>) {
         str("protocol", "vless")
+        // Xray-core v26.12+ removed the legacy "vnext/users" nesting in favour of flat settings.
         obj("settings") {
-            objArray("vnext", listOf {
-                str("address", node.server)
-                num("port", node.port)
-                objArray("users", listOf {
-                    str("id", node.uuid.orEmpty())
-                    str("encryption", "none")
-                    val flow = node.flow?.takeIf { it.isNotBlank() }
-                    if (flow != null) str("flow", flow)
-                })
-            })
+            str("address", node.server)
+            num("port", node.port)
+            str("id", node.uuid.orEmpty())
+            str("encryption", "none")
+            val flow = node.flow?.takeIf { it.isNotBlank() }
+            if (flow != null) str("flow", flow)
         }
         val reality = !node.realityPublicKey.isNullOrBlank()
         val network = node.network?.lowercase()?.takeIf { it.isNotBlank() } ?: "tcp"
@@ -255,14 +252,13 @@ class XrayConfigBuilder {
     }
 
     private fun JsonObj.shadowsocksOutbound(node: ProxyNode) {
-        str("protocol", "ss")
+        str("protocol", "shadowsocks")
+        // Xray-core v26.12+ also uses flat outbound settings for Shadowsocks.
         obj("settings") {
-            objArray("servers", listOf {
-                str("address", node.server)
-                num("port", node.port)
-                str("method", node.cipher.orEmpty())
-                str("password", node.password.orEmpty())
-            })
+            str("address", node.server)
+            num("port", node.port)
+            str("method", node.cipher.orEmpty())
+            str("password", node.password.orEmpty())
         }
     }
 

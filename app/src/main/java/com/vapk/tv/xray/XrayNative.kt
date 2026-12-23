@@ -2,6 +2,7 @@ package com.vapk.tv.xray
 
 import android.content.Context
 import android.provider.Settings
+import android.util.Log
 import go.Seq
 import libv2ray.Libv2ray
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,6 +26,10 @@ object XrayNative {
 
     fun version(): String = runCatching { Libv2ray.checkVersionX() }.getOrDefault("unknown")
 
-    fun measureOutboundDelay(configJson: String, url: String): Long =
-        runCatching { Libv2ray.measureOutboundDelay(configJson, url) }.getOrDefault(-1L)
+    fun measureOutboundDelay(configJson: String, url: String): Long = try {
+        Libv2ray.measureOutboundDelay(configJson, url)
+    } catch (e: Throwable) {
+        Log.e("VapkXray", "measureOutboundDelay failed: ${e.message}", e)
+        -1L
+    }
 }

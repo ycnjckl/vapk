@@ -1,0 +1,17 @@
+# Local build / IDE
+.gradle/
+local.properties
+*.iml
+.idea/
+build/
+**/build/
+captures/
+*.apk
+*.aab
+*.keystore
+*.jks
+# Reference / temporary assets
+/ref/
+/tmp/
+# OS
+.DS_Store

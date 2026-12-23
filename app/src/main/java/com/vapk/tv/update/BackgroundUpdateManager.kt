@@ -6,7 +6,11 @@ import com.vapk.core.model.NodeScore
 import com.vapk.core.model.ScoringConfig
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.scoring.NodeSelector
+import com.vapk.core.scoring.ProbeRound
 import com.vapk.core.scoring.ScoringEngine
+import com.vapk.core.scoring.StabilityEvaluator
+import com.vapk.core.scoring.StabilityPlanner
+import com.vapk.core.scoring.StabilityResult
 import com.vapk.core.subscription.QuotaGuard
 import com.vapk.core.subscription.SubscriptionRefreshService
 import com.vapk.tv.data.AppRepository
@@ -41,6 +45,10 @@ data class RefreshOutcome(
  * active VPN service. Testing is bounded by a small worker pool and quota guards.
  */
 object BackgroundUpdateManager {
+    private const val STABILITY_TOP_N = 3
+    private const val STABILITY_EXTRA_ROUNDS = 2
+    private const val STARTUP_REFRESH_MIN_INTERVAL_MS = 30 * 60 * 1000L
+
     private val single = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "vapk-update").apply { isDaemon = true }
     }
@@ -72,6 +80,17 @@ object BackgroundUpdateManager {
             VapkRuntime.setUpdateState(false, if (outcome.error == null) outcome.message else "更新失败: ${outcome.error}")
             onDone(outcome)
         }
+    }
+
+    /**
+     * Called after VpnService has established the fast startup path. Runs a background refresh
+     * and stability test when the cached snapshot is stale (or never tested).
+     */
+    fun onServiceConnected(subscriptionId: String) {
+        val last = AppRepository.getLastUpdate(subscriptionId) ?: 0L
+        val now = System.currentTimeMillis()
+        if (last > 0L && now - last < STARTUP_REFRESH_MIN_INTERVAL_MS) return
+        refresh(VapkRuntime.context(), subscriptionId)
     }
 
     fun updateRules(context: Context, onDone: (RuleUpdateResult) -> Unit = {}) {
@@ -107,7 +126,9 @@ object BackgroundUpdateManager {
 
         val pool = result.pool
         // Native probe performs two HTTP attempts for each URL, so account for both download passes.
-        val plannedBytes = pool.nodes.size.toLong() * prefs.speedTestBytes.toLong() * 2L
+        // Extra budget covers stability re-test rounds for the active node and top candidates.
+        val plannedBytes = (pool.nodes.size.toLong() + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
+            prefs.speedTestBytes.toLong() * 2L
         val usedBytesToday = AppRepository.getTestBytesUsedToday(subscriptionId)
         val canTest = QuotaGuard.canRunSpeedTest(config, usedBytesToday = usedBytesToday, plannedBytes = plannedBytes)
         if (!canTest) {
@@ -151,6 +172,36 @@ object BackgroundUpdateManager {
         val consumedBytes = results.size.toLong() * prefs.speedTestBytes.toLong() * 2L
         AppRepository.addTestBytesUsedToday(subscriptionId, consumedBytes)
 
+        val activeSubId = AppRepository.getActiveSubscriptionId()
+        val isActiveSubscription = activeSubId == null || activeSubId == subscriptionId
+        val runtimeActiveKey = if (isActiveSubscription) VapkRuntime.state().activeNodeKey else null
+        val initialSelectedKey = AppRepository.getManualNodeKey(subscriptionId)
+        val stabilityTargets = StabilityPlanner.selectForStability(
+            scores = results.map { it.node.uniqueKey() to it.score },
+            currentKey = runtimeActiveKey ?: initialSelectedKey,
+            topN = STABILITY_TOP_N,
+        )
+        val stabilityResults = LinkedHashMap<String, StabilityResult>()
+        var extraConsumedBytes = 0L
+        for ((index, key) in stabilityTargets.withIndex()) {
+            val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
+            val rounds = ArrayList<ProbeRound>()
+            val first = results.firstOrNull { it.node.uniqueKey() == key }
+            if (first != null) {
+                rounds.add(ProbeRound(first.metrics.latencyMs, first.metrics.speedMbps, first.score.eligible))
+            }
+            repeat(STABILITY_EXTRA_ROUNDS) { round ->
+                VapkRuntime.setUpdateState(true, "稳定性复测 ${index + 1}/${stabilityTargets.size} 第 ${round + 1} 轮...")
+                val r = runCatching { NodeProbe.probe(node, prefs) }.getOrNull()
+                if (r != null) {
+                    rounds.add(ProbeRound(r.metrics.latencyMs, r.metrics.speedMbps, r.score.eligible))
+                    extraConsumedBytes += prefs.speedTestBytes.toLong() * 2L
+                }
+            }
+            stabilityResults[key] = StabilityEvaluator.evaluate(rounds)
+        }
+        if (extraConsumedBytes > 0) AppRepository.addTestBytesUsedToday(subscriptionId, extraConsumedBytes)
+
         val sortedResults = results.sortedWith(
             compareByDescending<NodeProbe.Result> { it.score.eligible }
                 .thenByDescending { it.score.score }
@@ -158,8 +209,9 @@ object BackgroundUpdateManager {
                 .thenBy { it.score.latencyMs }
         )
         val stored = sortedResults.map { r ->
+            val key = r.node.uniqueKey()
             StoredScore(
-                nodeKey = r.node.uniqueKey(),
+                nodeKey = key,
                 nodeName = r.node.name,
                 speedMbps = r.score.speedMbps,
                 latencyMs = r.score.latencyMs,
@@ -171,32 +223,43 @@ object BackgroundUpdateManager {
                 eligible = r.score.eligible,
                 reason = r.score.reason,
                 timestamp = System.currentTimeMillis(),
+                stable = stabilityResults[key]?.stable == true,
             )
         }
         AppRepository.saveScores(subscriptionId, stored)
 
-        val activeSubId = AppRepository.getActiveSubscriptionId()
-        val isActiveSubscription = activeSubId == null || activeSubId == subscriptionId
-        var best = sortedResults.firstOrNull { it.score.eligible }
-        var selectedKey = AppRepository.getManualNodeKey(subscriptionId)
+        val bestStable = sortedResults.firstOrNull {
+            it.score.eligible && stabilityResults[it.node.uniqueKey()]?.stable == true
+        }
+        // If no stable candidate exists yet, only use the best eligible node for first-time
+        // connection; automatic switching still requires candidate stability below.
+        var best = bestStable ?: sortedResults.firstOrNull { it.score.eligible }
+        var selectedKey = initialSelectedKey
         var switchedMessage = ""
 
         if (isActiveSubscription) {
-            val currentKey = VapkRuntime.state().activeNodeKey ?: selectedKey
+            val currentKey = runtimeActiveKey ?: selectedKey
             val currentResult = results.firstOrNull { it.node.uniqueKey() == currentKey }
             val currentScore = currentResult?.score
             val currentHealthy = currentResult != null && currentResult.score.eligible
+            val currentStable = currentKey?.let { stabilityResults[it]?.stable } ?: false
             if (best != null) {
                 if (prefs.autoSelect) {
-                    val decision = NodeSelector.decide(
+                    val candidateStable = stabilityResults[best.node.uniqueKey()]?.stable == true
+                    val decision = NodeSelector.decideWithStability(
                         current = currentScore,
                         candidate = best.score,
                         currentHealthy = currentHealthy,
+                        currentStable = currentStable,
+                        candidateStable = candidateStable,
                         config = ScoringConfig(),
                     )
                     if (currentKey == null || decision.switchToCandidate) {
                         selectedKey = best.node.uniqueKey()
                         AppRepository.setManualNodeKey(subscriptionId, selectedKey)
+                        if (currentKey == null || candidateStable) {
+                            AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
+                        }
                         if (VapkRuntime.state().connected && VapkRuntime.state().subscriptionId == subscriptionId) {
                             val key = selectedKey!!
                             var ok = VapkVpnService.switchNode(key)
@@ -211,6 +274,9 @@ object BackgroundUpdateManager {
                         }
                     } else {
                         selectedKey = currentKey
+                        if (currentHealthy && currentStable) {
+                            AppRepository.setLastGoodNodeKey(subscriptionId, currentKey)
+                        }
                     }
                 } else if (selectedKey == null) {
                     selectedKey = best.node.uniqueKey()
@@ -220,6 +286,9 @@ object BackgroundUpdateManager {
         } else if (selectedKey == null && best != null) {
             selectedKey = best.node.uniqueKey()
             AppRepository.setManualNodeKey(subscriptionId, selectedKey)
+            if (stabilityResults[selectedKey]?.stable == true) {
+                AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
+            }
         }
 
         val selectedStored = stored.firstOrNull { it.nodeKey == selectedKey }

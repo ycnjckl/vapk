@@ -37,6 +37,20 @@ app (Android TV)
   - `api.listen=127.0.0.1:10815` 与 `routing.balancers[active]`。
 - 初始节点和后续热切换通过 `RoutingService.OverrideBalancerTarget` 完成，客户端实现了一个最小的原始 protobuf gRPC 调用，避免引入 Xray proto 生成代码。
 
+## 2.5 TV 冷启动与后台稳定性模型
+
+- 冷启动：
+  - `StartupPlanner` 从缓存选择 `lastGoodNode` / 最高优先级可用节点，并生成快速回退顺序；
+  - 连接服务只使用缓存，不阻塞等待全量测速。
+- 后台：
+  - 连接后触发 `BackgroundUpdateManager`；
+  - 节点先测延迟，再测真实下载速度，靠前节点做多采样稳定性复测；
+  - `StabilityEvaluator` 计算成功率、延迟波动、吞吐波动和稳定性等级；
+  - `NodeSelector` 只允许稳定且明显更优的节点替换当前节点；
+  - 成功切换后更新 `lastGoodNode` 缓存。
+
+详细规范见 `docs/TV_STARTUP_AND_STABILITY.md`。
+
 ## 3. 后台更新与切换
 
 1. 用户在连接期间触发刷新/定时刷新；

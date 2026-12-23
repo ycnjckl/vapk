@@ -135,5 +135,35 @@ object NodeSelector {
         }
     }
 
+    /**
+     * TV background switch rule: the candidate must be proven stable by multi-round probing,
+     * and the active node is replaced immediately when it is unhealthy or unstable.
+     */
+    fun decideWithStability(
+        current: NodeScore?,
+        candidate: NodeScore,
+        currentHealthy: Boolean,
+        currentStable: Boolean,
+        candidateStable: Boolean,
+        config: ScoringConfig = ScoringConfig(),
+    ): SelectionDecision {
+        if (!candidate.eligible) {
+            return SelectionDecision(false, "candidate ineligible: ${candidate.reason}")
+        }
+        if (!candidateStable) {
+            return SelectionDecision(false, "candidate not proven stable")
+        }
+        if (current == null) {
+            return SelectionDecision(true, "no active node and candidate is stable")
+        }
+        if (!currentHealthy || !current.eligible) {
+            return SelectionDecision(true, "active node unhealthy; switching to stable candidate")
+        }
+        if (!currentStable) {
+            return SelectionDecision(true, "active node unstable; switching to stable candidate")
+        }
+        return decide(current, candidate, currentHealthy = true, config = config)
+    }
+
     private fun fmt(value: Double): String = String.format(java.util.Locale.US, "%.2f", value)
 }

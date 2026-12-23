@@ -16,9 +16,13 @@ import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.rules.GfwListParser
+import com.vapk.core.startup.CachedNodeEntry
+import com.vapk.core.startup.StartupPlanner
 import com.vapk.tv.R
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.ui.MainActivity
+import com.vapk.tv.update.BackgroundUpdateManager
+import com.vapk.tv.xray.ActivePathChecker
 import com.vapk.tv.xray.XrayApiClient
 import com.vapk.tv.xray.XrayAssets
 import com.vapk.tv.xray.XrayConfigBuilderHolder
@@ -34,11 +38,11 @@ class VapkVpnService : VpnService() {
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-service").apply { isDaemon = true }
     }
-    private var activeTagsByKey: Map<String, String> = emptyMap()
-    private var activeNodeKey: String? = null
-    private var activeTag: String? = null
-    private var activeSubscriptionId: String? = null
-    private var activePool: CandidatePool? = null
+    @Volatile private var activeTagsByKey: Map<String, String> = emptyMap()
+    @Volatile private var activeNodeKey: String? = null
+    @Volatile private var activeTag: String? = null
+    @Volatile private var activeSubscriptionId: String? = null
+    @Volatile private var activePool: CandidatePool? = null
     private var activeBuildResult: XrayBuildResult? = null
     @Volatile private var stopping = false
 
@@ -96,11 +100,25 @@ class VapkVpnService : VpnService() {
             if (pool.nodes.isEmpty()) error("订阅中没有可用节点")
             val scores = AppRepository.loadScores(sub.id)
             val scoreByKey = scores.associateBy { it.nodeKey }
-
-            val selectedKey = AppRepository.getManualNodeKey(sub.id)
-                ?.takeIf { key -> pool.nodes.any { it.uniqueKey() == key } }
-                ?: scores.filter { it.eligible }.maxByOrNull { it.score }?.nodeKey
-                ?: pool.nodes.first().uniqueKey()
+            val cachedHistory = scores.map { s ->
+                CachedNodeEntry(
+                    nodeKey = s.nodeKey,
+                    nodeName = s.nodeName,
+                    eligible = s.eligible,
+                    stable = s.stable,
+                    score = s.score,
+                    speedMbps = s.speedMbps,
+                    latencyMs = if (s.latencyMs > 0) s.latencyMs else Long.MAX_VALUE,
+                    lastSuccessAt = s.timestamp,
+                )
+            }
+            val startupPlan = StartupPlanner.plan(
+                nodes = pool.nodes,
+                history = cachedHistory,
+                lastGoodKey = AppRepository.getLastGoodNodeKey(sub.id),
+                manualKey = AppRepository.getManualNodeKey(sub.id),
+            )
+            val selectedKey = startupPlan.primaryKey ?: pool.nodes.first().uniqueKey()
 
             val build = buildConfig(sub, pool, selectedKey)
 
@@ -155,6 +173,7 @@ class VapkVpnService : VpnService() {
                 )
             }
             updateNotification("已连接 · ${activeNode?.name ?: ""}")
+            startStartupHealthTask(sub.id, pool, selectedKey, startupPlan, activeNode?.name ?: "")
         } catch (e: Throwable) {
             releaseCore()
             val msg = e.message ?: e.javaClass.simpleName
@@ -169,6 +188,61 @@ class VapkVpnService : VpnService() {
             stopForegroundCompat()
             stopSelf()
         }
+    }
+
+    private fun startStartupHealthTask(
+        subscriptionId: String,
+        pool: CandidatePool,
+        selectedKey: String,
+        plan: com.vapk.core.startup.StartupPlan,
+        selectedName: String,
+    ) {
+        Thread(Runnable {
+            var healthy = ActivePathChecker.check(3000)
+            var effectiveKey = selectedKey
+            if (healthy) {
+                AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
+            } else {
+                val tried = LinkedHashSet<String>()
+                tried.add(selectedKey)
+                var attempts = 0
+                while (!healthy && attempts < 3 && isConnected()) {
+                    val next = StartupPlanner.nextFallback(plan, tried)
+                    if (next == null) break
+                    tried.add(next)
+                    attempts++
+                    val tag = activeTagsByKey[next] ?: continue
+                    VapkRuntime.setUpdateState(true, "缓存节点不可用，快速回退中...")
+                    val switched = switchToNodeKey(next)
+                    if (switched) {
+                        Thread.sleep(300)
+                        if (ActivePathChecker.check(3000)) {
+                            healthy = true
+                            effectiveKey = next
+                            AppRepository.setLastGoodNodeKey(subscriptionId, next)
+                            AppRepository.setManualNodeKey(subscriptionId, next)
+                        }
+                    }
+                }
+                if (healthy) {
+                    VapkRuntime.setUpdateState(false, "已快速回退到可用节点")
+                } else {
+                    VapkRuntime.setError("缓存节点暂不可用，正在后台重新测试")
+                }
+            }
+            if (healthy) {
+                val node = pool.nodes.firstOrNull { it.uniqueKey() == effectiveKey }
+                VapkRuntime.update {
+                    it.copy(
+                        activeNodeKey = effectiveKey,
+                        activeNodeName = node?.name ?: selectedName,
+                        lastError = null,
+                    )
+                }
+            }
+            // After the fast path is established (or failed), start background refresh/stability tests.
+            BackgroundUpdateManager.onServiceConnected(subscriptionId)
+        }, "vapk-startup-health").start()
     }
 
     private fun buildConfig(sub: SubscriptionConfig, pool: CandidatePool, selectedKey: String): XrayBuildResult {

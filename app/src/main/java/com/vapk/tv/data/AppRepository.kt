@@ -41,6 +41,7 @@ data class StoredScore(
     val eligible: Boolean,
     val reason: String,
     val timestamp: Long,
+    val stable: Boolean = false,
 )
 
 object AppRepository {
@@ -53,6 +54,7 @@ object AppRepository {
     private const val KEY_MANUAL_NODE_PREFIX = "manual_node_"
     private const val KEY_RULE_UPDATED = "rule_updated_at"
     private const val KEY_LAST_UPDATE_PREFIX = "last_update_"
+    private const val KEY_LAST_GOOD_PREFIX = "last_good_"
 
     private lateinit var appContext: Context
     private lateinit var prefs: android.content.SharedPreferences
@@ -139,6 +141,7 @@ object AppRepository {
             .remove(KEY_SCORES_PREFIX + id)
             .remove(KEY_MANUAL_NODE_PREFIX + id)
             .remove(KEY_LAST_UPDATE_PREFIX + id)
+            .remove(KEY_LAST_GOOD_PREFIX + id)
             .apply()
         File(appContext.filesDir, "pool_$id.json").delete()
         if (getActiveSubscriptionId() == id) setActiveSubscriptionId(loadSubscriptions().firstOrNull { it.enabled }?.id ?: loadSubscriptions().firstOrNull()?.id)
@@ -213,6 +216,7 @@ object AppRepository {
                     eligible = o.optBoolean("eligible", false),
                     reason = o.optString("reason"),
                     timestamp = o.optLong("timestamp", 0),
+                    stable = o.optBoolean("stable", false),
                 )
             }
         } catch (_: Exception) {
@@ -236,7 +240,8 @@ object AppRepository {
                 .put("latencyGrade", s.latencyGrade)
                 .put("eligible", s.eligible)
                 .put("reason", s.reason)
-                .put("timestamp", s.timestamp))
+                .put("timestamp", s.timestamp)
+                .put("stable", s.stable))
         }
         prefs.edit().putString(KEY_SCORES_PREFIX + subscriptionId, arr.toString()).apply()
     }
@@ -249,6 +254,18 @@ object AppRepository {
         prefs.edit().apply {
             if (key == null) remove(KEY_MANUAL_NODE_PREFIX + subscriptionId)
             else putString(KEY_MANUAL_NODE_PREFIX + subscriptionId, key)
+        }.apply()
+    }
+
+    @Synchronized
+    fun getLastGoodNodeKey(subscriptionId: String): String? =
+        prefs.getString(KEY_LAST_GOOD_PREFIX + subscriptionId, null)
+
+    @Synchronized
+    fun setLastGoodNodeKey(subscriptionId: String, key: String?) {
+        prefs.edit().apply {
+            if (key == null) remove(KEY_LAST_GOOD_PREFIX + subscriptionId)
+            else putString(KEY_LAST_GOOD_PREFIX + subscriptionId, key)
         }.apply()
     }
 

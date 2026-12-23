@@ -1,0 +1,102 @@
+package com.vapk.core.startup
+
+import com.vapk.core.model.ProxyNode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StartupPlannerTest {
+    private fun node(name: String, port: Int = 443) = ProxyNode(
+        name = name,
+        type = "vless",
+        server = "$name.example.com",
+        port = port,
+        uuid = "11111111-1111-1111-1111-111111111111",
+        tls = true,
+        network = "ws",
+        wsPath = "/",
+    )
+
+    @Test
+    fun lastGoodNodeIsPreferredImmediatelyOnColdStart() {
+        val a = node("a")
+        val b = node("b")
+        val c = node("c")
+        val history = listOf(
+            CachedNodeEntry(a.uniqueKey(), "a", eligible = true, stable = true, score = 60.0),
+            CachedNodeEntry(b.uniqueKey(), "b", eligible = true, stable = true, score = 95.0),
+            CachedNodeEntry(c.uniqueKey(), "c", eligible = false, score = 0.0),
+        )
+        val plan = StartupPlanner.plan(
+            nodes = listOf(a, b, c),
+            history = history,
+            lastGoodKey = a.uniqueKey(),
+        )
+        assertEquals(a.uniqueKey(), plan.primaryKey)
+        assertTrue(plan.reason.contains("last good"))
+        assertEquals(listOf(b.uniqueKey(), c.uniqueKey()), plan.fallbackKeys)
+    }
+
+    @Test
+    fun manualLockOverridesLastGoodAndScore() {
+        val a = node("a")
+        val b = node("b")
+        val history = listOf(
+            CachedNodeEntry(a.uniqueKey(), score = 10.0, eligible = true),
+            CachedNodeEntry(b.uniqueKey(), score = 99.0, eligible = true, stable = true),
+        )
+        val plan = StartupPlanner.plan(
+            nodes = listOf(a, b),
+            history = history,
+            lastGoodKey = b.uniqueKey(),
+            manualKey = a.uniqueKey(),
+        )
+        assertEquals(a.uniqueKey(), plan.primaryKey)
+        assertTrue(plan.reason.contains("manual"))
+    }
+
+    @Test
+    fun usesCachedBestEligibleWhenNoLastGoodExists() {
+        val a = node("a")
+        val b = node("b")
+        val history = listOf(
+            CachedNodeEntry(a.uniqueKey(), score = 50.0, eligible = true, speedMbps = 8.0),
+            CachedNodeEntry(b.uniqueKey(), score = 85.0, eligible = true, speedMbps = 20.0),
+        )
+        val plan = StartupPlanner.plan(listOf(a, b), history, lastGoodKey = null)
+        assertEquals(b.uniqueKey(), plan.primaryKey)
+        assertEquals(listOf(a.uniqueKey()), plan.fallbackKeys)
+    }
+
+    @Test
+    fun staleCacheKeysAreIgnoredAndEmptyPoolHandled() {
+        val a = node("a")
+        val plan = StartupPlanner.plan(
+            nodes = listOf(a),
+            history = listOf(CachedNodeEntry("missing-key", score = 100.0)),
+            lastGoodKey = "gone",
+            manualKey = "also-gone",
+        )
+        assertEquals(a.uniqueKey(), plan.primaryKey)
+        assertTrue(plan.fallbackKeys.isEmpty())
+        val empty = StartupPlanner.plan(emptyList(), emptyList(), null)
+        assertNull(empty.primaryKey)
+        assertTrue(empty.fallbackKeys.isEmpty())
+    }
+
+    @Test
+    fun nextFallbackSkipsTriedNodes() {
+        val a = node("a")
+        val b = node("b")
+        val c = node("c")
+        val plan = StartupPlanner.plan(
+            nodes = listOf(a, b, c),
+            history = listOf(CachedNodeEntry(b.uniqueKey(), score = 80.0, eligible = true)),
+            lastGoodKey = a.uniqueKey(),
+        )
+        assertEquals(b.uniqueKey(), StartupPlanner.nextFallback(plan, setOf(a.uniqueKey())))
+        assertEquals(c.uniqueKey(), StartupPlanner.nextFallback(plan, setOf(a.uniqueKey(), b.uniqueKey())))
+        assertNull(StartupPlanner.nextFallback(plan, plan.fallbackKeys.toSet() + a.uniqueKey()))
+    }
+}

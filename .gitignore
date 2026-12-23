@@ -21,3 +21,7 @@ captures/
 
 # Kotlin/Gradle scratch
 .kotlin/
+
+# Python
+__pycache__/
+*.pyc

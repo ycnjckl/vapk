@@ -47,7 +47,7 @@ class SettingsActivity : Activity() {
         root.addView(autoSelect)
         root.addView(UiKit.dividerSpace(this, 8))
 
-        concurrency = edit("测速并发数（1-6）", InputType.TYPE_CLASS_NUMBER)
+        concurrency = edit("测速并发数（建议 1，首次逐个测）", InputType.TYPE_CLASS_NUMBER)
         speedBytes = edit("单节点下载测试字节数", InputType.TYPE_CLASS_NUMBER)
         latencyUrl = edit("延迟测试 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         speedUrl = edit("下载测速 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
@@ -105,8 +105,8 @@ class SettingsActivity : Activity() {
             autoStart = autoStart.isChecked,
             autoConnect = autoConnect.isChecked,
             autoSelect = autoSelect.isChecked,
-            testConcurrency = concurrency.text.toString().toIntOrNull()?.coerceIn(1, 6) ?: old.testConcurrency,
-            speedTestBytes = speedBytes.text.toString().toIntOrNull()?.coerceIn(200_000, 20_000_000) ?: old.speedTestBytes,
+            testConcurrency = concurrency.text.toString().toIntOrNull()?.coerceIn(1, 4) ?: old.testConcurrency,
+            speedTestBytes = speedBytes.text.toString().toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: old.speedTestBytes,
             latencyTestUrl = latencyUrl.text.toString().trim().ifBlank { old.latencyTestUrl },
             speedTestUrl = speedUrl.text.toString().trim().ifBlank { old.speedTestUrl },
             gfwlistUrl = gfwUrl.text.toString().trim().ifBlank { old.gfwlistUrl },

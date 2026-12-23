@@ -17,10 +17,13 @@ data class AppPreferences(
     val autoStart: Boolean = false,
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
-    val testConcurrency: Int = 2,
-    val speedTestBytes: Int = 2_000_000,
-    val latencyTestUrl: String = "https://www.gstatic.com/generate_204",
-    val speedTestUrl: String = "https://speed.cloudflare.com/__down?bytes=2000000",
+    val testConcurrency: Int = 1,
+    val speedTestBytes: Int = 257_056,
+    // edgetunnel Worker intercepts cp.cloudflare.com / speed.cloudflare.com with a synthetic 204.
+    // Use cp.cloudflare.com for low-overhead latency checks; it also works on regular proxies.
+    val latencyTestUrl: String = "http://cp.cloudflare.com/generate_204",
+    // Never use speed.cloudflare.com here: edgetunnel's local speed-test shortcut returns no body.
+    val speedTestUrl: String = "https://www.gstatic.com/webp/gallery/4.jpg",
     val gfwlistUrl: String = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt",
     val geositeUrl: String = "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
 )
@@ -70,8 +73,8 @@ object AppRepository {
                 autoStart = o.optBoolean("autoStart", false),
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
-                testConcurrency = o.optInt("testConcurrency", 2).coerceIn(1, 8),
-                speedTestBytes = o.optInt("speedTestBytes", 2_000_000).coerceIn(200_000, 20_000_000),
+                testConcurrency = o.optInt("testConcurrency", 1).coerceIn(1, 4),
+                speedTestBytes = o.optInt("speedTestBytes", 257_056).coerceIn(20_000, 20_000_000),
                 latencyTestUrl = o.optString("latencyTestUrl", AppPreferences().latencyTestUrl),
                 speedTestUrl = o.optString("speedTestUrl", AppPreferences().speedTestUrl),
                 gfwlistUrl = o.optString("gfwlistUrl", AppPreferences().gfwlistUrl),

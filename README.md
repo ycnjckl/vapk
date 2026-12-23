@@ -17,12 +17,17 @@ Android TV 代理客户端（Xray 核心，Clash 订阅，edgetunnel + gfwlist/g
 ## 构建与测试
 
 ```bash
+# 获取预编译 Xray Android 库（app/libs/libv2ray.aar，未纳入 git）
+bash scripts/fetch-libv2ray.sh
+
 # 仅核心逻辑测试（不需要 Android SDK）
 VAPK_CORE_ONLY=1 gradle :core:test
 
 # Android 构建（需要 Android SDK 与 JDK 17）
-gradle :app:assembleDebug
+gradle :app:testDebugUnitTest :app:assembleDebug
 ```
+
+GitHub Actions 工作流位于 `.github/workflows/android-build.yml`，推送或手动触发后会运行核心测试、Android 单测并产出 debug APK artifact。
 
 ## 当前状态
 

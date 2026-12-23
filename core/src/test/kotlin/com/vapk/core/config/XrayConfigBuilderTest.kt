@@ -109,6 +109,11 @@ class XrayConfigBuilderTest {
         assertEquals("127.0.0.1:10815", api.getString("listen"))
         assertTrue(api.getJSONArray("services").toString().contains("HandlerService"))
         assertTrue(api.getJSONArray("services").toString().contains("RoutingService"))
+        val observatory = root.getJSONObject("observatory")
+        assertEquals("node-1", observatory.getJSONArray("subjectSelector").getString(0))
+        val catchAllRule = root.getJSONObject("routing").getJSONArray("rules")
+            .getJSONObject(root.getJSONObject("routing").getJSONArray("rules").length() - 1)
+        assertEquals("tcp,udp", catchAllRule.getString("network"))
 
         val routing = root.getJSONObject("routing")
         val balancers = routing.getJSONArray("balancers")

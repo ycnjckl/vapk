@@ -20,6 +20,7 @@ data class XrayBuildRequest(
     val apiPort: Int = 10815,
     val mtu: Int = 1500,
     val dnsServers: List<String> = listOf("1.1.1.1", "8.8.8.8"),
+    val observatoryProbeUrl: String = "https://www.gstatic.com/generate_204",
 )
 
 data class XrayBuildResult(
@@ -79,6 +80,17 @@ class XrayConfigBuilder {
                     str("tag", "api")
                     str("listen", "127.0.0.1:${request.apiPort}")
                     strArray("services", listOf("HandlerService", "RoutingService", "StatsService"))
+                }
+            }
+            if (request.apiEnabled) {
+                // Xray 26.12 requires an observatory whenever a routing balancer is configured.
+                // Our selector only contains the active node and the interval is long; node
+                // selection is driven by our own speed-first scoring, not Observatory.
+                obj("observatory") {
+                    strArray("subjectSelector", listOf(activeTag))
+                    str("probeURL", request.observatoryProbeUrl)
+                    str("probeInterval", "24h")
+                    bool("enableConcurrency", false)
                 }
             }
             objArray("inbounds", buildList<JsonObj.() -> Unit> {
@@ -144,6 +156,9 @@ class XrayConfigBuilder {
                     compiled.rules.forEach { rule -> add { routeRule(rule) } }
                     add {
                         str("type", "field")
+                        // Xray 26 rejects field rules without any matcher; tcp,udp makes this a
+                        // true catch-all for all proxied traffic.
+                        str("network", "tcp,udp")
                         if (compiled.finalTarget == RuleCompiler.TAG_PROXY) {
                             str("balancerTag", BALANCER_TAG)
                         } else {

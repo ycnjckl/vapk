@@ -2,6 +2,7 @@ package com.vapk.tv.xray
 
 import android.content.Context
 import android.provider.Settings
+import android.util.Base64
 import android.util.Log
 import go.Seq
 import libv2ray.Libv2ray

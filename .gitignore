@@ -18,3 +18,6 @@ captures/
 
 # Local prebuilt native dependency (download via scripts/fetch-libv2ray.sh)
 /app/libs/*.aar
+
+# Kotlin/Gradle scratch
+.kotlin/

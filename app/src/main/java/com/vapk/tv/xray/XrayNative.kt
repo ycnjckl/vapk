@@ -2,7 +2,6 @@ package com.vapk.tv.xray
 
 import android.content.Context
 import android.provider.Settings
-import android.util.Base64
 import android.util.Log
 import go.Seq
 import libv2ray.Libv2ray
@@ -16,9 +15,11 @@ object XrayNative {
         try {
             val app = context.applicationContext
             Seq.setContext(app)
-            val deviceId = Settings.Secure.getString(app.contentResolver, Settings.Secure.ANDROID_ID)
+            val androidId = Settings.Secure.getString(app.contentResolver, Settings.Secure.ANDROID_ID)
                 ?: "vapk-device"
-            Libv2ray.initCoreEnv(app.filesDir.absolutePath, deviceId)
+            // AndroidLibXrayLite expects a base64url (no padding) key decoded to 32 bytes for XUDP.
+            val key = com.vapk.core.config.XudpKey.fromAndroidId(androidId)
+            Libv2ray.initCoreEnv(app.filesDir.absolutePath, key)
         } catch (e: Throwable) {
             initialized.set(false)
             throw e

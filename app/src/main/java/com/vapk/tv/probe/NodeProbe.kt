@@ -2,6 +2,7 @@ package com.vapk.tv.probe
 
 import com.vapk.core.model.NodeTestMetrics
 import com.vapk.core.model.ProxyNode
+import com.vapk.core.probe.ProbeCalculator
 import com.vapk.core.scoring.ScoringEngine
 import com.vapk.core.model.NodeScore
 import com.vapk.tv.data.AppPreferences
@@ -18,27 +19,12 @@ object NodeProbe {
     fun probe(node: ProxyNode, prefs: AppPreferences): Result {
         val config = XrayConfigBuilderHolder.builder.buildProbeConfig(node)
         val latencyMs = XrayNative.measureOutboundDelay(config, prefs.latencyTestUrl)
-        if (latencyMs < 0) {
-            val metrics = NodeTestMetrics(0, 0, 0, 0, successes = 0, failures = 1)
-            return Result(node, metrics, ScoringEngine.score(metrics))
-        }
-        val totalDownloadMs = XrayNative.measureOutboundDelay(config, prefs.speedTestUrl)
-        if (totalDownloadMs <= 0) {
-            val metrics = NodeTestMetrics(latencyMs, latencyMs, 0, 0, successes = 1, failures = 1)
-            return Result(node, metrics, ScoringEngine.score(metrics))
-        }
-        // measureOutboundDelay includes connection setup in the total duration. Subtract the
-        // separately measured latency so a slower handshake does not falsely reduce throughput;
-        // the user requirement explicitly allows a slower handshake to be compensated by speed.
-        val effectiveDownloadMs = (totalDownloadMs - latencyMs).coerceAtLeast(1L)
-        val bytes = prefs.speedTestBytes.toLong()
-        val metrics = NodeTestMetrics(
-            handshakeMs = latencyMs,
-            ttfbMs = latencyMs,
-            downloadBytes = bytes,
-            downloadDurationMs = effectiveDownloadMs,
-            successes = 2,
-            failures = 0,
+        val totalDownloadMs = if (latencyMs < 0) -1L else XrayNative.measureOutboundDelay(config, prefs.speedTestUrl)
+        val metrics = ProbeCalculator.fromProbeResults(
+            latencyMs = latencyMs,
+            speedTotalMs = totalDownloadMs,
+            speedSuccess = totalDownloadMs > 0,
+            downloadBytes = prefs.speedTestBytes.toLong(),
         )
         return Result(node, metrics, ScoringEngine.score(metrics))
     }

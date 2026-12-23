@@ -118,9 +118,12 @@ object QuotaGuard {
     }
 
     fun canRunSpeedTest(config: SubscriptionConfig, usedBytesToday: Long, plannedBytes: Long): Boolean {
+        // Daily speed-test budget is a quota-protection feature; normal subscriptions should
+        // still be fully tested even when a large refreshed pool exceeds the default budget.
+        if (!config.quotaLimited) return true
         if (usedBytesToday + plannedBytes <= 0) return true
         val budget = config.dailyTestBudgetMb.coerceAtLeast(0).toLong() * 1024L * 1024L
-        if (budget == 0L) return !config.quotaLimited
+        if (budget == 0L) return false
         return usedBytesToday + plannedBytes <= budget
     }
 }

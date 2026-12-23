@@ -113,5 +113,6 @@ class SubscriptionMergerTest {
         val tenMb = 10L * 1024 * 1024
         assertTrue(QuotaGuard.canRunSpeedTest(quota, usedBytesToday = 0, plannedBytes = tenMb / 2))
         assertTrue(!QuotaGuard.canRunSpeedTest(quota, usedBytesToday = tenMb / 2, plannedBytes = tenMb))
+        assertTrue(QuotaGuard.canRunSpeedTest(config(quota = false).copy(dailyTestBudgetMb = 1), 0, tenMb))
     }
 }

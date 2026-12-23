@@ -1,0 +1,22 @@
+[AutoProxy 0.2.9]
+! Minimal bundled fallback list; the app updates this file from the configured gfwlist source.
+||google.com
+||googleapis.com
+||gstatic.com
+||googlevideo.com
+||youtube.com
+||ytimg.com
+||ggpht.com
+||facebook.com
+||twitter.com
+||x.com
+||telegram.org
+||t.me
+||github.com
+||githubusercontent.com
+||openai.com
+||chatgpt.com
+||wikipedia.org
+||instagram.com
+||whatsapp.com
+||netflix.com

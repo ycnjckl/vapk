@@ -1,0 +1,169 @@
+package com.vapk.core.config
+
+import com.vapk.core.model.ProxyNode
+import com.vapk.core.model.RoutingRule
+import com.vapk.core.model.RuleMode
+import com.vapk.core.rules.GfwListParser
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class XrayConfigBuilderTest {
+
+    private val edgeNode = ProxyNode(
+        name = "CF官方优选1",
+        type = "vless",
+        server = "104.19.39.165",
+        port = 2083,
+        uuid = "11111111-1111-1111-1111-111111111111",
+        tls = true,
+        servername = "edge.example.com",
+        network = "ws",
+        wsPath = "/ws",
+        wsHeaders = mapOf("Host" to "edge.example.com"),
+        clientFingerprint = "chrome",
+    )
+
+    private val realityNode = ProxyNode(
+        name = "JMS-Reality",
+        type = "vless",
+        server = "65.49.206.179",
+        port = 443,
+        uuid = "22222222-2222-2222-2222-222222222222",
+        tls = true,
+        servername = "portal.example.com",
+        network = "tcp",
+        flow = "xtls-rprx-vision",
+        realityPublicKey = "PUBLICKEY",
+        realityShortId = "051f20c2344a2dfd",
+        clientFingerprint = "chrome",
+    )
+
+    private val ssNode = ProxyNode(
+        name = "JMS-SS",
+        type = "ss",
+        server = "104.225.238.178",
+        port = 18756,
+        cipher = "aes-256-gcm",
+        password = "secret",
+        udp = true,
+    )
+
+    @Test
+    fun buildsValidXrayConfigWithTunBalancerApiAndAllProtocols() {
+        val builder = XrayConfigBuilder()
+        val rules = listOf(
+            RoutingRule.parse("DOMAIN-SUFFIX,youtube.com,🚀 节点选择")!!,
+            RoutingRule.parse("IP-CIDR,10.0.0.0/8,DIRECT")!!,
+            RoutingRule.parse("GEOIP,CN,DIRECT")!!,
+            RoutingRule.parse("MATCH,🚀 节点选择")!!,
+        )
+        val result = builder.build(
+            XrayBuildRequest(
+                nodes = listOf(edgeNode, realityNode, ssNode),
+                activeNodeKey = realityNode.uniqueKey(),
+                ruleMode = RuleMode.EDGETUNNEL_BUILTIN,
+                providerRules = rules,
+                tunEnabled = true,
+            )
+        )
+        val root = JSONObject(result.json)
+        assertEquals(3, result.tagsByNodeKey.size)
+        assertEquals("node-1", result.activeTag)
+        assertEquals("node-1", result.tagsByNodeKey[realityNode.uniqueKey()])
+
+        val inbounds = root.getJSONArray("inbounds")
+        assertEquals("tun", inbounds.getJSONObject(0).getString("protocol"))
+        assertEquals("socks", inbounds.getJSONObject(1).getString("protocol"))
+        assertEquals(1500, inbounds.getJSONObject(0).getJSONObject("settings").getInt("MTU"))
+
+        val outbounds = root.getJSONArray("outbounds")
+        assertEquals(3 + 3, outbounds.length()) // nodes + direct + block + dns-out
+        val vless = outbounds.getJSONObject(0)
+        assertEquals("vless", vless.getString("protocol"))
+        val stream = vless.getJSONObject("streamSettings")
+        assertEquals("ws", stream.getString("network"))
+        assertEquals("tls", stream.getString("security"))
+        assertEquals("/ws", stream.getJSONObject("wsSettings").getString("path"))
+        assertEquals("edge.example.com", stream.getJSONObject("tlsSettings").getString("serverName"))
+
+        val reality = outbounds.getJSONObject(1)
+        val realityStream = reality.getJSONObject("streamSettings")
+        assertEquals("reality", realityStream.getString("security"))
+        assertEquals("PUBLICKEY", realityStream.getJSONObject("realitySettings").getString("publicKey"))
+        assertEquals("xtls-rprx-vision", reality.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0).getJSONArray("users").getJSONObject(0).getString("flow"))
+
+        val ss = outbounds.getJSONObject(2)
+        assertEquals("ss", ss.getString("protocol"))
+        assertEquals("aes-256-gcm", ss.getJSONObject("settings").getJSONArray("servers").getJSONObject(0).getString("method"))
+
+        val api = root.getJSONObject("api")
+        assertEquals("127.0.0.1:10815", api.getString("listen"))
+        assertTrue(api.getJSONArray("services").toString().contains("HandlerService"))
+        assertTrue(api.getJSONArray("services").toString().contains("RoutingService"))
+
+        val routing = root.getJSONObject("routing")
+        val balancers = routing.getJSONArray("balancers")
+        assertEquals("active", balancers.getJSONObject(0).getString("tag"))
+        assertEquals(1, balancers.getJSONObject(0).getJSONArray("selector").length())
+        assertEquals("node-1", balancers.getJSONObject(0).getJSONArray("selector").getString(0))
+        val routeRules = routing.getJSONArray("rules")
+        // dns hijack + youtube + ip + geoip + catch-all
+        assertEquals(5, routeRules.length())
+        assertEquals("active", routeRules.getJSONObject(1).getString("balancerTag"))
+        assertEquals("direct", routeRules.getJSONObject(2).getString("outboundTag"))
+        val catchAll = routeRules.getJSONObject(routeRules.length() - 1)
+        assertEquals("active", catchAll.getString("balancerTag"))
+
+        // Every routing target must reference an existing outbound or balancer.
+        val outboundTags = (0 until outbounds.length()).map { outbounds.getJSONObject(it).getString("tag") }.toSet()
+        val balancerTags = (0 until balancers.length()).map { balancers.getJSONObject(it).getString("tag") }.toSet()
+        for (i in 0 until routeRules.length()) {
+            val r = routeRules.getJSONObject(i)
+            if (r.has("outboundTag")) assertTrue(outboundTags.contains(r.getString("outboundTag")))
+            if (r.has("balancerTag")) assertTrue(balancerTags.contains(r.getString("balancerTag")))
+        }
+
+        val dns = root.getJSONObject("dns")
+        assertEquals("1.1.1.1", dns.getJSONArray("servers").getString(0))
+    }
+
+    @Test
+    fun genericModeUsesGfwlistAndGeositeInsteadOfProviderRules() {
+        val builder = XrayConfigBuilder()
+        val gfw = GfwListParser.parse("||youtube.com")
+        val result = builder.build(
+            XrayBuildRequest(
+                nodes = listOf(edgeNode),
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                providerRules = listOf(RoutingRule.parse("MATCH,DIRECT")!!),
+                gfwRules = gfw,
+                tunEnabled = false,
+            )
+        )
+        val root = JSONObject(result.json)
+        val inbounds = root.getJSONArray("inbounds")
+        assertEquals(1, inbounds.length())
+        assertEquals("socks", inbounds.getJSONObject(0).getString("protocol"))
+        val rules = root.getJSONObject("routing").getJSONArray("rules")
+        // dns + private + exception? none + gfw proxy + geosite cn + geoip cn + catch-all
+        assertEquals(6, rules.length())
+        assertEquals("active", rules.getJSONObject(rules.length() - 1).getString("balancerTag"))
+        val catchAllOutbound = rules.getJSONObject(rules.length() - 1).optString("outboundTag", "")
+        assertEquals("", catchAllOutbound)
+    }
+
+    @Test
+    fun buildsProbeConfigWithNodeAsFirstOutbound() {
+        val builder = XrayConfigBuilder()
+        val json = builder.buildProbeConfig(realityNode)
+        val root = JSONObject(json)
+        val outbounds = root.getJSONArray("outbounds")
+        assertEquals("probe", outbounds.getJSONObject(0).getString("tag"))
+        assertEquals("vless", outbounds.getJSONObject(0).getString("protocol"))
+        assertEquals("direct", outbounds.getJSONObject(1).getString("tag"))
+        assertNotNull(root.getJSONObject("log"))
+    }
+}

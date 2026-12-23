@@ -1,0 +1,195 @@
+package com.vapk.tv.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
+import android.os.Bundle
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.vapk.tv.data.AppRepository
+import com.vapk.tv.service.RuntimeListener
+import com.vapk.tv.service.RuntimeState
+import com.vapk.tv.service.VapkRuntime
+import com.vapk.tv.service.VapkVpnService
+import com.vapk.tv.update.BackgroundUpdateManager
+import java.util.Locale
+
+class MainActivity : Activity(), RuntimeListener {
+    private lateinit var statusView: TextView
+    private lateinit var subView: TextView
+    private lateinit var nodeView: TextView
+    private lateinit var scoreView: TextView
+    private lateinit var updateView: TextView
+    private lateinit var errorView: TextView
+    private lateinit var connectButton: Button
+    private var autoConnectChecked = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        VapkRuntime.refreshSubscriptionInfo()
+        setContentView(buildUi())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        VapkRuntime.addListener(this)
+        VapkRuntime.refreshSubscriptionInfo()
+        render(VapkRuntime.state())
+        maybeAutoConnect()
+    }
+
+    override fun onPause() {
+        VapkRuntime.removeListener(this)
+        super.onPause()
+    }
+
+    private fun maybeAutoConnect(): Boolean {
+        if (autoConnectChecked) return false
+        autoConnectChecked = true
+        val prefs = AppRepository.loadPreferences()
+        val sub = AppRepository.activeSubscription()
+        if (!prefs.autoConnect || sub == null) return false
+        if (AppRepository.loadPool(sub.id)?.nodes.isNullOrEmpty()) return false
+        if (VapkRuntime.state().connected) return false
+        if (VpnService.prepare(this) == null) {
+            startService(Intent(this, VapkVpnService::class.java).setAction(VapkVpnService.ACTION_START))
+        }
+        return true
+    }
+
+    private fun buildUi(): ScrollView {
+        val root = UiKit.container(this)
+        val title = UiKit.textView(this, "Vapk · Android TV", 30f, UiKit.TEXT, bold = true)
+        val subtitle = UiKit.textView(this, "Xray 核心 · Clash 订阅 · 速度优先自动选择", 15f, UiKit.MUTED)
+        root.addView(title)
+        root.addView(subtitle)
+        root.addView(UiKit.dividerSpace(this, 14))
+
+        statusView = UiKit.textView(this, "", 26f, UiKit.ACCENT, bold = true)
+        subView = UiKit.textView(this, "", 18f, UiKit.TEXT)
+        nodeView = UiKit.textView(this, "", 18f, UiKit.TEXT)
+        scoreView = UiKit.textView(this, "", 18f, UiKit.TEXT)
+        updateView = UiKit.textView(this, "", 16f, UiKit.MUTED)
+        errorView = UiKit.textView(this, "", 15f, UiKit.DANGER)
+        listOf(statusView, subView, nodeView, scoreView, updateView, errorView).forEach { root.addView(it) }
+        root.addView(UiKit.dividerSpace(this, 14))
+
+        val firstRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        connectButton = UiKit.smallButton(this, "连接") { toggleConnection() }
+        val refreshButton = UiKit.smallButton(this, "立即刷新") { refreshActive() }
+        firstRow.addView(connectButton)
+        firstRow.addView(refreshButton)
+        root.addView(firstRow)
+
+        root.addView(UiKit.actionButton(this, "订阅管理") {
+            startActivity(Intent(this, SubscriptionActivity::class.java))
+        })
+        root.addView(UiKit.actionButton(this, "节点与评分") {
+            startActivity(Intent(this, NodeListActivity::class.java))
+        })
+        root.addView(UiKit.actionButton(this, "设置") {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        })
+        root.addView(UiKit.actionButton(this, "更新 gfwlist / geosite 规则") {
+            Toast.makeText(this, "规则更新已在后台开始", Toast.LENGTH_SHORT).show()
+            BackgroundUpdateManager.updateRules(applicationContext) { result ->
+                runOnUiThread {
+                    Toast.makeText(this, result.message, Toast.LENGTH_LONG).show()
+                    render(VapkRuntime.state())
+                }
+            }
+        })
+        return ScrollView(this).apply {
+            setBackgroundColor(UiKit.BG)
+            isFocusable = true
+            addView(root)
+        }
+    }
+
+    private fun toggleConnection() {
+        if (VapkRuntime.state().connected) {
+            startService(Intent(this, VapkVpnService::class.java).setAction(VapkVpnService.ACTION_STOP))
+            return
+        }
+        val sub = AppRepository.activeSubscription()
+        if (sub == null) {
+            Toast.makeText(this, "请先添加订阅", Toast.LENGTH_SHORT).show()
+            startActivity(Intent(this, SubscriptionActivity::class.java))
+            return
+        }
+        if (AppRepository.loadPool(sub.id)?.nodes.isNullOrEmpty()) {
+            Toast.makeText(this, "请先刷新订阅", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val consent = VpnService.prepare(this)
+        if (consent != null) {
+            startActivityForResult(consent, REQ_VPN)
+        } else {
+            startVpnService()
+        }
+    }
+
+    private fun startVpnService() {
+        startService(Intent(this, VapkVpnService::class.java).setAction(VapkVpnService.ACTION_START))
+        Toast.makeText(this, "正在后台启动 Xray...", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshActive() {
+        val sub = AppRepository.activeSubscription()
+        if (sub == null) {
+            Toast.makeText(this, "请先添加订阅", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "后台刷新 ${sub.name}，当前连接保持服务", Toast.LENGTH_SHORT).show()
+        BackgroundUpdateManager.refresh(applicationContext, sub.id) { outcome ->
+            runOnUiThread {
+                render(VapkRuntime.state())
+                val msg = if (outcome.error != null) "更新失败：${outcome.error}" else outcome.message
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VPN && resultCode == RESULT_OK) {
+            startVpnService()
+        }
+    }
+
+    override fun onRuntimeChanged(state: RuntimeState) {
+        runOnUiThread { render(state) }
+    }
+
+    private fun render(state: RuntimeState) {
+        val sub = AppRepository.activeSubscription()
+        val prefs = AppRepository.loadPreferences()
+        statusView.text = if (state.connected) "● 已连接" else "○ ${state.statusText}"
+        statusView.setTextColor(if (state.connected) 0xFF7ADFA0.toInt() else UiKit.ACCENT)
+        subView.text = "当前订阅：${sub?.name ?: "无"}" + if (sub != null) "（${sub.ruleMode.name}）" else ""
+        nodeView.text = "当前节点：${state.activeNodeName.ifBlank { "未选择" }}"
+        val speed = if (state.activeSpeedMbps > 0) String.format(Locale.US, "%.1f Mbps", state.activeSpeedMbps) else "--"
+        val latency = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
+        scoreView.text = "综合等级：${state.activeLabel}   下载：$speed   延迟：$latency"
+        updateView.text = if (state.updateRunning) "后台任务：${state.updateStatus}" else "后台任务：${state.updateStatus}"
+        errorView.text = state.lastError?.let { "提示：$it" } ?: ""
+        connectButton.text = if (state.connected) "断开连接" else "连接"
+        if (!state.connected && state.updateRunning) {
+            connectButton.text = "连接（后台更新中）"
+        }
+        connectButton.invalidate()
+    }
+
+    companion object {
+        private const val REQ_VPN = 1001
+    }
+}

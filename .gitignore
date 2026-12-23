@@ -15,3 +15,6 @@ captures/
 /tmp/
 # OS
 .DS_Store
+
+# Local prebuilt native dependency (download via scripts/fetch-libv2ray.sh)
+/app/libs/*.aar

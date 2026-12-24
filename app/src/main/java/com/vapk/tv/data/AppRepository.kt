@@ -110,12 +110,13 @@ object AppRepository {
             val storedGeosite = o.optString("geositeUrl", defaults.geositeUrl)
             val geositeUrl = if (storedGeosite == LEGACY_GEOSITE_URL || storedGeosite == LEGACY_GEOSITE_RAW_URL) defaults.geositeUrl else storedGeosite
             var storedInterval = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes)
+            var intervalMigrated = false
             if (!prefs.getBoolean(KEY_REFRESH_INTERVAL_MIGRATED, false)) {
                 // Old default was 120 minutes; migrate it once to the new 60-minute schedule.
                 if (storedInterval == 120) storedInterval = defaults.refreshIntervalMinutes
-                prefs.edit().putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true).apply()
+                intervalMigrated = true
             }
-            AppPreferences(
+            val result = AppPreferences(
                 autoStart = o.optBoolean("autoStart", false),
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
@@ -127,6 +128,12 @@ object AppRepository {
                 gfwlistUrl = gfwlistUrl,
                 geositeUrl = geositeUrl,
             )
+            if (intervalMigrated) {
+                // Persist the migrated value, otherwise the marker would make the next load read
+                // the old 120 again.
+                savePreferences(result)
+            }
+            result
         } catch (_: Exception) {
             AppPreferences()
         }

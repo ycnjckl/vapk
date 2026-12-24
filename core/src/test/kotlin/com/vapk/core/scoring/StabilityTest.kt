@@ -76,8 +76,14 @@ class StabilityTest {
         val small = NodeScore(13.0, 200, 1.0, Grade.B, Grade.A, 71.0, true, "ok")
         val big = NodeScore(35.0, 200, 1.0, Grade.A, Grade.A, 92.0, true, "ok")
 
-        assertFalse(
+        // An unstable candidate is normally rejected, but a clearly faster node (>20% faster and
+        // above switch margin) may replace a stable node despite a transient stability miss.
+        assertTrue(
             NodeSelector.decideWithStability(current, big, true, true, candidateStable = false, config).switchToCandidate
+        )
+        val slightlyFasterUnstable = NodeScore(13.0, 200, 1.0, Grade.B, Grade.A, 71.0, true, "ok")
+        assertFalse(
+            NodeSelector.decideWithStability(current, slightlyFasterUnstable, true, true, candidateStable = false, config).switchToCandidate
         )
         assertFalse(
             NodeSelector.decideWithStability(current, small, true, true, candidateStable = true, config).switchToCandidate

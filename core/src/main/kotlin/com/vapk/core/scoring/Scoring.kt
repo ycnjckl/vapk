@@ -157,6 +157,18 @@ object NodeSelector {
             return SelectionDecision(true, "active node unhealthy; switching to best eligible candidate")
         }
         if (!candidateStable) {
+            // Stability is normally required before replacing a stable active node. However a
+            // transient stability miss must not permanently block a node that is clearly much
+            // faster and still above the normal switching margin.
+            if (current != null && currentHealthy && current.eligible && currentStable) {
+                val speedRatio = if (current.speedMbps > 0.0) candidate.speedMbps / current.speedMbps else 0.0
+                if (speedRatio >= 1.20 && candidate.score >= current.score + config.switchMargin) {
+                    return SelectionDecision(
+                        true,
+                        "candidate not marked stable but clearly faster (${fmt(speedRatio)}x) and above switch margin",
+                    )
+                }
+            }
             return SelectionDecision(false, "candidate not proven stable")
         }
         if (!currentStable) {

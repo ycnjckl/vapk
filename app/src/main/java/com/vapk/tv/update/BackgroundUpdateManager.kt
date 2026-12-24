@@ -417,9 +417,8 @@ object BackgroundUpdateManager {
         val bestStable = eligibleResults.firstOrNull {
             stabilityResults[it.node.uniqueKey()]?.stable == true
         }
-        // If no stable candidate exists yet, only use the best eligible node for first-time
-        // connection; automatic switching still requires candidate stability below.
-        var best = bestStable ?: eligibleResults.firstOrNull()
+        val bestOverall = eligibleResults.firstOrNull()
+        var best = bestStable ?: bestOverall
         var selectedKey = initialSelectedKey
         var switchedMessage = ""
         // Re-read selection mode/manual lock after slow probing so a manual lock chosen while
@@ -430,7 +429,7 @@ object BackgroundUpdateManager {
             selectedKey = latestManualKey
         } else if (selectedKey != null && selectedKey !in finalKeys) {
             // Manually locked node was dropped as unusable; fall back to the best working node.
-            selectedKey = best?.node?.uniqueKey()
+            selectedKey = (bestStable ?: bestOverall)?.node?.uniqueKey()
             if (selectedKey != null) AppRepository.setManualNodeKey(subscriptionId, selectedKey)
         }
 
@@ -440,50 +439,59 @@ object BackgroundUpdateManager {
             val currentScore = currentResult?.score
             val currentHealthy = currentResult != null && currentResult.score.eligible
             val currentStable = currentKey?.let { stabilityResults[it]?.stable } ?: false
-            if (best != null) {
-                if (selectionPrefs.autoSelect) {
-                    val candidateStable = stabilityResults[best.node.uniqueKey()]?.stable == true
-                    val decision = if (candidateStable) {
-                        NodeSelector.decideWithStability(
-                            current = currentScore,
-                            candidate = best.score,
-                            currentHealthy = currentHealthy,
-                            currentStable = currentStable,
-                            candidateStable = true,
-                            config = ScoringConfig(),
-                        )
-                    } else if (bootstrapFastPath) {
-                        // The active node was a provisional first-usable pick. Once the full test
-                        // finishes, a clearly better measured candidate should still replace it
-                        // even if the strict multi-round stability check was inconclusive.
-                        NodeSelector.decide(
-                            current = currentScore,
-                            candidate = best.score,
-                            currentHealthy = currentHealthy,
-                            config = ScoringConfig(),
-                        )
-                    } else {
-                        NodeSelector.decideWithStability(
-                            current = currentScore,
-                            candidate = best.score,
-                            currentHealthy = currentHealthy,
-                            currentStable = currentStable,
-                            candidateStable = false,
-                            config = ScoringConfig(),
-                        )
-                    }
-                    if (currentKey == null || decision.switchToCandidate) {
-                        selectedKey = best.node.uniqueKey()
+            if (selectionPrefs.autoSelect) {
+                if (currentKey == null) {
+                    val firstPick = bestStable ?: bestOverall
+                    if (firstPick != null) {
+                        best = firstPick
+                        selectedKey = firstPick.node.uniqueKey()
                         AppRepository.setManualNodeKey(subscriptionId, selectedKey)
-                        if (currentKey == null || candidateStable) {
+                        if (stabilityResults[selectedKey]?.stable == true) {
+                            AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
+                        }
+                    }
+                } else {
+                    // Try the highest-scoring eligible node first (it may be allowed through if
+                    // clearly faster), then the best stable node as fallback.
+                    val candidates = listOfNotNull(bestOverall, bestStable).distinctBy { it.node.uniqueKey() }
+                    var chosen: NodeProbe.Result? = null
+                    var chosenStable = false
+                    for (candidate in candidates) {
+                        val candidateStable = stabilityResults[candidate.node.uniqueKey()]?.stable == true
+                        val decision = if (bootstrapFastPath && !candidateStable) {
+                            NodeSelector.decide(
+                                current = currentScore,
+                                candidate = candidate.score,
+                                currentHealthy = currentHealthy,
+                                config = ScoringConfig(),
+                            )
+                        } else {
+                            NodeSelector.decideWithStability(
+                                current = currentScore,
+                                candidate = candidate.score,
+                                currentHealthy = currentHealthy,
+                                currentStable = currentStable,
+                                candidateStable = candidateStable,
+                                config = ScoringConfig(),
+                            )
+                        }
+                        if (decision.switchToCandidate) {
+                            chosen = candidate
+                            chosenStable = candidateStable
+                            break
+                        }
+                    }
+                    if (chosen != null) {
+                        best = chosen
+                        selectedKey = chosen.node.uniqueKey()
+                        AppRepository.setManualNodeKey(subscriptionId, selectedKey)
+                        if (chosenStable) {
                             AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
                         }
                         if (VapkRuntime.state().connected && VapkRuntime.state().subscriptionId == subscriptionId) {
                             val key = selectedKey!!
                             var ok = VapkVpnService.switchNode(key)
                             if (!ok) {
-                                // Newly discovered outbound: perform a controlled core reload on the
-                                // existing VPN interface instead of waiting for the next connect.
                                 ok = VapkVpnService.reloadWithPool(subscriptionId, finalPool, key)
                                 switchedMessage = if (ok) "；已热重载并切换到更优节点" else "；更优节点将在下次连接时生效"
                             } else {
@@ -492,12 +500,18 @@ object BackgroundUpdateManager {
                         }
                     } else {
                         selectedKey = currentKey
+                        val currentDisplay = currentResult?.takeIf { it.score.eligible }
+                        if (currentDisplay != null) best = currentDisplay
                         if (currentHealthy && currentStable) {
                             AppRepository.setLastGoodNodeKey(subscriptionId, currentKey)
                         }
                     }
-                } else if (selectedKey == null) {
-                    selectedKey = best.node.uniqueKey()
+                }
+            } else if (selectedKey == null) {
+                val firstPick = bestStable ?: bestOverall
+                if (firstPick != null) {
+                    best = firstPick
+                    selectedKey = firstPick.node.uniqueKey()
                     AppRepository.setManualNodeKey(subscriptionId, selectedKey)
                 }
             }

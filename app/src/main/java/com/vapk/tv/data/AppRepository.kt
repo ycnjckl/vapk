@@ -22,9 +22,10 @@ data class AppPreferences(
     val testConcurrency: Int = 1,
     val speedTestBytes: Int = 1_048_576,
     // edgetunnel Worker intercepts cp.cloudflare.com / speed.cloudflare.com with a synthetic 204.
-    // Must use HTTPS here: plain HTTP through the Worker is forwarded to the HTTPS edge and
-    // returns 400 "plain HTTP request was sent to HTTPS port", failing every latency probe.
-    val latencyTestUrl: String = "https://cp.cloudflare.com/generate_204",
+    // The Worker's local shortcut only understands plaintext HTTP; using HTTPS here makes Xray
+    // send a TLS ClientHello that the shortcut cannot parse, so every edgetunnel latency probe
+    // stalls until timeout. Plain HTTP works for both edgetunnel and normal proxies (JMS).
+    val latencyTestUrl: String = "http://cp.cloudflare.com/generate_204",
     // Never use speed.cloudflare.com here: edgetunnel's local speed-test shortcut returns no body.
     // Small 65KB samples overestimate burst bandwidth and selected nodes that stalled video; use a
     // 1MB real file so the score reflects sustained throughput. (gstatic gallery/4.jpg failed on phone.)
@@ -53,8 +54,8 @@ data class StoredScore(
 )
 
 object AppRepository {
-    private const val LEGACY_LATENCY_TEST_URL = "http://cp.cloudflare.com/generate_204"
     private const val LEGACY_LATENCY_TEST_URL_2 = "https://www.gstatic.com/generate_204"
+    private const val LEGACY_LATENCY_TEST_URL_3 = "https://cp.cloudflare.com/generate_204"
     private const val LEGACY_SPEED_TEST_URL = "https://www.gstatic.com/webp/gallery/4.jpg"
     private const val LEGACY_SPEED_TEST_BYTES = 257_056
     private const val INTERIM_SPEED_TEST_URL = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
@@ -99,7 +100,7 @@ object AppRepository {
             val speedUrl = if (legacySpeed) defaults.speedTestUrl else storedSpeedUrl
             val speedBytes = if (legacySpeed && legacyBytes) defaults.speedTestBytes else storedBytes
             val storedLatency = o.optString("latencyTestUrl", defaults.latencyTestUrl)
-            val latencyUrl = if (storedLatency == LEGACY_LATENCY_TEST_URL || storedLatency == LEGACY_LATENCY_TEST_URL_2) {
+            val latencyUrl = if (storedLatency == LEGACY_LATENCY_TEST_URL_2 || storedLatency == LEGACY_LATENCY_TEST_URL_3) {
                 defaults.latencyTestUrl
             } else storedLatency
             val storedGfw = o.optString("gfwlistUrl", defaults.gfwlistUrl)

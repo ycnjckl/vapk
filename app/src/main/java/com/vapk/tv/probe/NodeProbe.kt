@@ -22,7 +22,8 @@ object NodeProbe {
     data class Result(val node: ProxyNode, val metrics: NodeTestMetrics, val score: NodeScore)
 
     // Small reliable file used only for the quick first-pass filter. 65,324 bytes is the actual
-    // size; edgetunnel rejects cp.cloudflare.com / speed.cloudflare.com shortcuts.
+    // size. cp.cloudflare.com / speed.cloudflare.com are Worker-local 204 shortcuts and return no
+    // body, so they cannot be used for download throughput.
     const val QUICK_SPEED_URL = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
     const val QUICK_SPEED_BYTES = 65_324L
 

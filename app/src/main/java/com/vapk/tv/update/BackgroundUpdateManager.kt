@@ -454,6 +454,9 @@ object BackgroundUpdateManager {
         AppRepository.savePool(subscriptionId, finalPool)
         AppRepository.setLastUpdate(subscriptionId, doneNow)
         AppRepository.upsertSubscription(config.copy(lastUpdatedAt = doneNow))
+        // Keep the running service's fallback list aligned with the newly curated pool. Without
+        // this, a hot-switch can succeed while later failover still walks the old pre-refresh pool.
+        VapkVpnService.syncActivePool(subscriptionId, finalPool)
 
         val bestStable = eligibleResults.firstOrNull {
             stabilityResults[it.node.uniqueKey()]?.stable == true

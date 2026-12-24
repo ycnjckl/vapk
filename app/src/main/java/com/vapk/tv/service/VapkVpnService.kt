@@ -373,6 +373,13 @@ class VapkVpnService : VpnService() {
     }
 
     @Synchronized
+    fun syncActivePool(subscriptionId: String, pool: CandidatePool) {
+        if (activeSubscriptionId != subscriptionId) return
+        activePool = pool
+        VapkRuntime.update { it.copy(activePool = pool) }
+    }
+
+    @Synchronized
     private fun releaseCore() {
         runCatching { controller?.stopLoop() }
         runCatching { vpnInterface?.close() }
@@ -404,6 +411,10 @@ class VapkVpnService : VpnService() {
         executor.scheduleWithFixedDelay({
             try {
                 if (stopping || !isConnected()) return@scheduleWithFixedDelay
+                // Never run health failover while a full refresh is probing nodes: the probes use
+                // CPU/network and can make the active-path check look temporarily dead, which used
+                // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
+                if (VapkRuntime.state().updateRunning) return@scheduleWithFixedDelay
                 val healthy = ActivePathChecker.check(3000)
                 if (healthy) {
                     healthFailures = 0
@@ -437,14 +448,17 @@ class VapkVpnService : VpnService() {
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
         for (key in candidates) {
             if (stopping || !isConnected()) return null
+            // A refresh may have started between the periodic check and this failover attempt.
+            if (VapkRuntime.state().updateRunning) return null
             if (activeTagsByKey[key] == null) continue
             val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
             VapkRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
             if (!switchToNodeKey(key)) continue
             Thread.sleep(300)
             if (ActivePathChecker.check(3000)) {
+                AppRepository.setManualNodeKey(subscriptionId, key)
                 AppRepository.setLastGoodNodeKey(subscriptionId, key)
-                VapkRuntime.setUpdateState(false, "已自动切换到备用节点 ${node.name}")
+                VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到备用节点 ${node.name}")
                 return key
             }
         }
@@ -552,6 +566,9 @@ class VapkVpnService : VpnService() {
         fun switchNode(nodeKey: String): Boolean = instance?.switchToNodeKey(nodeKey) ?: false
         fun reloadWithPool(subscriptionId: String, pool: CandidatePool, selectedKey: String): Boolean =
             instance?.reloadCoreWithPool(subscriptionId, pool, selectedKey) ?: false
+        fun syncActivePool(subscriptionId: String, pool: CandidatePool) {
+            instance?.syncActivePool(subscriptionId, pool)
+        }
         fun isRunningInstance(): Boolean = instance?.isConnected() == true
     }
 }

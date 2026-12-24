@@ -8,6 +8,10 @@ import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.model.UserAgentMode
 import com.vapk.core.parser.ClashYamlParser
 import java.time.Instant
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
 
 interface SubscriptionFetcher {
     /** Returns the subscription body for the URL. Implementations should honour User-Agent/headers. */
@@ -65,21 +69,17 @@ class SubscriptionRefreshService(
     private val parser: ClashYamlParser = ClashYamlParser(),
     private val clock: () -> Long = { Instant.now().toEpochMilli() },
 ) {
-    fun refresh(config: SubscriptionConfig, attempts: Int = config.effectiveRefreshCount()): RefreshResult {
+    fun refresh(
+        config: SubscriptionConfig,
+        attempts: Int = config.effectiveRefreshCount(),
+    ): RefreshResult {
         val count = attempts.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT)
         val snapshots = ArrayList<ClashSubscription>()
         val failures = ArrayList<String>()
         val ua = resolveUserAgent(config)
         for (i in 1..count) {
-            val headers = linkedMapOf(
-                "User-Agent" to ua,
-                "Accept" to "*/*",
-                "Cache-Control" to "no-cache, no-store, max-age=0",
-                "Pragma" to "no-cache",
-                "X-Vapk-Refresh" to "$i-$count-${clock()}",
-            )
             try {
-                val body = fetcher.fetch(config.url, headers)
+                val body = fetcher.fetch(config.url, requestHeaders(ua, i, count, clock()))
                 snapshots.add(parser.parse(body))
             } catch (e: Exception) {
                 failures.add("refresh #$i failed: ${e.message ?: e.javaClass.simpleName}")
@@ -94,6 +94,70 @@ class SubscriptionRefreshService(
         }
         return RefreshResult(pool, count, failures, snapshots)
     }
+
+    /**
+     * Bootstrap fast path: races the configured refresh attempts in parallel and returns as soon
+     * as the first attempt yields a valid snapshot. Flaky/slow providers no longer delay the
+     * first usable node by the configured refresh count; a full merge runs on later refreshes.
+     */
+    fun refreshFastFirst(
+        config: SubscriptionConfig,
+        attempts: Int = config.effectiveRefreshCount(),
+    ): RefreshResult {
+        val count = attempts.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT)
+        if (count == 1) return refresh(config, 1)
+        val ua = resolveUserAgent(config)
+        val failures = ArrayList<String>()
+        val fetchPool = Executors.newFixedThreadPool(minOf(count, 4)) { r ->
+            Thread(r, "vapk-sub-fetch").apply { isDaemon = true }
+        }
+        val completion = ExecutorCompletionService<ClashSubscription>(fetchPool)
+        val futures = (1..count).map { index ->
+            completion.submit(Callable {
+                try {
+                    val body = fetcher.fetch(config.url, requestHeaders(ua, index, count, clock()))
+                    val snapshot = parser.parse(body)
+                    if (snapshot.nodes.isEmpty()) error("subscription returned no usable nodes")
+                    snapshot
+                } catch (e: Exception) {
+                    throw RuntimeException("refresh #$index failed: ${e.message ?: e.javaClass.simpleName}", e)
+                }
+            })
+        }
+        var snapshot: ClashSubscription? = null
+        try {
+            for (i in 0 until count) {
+                val future = completion.take()
+                try {
+                    snapshot = future.get()
+                } catch (e: ExecutionException) {
+                    failures.add(e.cause?.message ?: "refresh failed")
+                }
+                if (snapshot != null) {
+                    futures.forEach { it.cancel(true) }
+                    break
+                }
+            }
+        } finally {
+            fetchPool.shutdownNow()
+        }
+        val first = snapshot ?: throw SubscriptionRefreshException(
+            "All $count subscription refreshes failed: ${failures.joinToString("; ")}"
+        )
+        val pool = SubscriptionMerger.merge(listOf(first))
+        if (pool.nodes.isEmpty()) {
+            throw SubscriptionRefreshException("Subscription returned no usable nodes")
+        }
+        return RefreshResult(pool, 1, emptyList(), listOf(first))
+    }
+
+    private fun requestHeaders(ua: String, index: Int, count: Int, now: Long): Map<String, String> = linkedMapOf(
+        "User-Agent" to ua,
+        "Accept" to "*/*",
+        "Cache-Control" to "no-cache, no-store, max-age=0",
+        "Pragma" to "no-cache",
+        "X-Vapk-Refresh" to "$index-$count-$now",
+    )
 
     private fun resolveUserAgent(config: SubscriptionConfig): String = when (config.userAgentMode) {
         UserAgentMode.AUTO, UserAgentMode.MIHOMO -> SubscriptionConfig.DEFAULT_CLASH_USER_AGENT

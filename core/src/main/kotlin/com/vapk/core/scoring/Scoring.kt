@@ -150,14 +150,14 @@ object NodeSelector {
         if (!candidate.eligible) {
             return SelectionDecision(false, "candidate ineligible: ${candidate.reason}")
         }
+        // Never keep an unhealthy/ineligible active node when any eligible candidate exists. This
+        // is the only case where an unproven candidate can be promoted; otherwise stability is
+        // required to avoid flapping between fast but bursty nodes.
+        if (current == null || !currentHealthy || !current.eligible) {
+            return SelectionDecision(true, "active node unhealthy; switching to best eligible candidate")
+        }
         if (!candidateStable) {
             return SelectionDecision(false, "candidate not proven stable")
-        }
-        if (current == null) {
-            return SelectionDecision(true, "no active node and candidate is stable")
-        }
-        if (!currentHealthy || !current.eligible) {
-            return SelectionDecision(true, "active node unhealthy; switching to stable candidate")
         }
         if (!currentStable) {
             return SelectionDecision(true, "active node unstable; switching to stable candidate")

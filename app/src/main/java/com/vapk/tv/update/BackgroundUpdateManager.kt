@@ -49,6 +49,9 @@ object BackgroundUpdateManager {
     private const val STABILITY_TOP_N = 3
     private const val STABILITY_EXTRA_ROUNDS = 2
     private const val SUSTAINED_TOP_N = 8
+    // First install has no cached usable node. Probe a few candidates in parallel so a working
+    // node is found in seconds, while normal background refreshes keep the configured concurrency.
+    private const val BOOTSTRAP_PROBE_CONCURRENCY = 4
     private val refreshQueued = AtomicBoolean(false)
     private const val REFRESH_INTERVAL_MIN_MINUTES = 30
     private const val REFRESH_INTERVAL_MAX_MINUTES = 1440
@@ -121,13 +124,58 @@ object BackgroundUpdateManager {
         }
     }
 
+    private fun publishEarlyUsable(
+        subscriptionId: String,
+        pool: CandidatePool,
+        results: List<NodeProbe.Result>,
+        chosen: NodeProbe.Result,
+    ) {
+        val stored = results.sortedWith(
+            compareByDescending<NodeProbe.Result> { it.score.eligible }
+                .thenByDescending { it.score.score }
+                .thenByDescending { it.score.speedMbps }
+                .thenBy { it.score.latencyMs }
+        ).map { toStoredScore(it, stable = false) }
+        AppRepository.saveScores(subscriptionId, stored)
+        AppRepository.savePool(subscriptionId, pool)
+        val chosenKey = chosen.node.uniqueKey()
+        val prefs = AppRepository.loadPreferences()
+        val manualKey = AppRepository.getManualNodeKey(subscriptionId)
+        val lockedKey = manualKey?.takeIf { key -> pool.nodes.any { it.uniqueKey() == key } }
+        val selectedKey = if (!prefs.autoSelect && lockedKey != null) lockedKey else chosenKey
+        AppRepository.setManualNodeKey(subscriptionId, selectedKey)
+        AppRepository.setLastGoodNodeKey(subscriptionId, chosenKey)
+    }
+
+    private fun toStoredScore(r: NodeProbe.Result, stable: Boolean): StoredScore = StoredScore(
+        nodeKey = r.node.uniqueKey(),
+        nodeName = r.node.name,
+        speedMbps = r.score.speedMbps,
+        latencyMs = r.score.latencyMs,
+        successRate = r.score.successRate,
+        score = r.score.score,
+        label = r.score.label,
+        speedGrade = r.score.speedGrade.name,
+        latencyGrade = r.score.latencyGrade.name,
+        eligible = r.score.eligible,
+        reason = r.score.reason,
+        timestamp = System.currentTimeMillis(),
+        stable = stable,
+    )
+
     private fun doRefresh(context: Context, subscriptionId: String): RefreshOutcome {
         val all = AppRepository.loadSubscriptions()
         val config = all.firstOrNull { it.id == subscriptionId }
             ?: error("订阅不存在")
         val prefs = AppRepository.loadPreferences()
         val cachedPool = AppRepository.loadPool(subscriptionId)
+        val cachedScores = AppRepository.loadScores(subscriptionId)
         val lastUpdate = AppRepository.getLastUpdate(subscriptionId)
+        // No cached usable node (first install, cleared data, or all cached nodes failed):
+        // publish the first working node immediately so the VPN can start, then keep testing.
+        val cachedKeys = cachedPool?.nodes?.map { it.uniqueKey() }?.toSet().orEmpty()
+        val hasUsableCache = cachedKeys.isNotEmpty() && cachedScores.any { it.eligible && it.nodeKey in cachedKeys }
+        val bootstrapFastPath = !hasUsableCache
         val attempts = QuotaGuard.effectiveRefreshCount(
             config = config,
             hasCachedNodes = cachedPool?.nodes?.isNotEmpty() == true,
@@ -137,7 +185,11 @@ object BackgroundUpdateManager {
         VapkRuntime.setUpdateState(true, "正在刷新 ${config.name}（$attempts 组）...")
         val fetcher = HttpSubscriptionFetcher()
         val service = SubscriptionRefreshService(fetcher)
-        val result = service.refresh(config, attempts)
+        val result = if (bootstrapFastPath) {
+            service.refreshFastFirst(config, attempts)
+        } else {
+            service.refresh(config, attempts)
+        }
         val pool = result.pool
         // Native probe performs two HTTP attempts for each URL, so account for both download passes.
         // Quick pass runs the 65KB sample on every node; sustained pass + stability rounds run only
@@ -168,12 +220,17 @@ object BackgroundUpdateManager {
         }
 
         val quickResults = ArrayList<NodeProbe.Result>()
-        val concurrency = prefs.testConcurrency.coerceIn(1, 6)
-        val testPool = Executors.newFixedThreadPool(concurrency) { r ->
+        val configuredConcurrency = prefs.testConcurrency.coerceIn(1, 6)
+        val quickConcurrency = if (bootstrapFastPath) {
+            maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY)
+        } else configuredConcurrency
+        val testPool = Executors.newFixedThreadPool(quickConcurrency) { r ->
             Thread(r, "vapk-probe").apply { isDaemon = true }
         }
         val resultByKey = LinkedHashMap<String, NodeProbe.Result>()
         var consumedBytes = 0L
+        var earlyPublished = false
+        var earlyNodeName: String? = null
         try {
             // Stage 1: cheap latency + small real-download pass over every candidate.
             val completion = ExecutorCompletionService<NodeProbe.Result>(testPool)
@@ -187,9 +244,19 @@ object BackgroundUpdateManager {
                 if (r != null) {
                     quickResults.add(r)
                     resultByKey[r.node.uniqueKey()] = r
+                    if (bootstrapFastPath && !earlyPublished && r.score.eligible) {
+                        earlyPublished = true
+                        earlyNodeName = r.node.name
+                        publishEarlyUsable(subscriptionId, pool, resultByKey.values.toList(), r)
+                    }
                 }
                 val done = progress.incrementAndGet()
-                VapkRuntime.setUpdateState(true, "快速测速节点 $done/${pool.nodes.size}（后台）")
+                val status = if (earlyPublished) {
+                    "已找到可用节点 ${earlyNodeName ?: "首个可用节点"}，正在先启动连接；后台继续测速 $done/${pool.nodes.size}"
+                } else {
+                    "快速测速节点 $done/${pool.nodes.size}（后台）"
+                }
+                VapkRuntime.setUpdateState(true, status)
             }
             consumedBytes += quickResults.size.toLong() * NodeProbe.QUICK_SPEED_BYTES * 2L
 
@@ -270,22 +337,7 @@ object BackgroundUpdateManager {
                 .thenBy { it.score.latencyMs }
         )
         val stored = sortedResults.map { r ->
-            val key = r.node.uniqueKey()
-            StoredScore(
-                nodeKey = key,
-                nodeName = r.node.name,
-                speedMbps = r.score.speedMbps,
-                latencyMs = r.score.latencyMs,
-                successRate = r.score.successRate,
-                score = r.score.score,
-                label = r.score.label,
-                speedGrade = r.score.speedGrade.name,
-                latencyGrade = r.score.latencyGrade.name,
-                eligible = r.score.eligible,
-                reason = r.score.reason,
-                timestamp = System.currentTimeMillis(),
-                stable = stabilityResults[key]?.stable == true,
-            )
+            toStoredScore(r, stabilityResults[r.node.uniqueKey()]?.stable == true)
         }
         AppRepository.saveScores(subscriptionId, stored)
         // Commit the new pool only after its scores exist, so an interrupted refresh cannot leave
@@ -320,14 +372,35 @@ object BackgroundUpdateManager {
             if (best != null) {
                 if (selectionPrefs.autoSelect) {
                     val candidateStable = stabilityResults[best.node.uniqueKey()]?.stable == true
-                    val decision = NodeSelector.decideWithStability(
-                        current = currentScore,
-                        candidate = best.score,
-                        currentHealthy = currentHealthy,
-                        currentStable = currentStable,
-                        candidateStable = candidateStable,
-                        config = ScoringConfig(),
-                    )
+                    val decision = if (candidateStable) {
+                        NodeSelector.decideWithStability(
+                            current = currentScore,
+                            candidate = best.score,
+                            currentHealthy = currentHealthy,
+                            currentStable = currentStable,
+                            candidateStable = true,
+                            config = ScoringConfig(),
+                        )
+                    } else if (bootstrapFastPath) {
+                        // The active node was a provisional first-usable pick. Once the full test
+                        // finishes, a clearly better measured candidate should still replace it
+                        // even if the strict multi-round stability check was inconclusive.
+                        NodeSelector.decide(
+                            current = currentScore,
+                            candidate = best.score,
+                            currentHealthy = currentHealthy,
+                            config = ScoringConfig(),
+                        )
+                    } else {
+                        NodeSelector.decideWithStability(
+                            current = currentScore,
+                            candidate = best.score,
+                            currentHealthy = currentHealthy,
+                            currentStable = currentStable,
+                            candidateStable = false,
+                            config = ScoringConfig(),
+                        )
+                    }
                     if (currentKey == null || decision.switchToCandidate) {
                         selectedKey = best.node.uniqueKey()
                         AppRepository.setManualNodeKey(subscriptionId, selectedKey)

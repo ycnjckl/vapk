@@ -51,7 +51,7 @@ class SettingsActivity : Activity() {
         root.addView(UiKit.dividerSpace(this, 8))
 
         refreshInterval = edit("完整刷新间隔（分钟，默认 120；如 60 / 90 / 120，连接后超过该间隔自动刷新）", InputType.TYPE_CLASS_NUMBER)
-        concurrency = edit("测速并发数（建议 1，首次逐个测）", InputType.TYPE_CLASS_NUMBER)
+        concurrency = edit("后台测速并发数（默认 1；首次找可用节点时自动临时并发）", InputType.TYPE_CLASS_NUMBER)
         speedBytes = edit("单节点下载测试字节数", InputType.TYPE_CLASS_NUMBER)
         latencyUrl = edit("延迟测试 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         speedUrl = edit("下载测速 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)

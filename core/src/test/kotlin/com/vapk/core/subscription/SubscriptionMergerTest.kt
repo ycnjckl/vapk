@@ -72,6 +72,27 @@ class SubscriptionMergerTest {
     }
 
     @Test
+    fun fastRefreshReturnsFirstSuccessfulAttemptWithoutWaitingForSlowOnes() {
+        val fetcher = object : SubscriptionFetcher {
+            override fun fetch(url: String, headers: Map<String, String>): String {
+                return when (headers["X-Vapk-Refresh"]!!.substringBefore("-")) {
+                    "1" -> {
+                        Thread.sleep(3000)
+                        "proxies: [{name: slow, type: vless, server: slow.example.com, port: 443, uuid: u, tls: true, network: ws}]"
+                    }
+                    "2" -> "proxies: [{name: fast, type: vless, server: fast.example.com, port: 443, uuid: u, tls: true, network: ws}]"
+                    else -> throw RuntimeException("temporary error")
+                }
+            }
+        }
+        val started = System.currentTimeMillis()
+        val result = SubscriptionRefreshService(fetcher).refreshFastFirst(config())
+        val elapsed = System.currentTimeMillis() - started
+        assertEquals(listOf("fast.example.com"), result.pool.nodes.map { it.server })
+        assertTrue("fast refresh should not wait for slow attempt, took ${elapsed}ms", elapsed < 2000)
+    }
+
+    @Test
     fun refreshToleratesPartialFailure() {
         var calls = 0
         val fetcher = object : SubscriptionFetcher {

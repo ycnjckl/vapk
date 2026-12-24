@@ -222,6 +222,10 @@ class SubscriptionActivity : Activity() {
                     AppRepository.setActiveSubscriptionId(config.id)
                 }
                 VapkRuntime.refreshSubscriptionInfo()
+                BackgroundUpdateManager.maybeRefreshIfStale(config.id)
+                if (existing == null) {
+                    Toast.makeText(this, "订阅已保存，正在后台寻找可用节点", Toast.LENGTH_SHORT).show()
+                }
                 reload()
             }
             .show()

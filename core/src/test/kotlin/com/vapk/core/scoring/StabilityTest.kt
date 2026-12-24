@@ -88,8 +88,12 @@ class StabilityTest {
         assertTrue(
             NodeSelector.decideWithStability(current, small, true, currentStable = false, candidateStable = true, config).switchToCandidate
         )
-        assertFalse(
+        assertTrue(
             NodeSelector.decideWithStability(current, big, currentHealthy = false, currentStable = false, candidateStable = false, config).switchToCandidate
+        )
+        val bad = NodeScore(0.0, 0, 0.0, Grade.D, Grade.D, 0.0, false, "bad")
+        assertFalse(
+            NodeSelector.decideWithStability(current, bad, currentHealthy = false, currentStable = false, candidateStable = false, config).switchToCandidate
         )
     }
 }

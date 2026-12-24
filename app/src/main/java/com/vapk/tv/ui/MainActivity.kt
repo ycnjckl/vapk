@@ -28,6 +28,7 @@ class MainActivity : Activity(), RuntimeListener {
     private lateinit var errorView: TextView
     private lateinit var connectButton: Button
     private var autoConnectChecked = false
+    private var connectWhenReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,15 +53,26 @@ class MainActivity : Activity(), RuntimeListener {
     }
 
     private fun maybeAutoConnect(): Boolean {
-        if (autoConnectChecked) return false
-        autoConnectChecked = true
+        if (autoConnectChecked && !connectWhenReady) return false
         val prefs = AppRepository.loadPreferences()
-        val sub = AppRepository.activeSubscription()
-        if (!prefs.autoConnect || sub == null) return false
+        val sub = AppRepository.activeSubscription() ?: return false
+        if (!prefs.autoConnect && !connectWhenReady) {
+            autoConnectChecked = true
+            return false
+        }
         if (AppRepository.loadPool(sub.id)?.nodes.isNullOrEmpty()) return false
-        if (VapkRuntime.state().connected) return false
-        if (VpnService.prepare(this) == null) {
-            startService(Intent(this, VapkVpnService::class.java).setAction(VapkVpnService.ACTION_START))
+        if (VapkRuntime.state().connected) {
+            autoConnectChecked = true
+            connectWhenReady = false
+            return false
+        }
+        autoConnectChecked = true
+        connectWhenReady = false
+        val consent = VpnService.prepare(this)
+        if (consent != null) {
+            startActivityForResult(consent, REQ_VPN)
+        } else {
+            startVpnService()
         }
         return true
     }
@@ -133,7 +145,14 @@ class MainActivity : Activity(), RuntimeListener {
             return
         }
         if (AppRepository.loadPool(sub.id)?.nodes.isNullOrEmpty()) {
-            Toast.makeText(this, "请先刷新订阅", Toast.LENGTH_SHORT).show()
+            connectWhenReady = true
+            autoConnectChecked = false
+            if (VapkRuntime.state().updateRunning) {
+                Toast.makeText(this, "正在刷新订阅，找到可用节点后将自动连接", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "正在寻找可用节点，找到后将自动连接", Toast.LENGTH_SHORT).show()
+                BackgroundUpdateManager.refresh(applicationContext, sub.id)
+            }
             return
         }
         val consent = VpnService.prepare(this)
@@ -145,6 +164,8 @@ class MainActivity : Activity(), RuntimeListener {
     }
 
     private fun startVpnService() {
+        autoConnectChecked = true
+        connectWhenReady = false
         startService(Intent(this, VapkVpnService::class.java).setAction(VapkVpnService.ACTION_START))
         Toast.makeText(this, "正在后台启动 Xray...", Toast.LENGTH_SHORT).show()
     }
@@ -173,7 +194,10 @@ class MainActivity : Activity(), RuntimeListener {
     }
 
     override fun onRuntimeChanged(state: RuntimeState) {
-        runOnUiThread { render(state) }
+        runOnUiThread {
+            render(state)
+            if (!state.connected) maybeAutoConnect()
+        }
     }
 
     private fun render(state: RuntimeState) {

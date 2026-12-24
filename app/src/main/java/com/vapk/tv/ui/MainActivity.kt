@@ -80,7 +80,7 @@ class MainActivity : Activity(), RuntimeListener {
     private fun buildUi(): ScrollView {
         val root = UiKit.container(this)
         val title = UiKit.textView(this, "Vapk · Android TV", 30f, UiKit.TEXT, bold = true)
-        val subtitle = UiKit.textView(this, "Xray 核心 · Clash 订阅 · 速度优先自动选择", 15f, UiKit.MUTED)
+        val subtitle = UiKit.textView(this, "自动连接 · 自动选节点 · 智能分流", 15f, UiKit.MUTED)
         root.addView(title)
         root.addView(subtitle)
         root.addView(UiKit.dividerSpace(this, 14))
@@ -117,7 +117,7 @@ class MainActivity : Activity(), RuntimeListener {
         root.addView(UiKit.actionButton(this, "设置") {
             startActivity(Intent(this, SettingsActivity::class.java))
         })
-        root.addView(UiKit.actionButton(this, "更新 gfwlist / geosite 规则") {
+        root.addView(UiKit.actionButton(this, "更新分流规则（一般不用点）") {
             Toast.makeText(this, "规则更新已在后台开始", Toast.LENGTH_SHORT).show()
             BackgroundUpdateManager.updateRules(applicationContext) { result ->
                 runOnUiThread {

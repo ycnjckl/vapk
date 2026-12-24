@@ -4,8 +4,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.os.Bundle
 import android.text.InputType
+import android.view.View
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -36,28 +38,77 @@ class SettingsActivity : Activity() {
     private fun buildUi(): ScrollView {
         val root = UiKit.container(this)
         root.addView(UiKit.textView(this, "设置", 28f, UiKit.TEXT, bold = true))
-        root.addView(UiKit.textView(this, "Xray 核心：${XrayNative.version()}", 15f, UiKit.MUTED))
-        val updated = AppRepository.getRuleUpdatedAt()
-        val updatedText = if (updated > 0) SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(updated)) else "尚未更新（使用内置回退）"
-        root.addView(UiKit.textView(this, "规则更新时间：$updatedText", 15f, UiKit.MUTED))
-        root.addView(UiKit.dividerSpace(this, 12))
+        root.addView(helper("日常使用只需要打开下面的开关，高级选项一般不用改。"))
+        root.addView(UiKit.dividerSpace(this, 8))
 
         autoStart = checkBox("开机自动启动")
-        autoConnect = checkBox("启动后自动连接")
-        autoSelect = checkBox("自动选择节点（下载速度优先；关闭后在节点列表手动选择地区）")
+        autoConnect = checkBox("打开 App 后自动连接")
+        autoSelect = checkBox("自动选择最快的节点")
         root.addView(autoStart)
         root.addView(autoConnect)
         root.addView(autoSelect)
-        root.addView(UiKit.dividerSpace(this, 8))
+        root.addView(helper("关闭“自动选择”后，可以在“节点与评分”里手动指定节点。"))
+        root.addView(UiKit.dividerSpace(this, 12))
 
-        refreshInterval = edit("完整刷新间隔（分钟，默认 120；如 60 / 90 / 120，连接后超过该间隔自动刷新）", InputType.TYPE_CLASS_NUMBER)
-        concurrency = edit("后台测速并发数（默认 1；首次找可用节点时自动临时并发）", InputType.TYPE_CLASS_NUMBER)
-        speedBytes = edit("单节点下载测试字节数", InputType.TYPE_CLASS_NUMBER)
-        latencyUrl = edit("延迟测试 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        speedUrl = edit("下载测速 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        gfwUrl = edit("gfwlist 更新 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        geositeUrl = edit("geosite 更新 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        listOf(refreshInterval, concurrency, speedBytes, latencyUrl, speedUrl, gfwUrl, geositeUrl).forEach { root.addView(it) }
+        val advancedContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val advancedToggle = checkBox("高级选项（一般不用改）").apply {
+            setTextColor(UiKit.MUTED)
+            setOnCheckedChangeListener { _, checked ->
+                advancedContainer.visibility = if (checked) View.VISIBLE else View.GONE
+            }
+        }
+        root.addView(advancedToggle)
+        root.addView(advancedContainer)
+
+        val updated = AppRepository.getRuleUpdatedAt()
+        val updatedText = if (updated > 0) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(updated))
+        } else {
+            "尚未更新（使用内置规则）"
+        }
+        advancedContainer.addView(helper("Xray 核心：${XrayNative.version()}"))
+        advancedContainer.addView(helper("分流规则更新时间：$updatedText"))
+
+        advancedContainer.addView(advancedFieldLabel("自动刷新间隔（分钟）"))
+        refreshInterval = edit("例如 120", InputType.TYPE_CLASS_NUMBER)
+        advancedContainer.addView(refreshInterval)
+        advancedContainer.addView(helper("连接后超过这个时间会自动更新节点，默认 120 分钟。"))
+
+        advancedContainer.addView(advancedFieldLabel("后台测速并发数"))
+        concurrency = edit("默认 1", InputType.TYPE_CLASS_NUMBER)
+        advancedContainer.addView(concurrency)
+        advancedContainer.addView(helper("同时测试的节点数量。平时保持默认 1 即可；首次安装找可用节点时会自动临时加速。"))
+
+        advancedContainer.addView(advancedFieldLabel("单个节点测速下载量（字节）"))
+        speedBytes = edit("默认 1048576", InputType.TYPE_CLASS_NUMBER)
+        advancedContainer.addView(speedBytes)
+        advancedContainer.addView(helper("测速时每个节点下载多少数据，默认 1048576（约 1MB），一般不用改。"))
+
+        advancedContainer.addView(advancedFieldLabel("延迟测试地址"))
+        latencyUrl = edit("默认即可", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        advancedContainer.addView(latencyUrl)
+        advancedContainer.addView(helper("用来判断节点是否能连通，默认地址可用，一般不用改。"))
+
+        advancedContainer.addView(advancedFieldLabel("下载测速地址"))
+        speedUrl = edit("默认即可", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        advancedContainer.addView(speedUrl)
+        advancedContainer.addView(helper("用来测试节点下载速度，默认地址可用，一般不用改。"))
+
+        advancedContainer.addView(advancedFieldLabel("gfwlist 规则地址"))
+        gfwUrl = edit("默认即可", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        advancedContainer.addView(gfwUrl)
+        advancedContainer.addView(helper("智能分流使用的规则来源之一，默认即可。"))
+
+        advancedContainer.addView(advancedFieldLabel("geosite 规则地址"))
+        geositeUrl = edit("默认即可", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        advancedContainer.addView(geositeUrl)
+        advancedContainer.addView(helper("用来识别国内/国外网站，默认即可。"))
+
+        advancedContainer.addView(UiKit.dividerSpace(this, 8))
+        advancedContainer.addView(UiKit.actionButton(this, "查看诊断日志") { showXrayLogs() })
 
         root.addView(UiKit.dividerSpace(this, 12))
         root.addView(UiKit.actionButton(this, "保存设置") {
@@ -65,15 +116,19 @@ class SettingsActivity : Activity() {
             Toast.makeText(this, "设置已保存", Toast.LENGTH_SHORT).show()
             finish()
         })
-        root.addView(UiKit.actionButton(this, "查看 Xray 日志") {
-            showXrayLogs()
-        })
         root.addView(UiKit.actionButton(this, "取消") { finish() })
         return ScrollView(this).apply {
             setBackgroundColor(UiKit.BG)
             addView(root)
         }
     }
+
+    private fun helper(text: String): TextView = UiKit.textView(this, text, 13f, UiKit.MUTED)
+
+    private fun advancedFieldLabel(text: String): TextView =
+        UiKit.textView(this, text, 15f, UiKit.TEXT, bold = true).apply {
+            setPadding(0, UiKit.dp(this@SettingsActivity, 10), 0, 0)
+        }
 
     private fun checkBox(label: String): CheckBox = CheckBox(this).apply {
         text = label

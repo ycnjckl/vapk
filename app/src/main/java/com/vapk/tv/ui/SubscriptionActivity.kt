@@ -4,12 +4,14 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.os.Bundle
 import android.text.InputType
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
-import android.widget.ArrayAdapter
 import android.widget.TextView
 import android.widget.Toast
 import com.vapk.core.model.RuleMode
@@ -37,9 +39,9 @@ class SubscriptionActivity : Activity() {
     private fun buildUi(): ScrollView {
         val root = UiKit.container(this)
         root.addView(UiKit.textView(this, "订阅管理", 28f, UiKit.TEXT, bold = true))
-        root.addView(UiKit.textView(this, "支持 Clash YAML 订阅；默认刷新 3 组去重后测试节点。", 15f, UiKit.MUTED))
+        root.addView(UiKit.textView(this, "添加订阅后会自动寻找可用节点并连接，不需要手动测速。", 15f, UiKit.MUTED))
         root.addView(UiKit.dividerSpace(this, 12))
-        emptyView = UiKit.textView(this, "暂无订阅，点击下方“添加订阅”。", 18f, UiKit.MUTED)
+        emptyView = UiKit.textView(this, "还没有订阅，点击下面的“添加订阅”开始。", 18f, UiKit.MUTED)
         listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(emptyView)
         root.addView(listContainer)
@@ -52,11 +54,17 @@ class SubscriptionActivity : Activity() {
         }
     }
 
+    private fun ruleLabel(mode: RuleMode, preserveProviderRules: Boolean): String = when {
+        mode == RuleMode.GFWLIST_GEOSITE -> "智能分流"
+        preserveProviderRules -> "订阅规则"
+        else -> "全部走代理"
+    }
+
     private fun reload() {
         val subs = AppRepository.loadSubscriptions()
         val activeId = AppRepository.getActiveSubscriptionId() ?: subs.firstOrNull()?.id
         listContainer.removeAllViews()
-        emptyView.visibility = if (subs.isEmpty()) android.view.View.VISIBLE else android.view.View.GONE
+        emptyView.visibility = if (subs.isEmpty()) View.VISIBLE else View.GONE
         subs.forEach { sub ->
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -68,10 +76,12 @@ class SubscriptionActivity : Activity() {
                 ).apply { topMargin = UiKit.dp(this@SubscriptionActivity, 10) }
             }
             val activeMark = if (sub.id == activeId) "【当前】" else if (!sub.enabled) "【已禁用】" else ""
+            val extras = ArrayList<String>()
+            if (sub.quotaLimited) extras.add("省流量模式")
+            val suffix = if (extras.isEmpty()) "" else " · ${extras.joinToString(" · ")}"
             val title = UiKit.textView(
                 this,
-                "$activeMark${sub.name} · ${sub.ruleMode.name} · 刷新${sub.refreshCount}组" +
-                    if (sub.quotaLimited) " · 限额${sub.dailyTestBudgetMb}MB/日" else "",
+                "$activeMark${sub.name} · ${ruleLabel(sub.ruleMode, sub.preserveProviderRules)}$suffix",
                 18f, if (sub.id == activeId) UiKit.ACCENT else UiKit.TEXT, bold = true
             )
             val url = UiKit.textView(this, maskUrl(sub.url), 13f, UiKit.MUTED)
@@ -89,8 +99,8 @@ class SubscriptionActivity : Activity() {
                     reload()
                 }
             })
-            row1.addView(UiKit.smallButton(this, "刷新测试") {
-                Toast.makeText(this, "后台更新 ${sub.name}（${sub.refreshCount}组）", Toast.LENGTH_SHORT).show()
+            row1.addView(UiKit.smallButton(this, "刷新节点") {
+                Toast.makeText(this, "正在后台更新 ${sub.name}", Toast.LENGTH_SHORT).show()
                 BackgroundUpdateManager.refresh(applicationContext, sub.id) { outcome ->
                     runOnUiThread {
                         val msg = if (outcome.error != null) "更新失败：${outcome.error}" else outcome.message
@@ -121,7 +131,7 @@ class SubscriptionActivity : Activity() {
             val host = uri.host ?: ""
             val scheme = uri.scheme ?: "https"
             if (host.isBlank()) "$scheme://***" else "$scheme://$host/***"
-        }.getOrElse { "订阅 URL 已隐藏" }
+        }.getOrElse { "订阅地址已隐藏" }
     }
 
     private fun showEditDialog(existing: SubscriptionConfig?) {
@@ -129,80 +139,172 @@ class SubscriptionActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(UiKit.dp(this@SubscriptionActivity, 24), UiKit.dp(this@SubscriptionActivity, 8), UiKit.dp(this@SubscriptionActivity, 24), 0)
         }
+        fun fieldLabel(text: String): TextView =
+            UiKit.textView(this, text, 15f, UiKit.TEXT, bold = true).apply {
+                setPadding(0, UiKit.dp(this@SubscriptionActivity, 8), 0, 0)
+            }
+        fun helper(text: String): TextView = UiKit.textView(this, text, 13f, UiKit.MUTED)
+
+        form.addView(helper("不知道选什么就保持默认，填好订阅链接后点“保存”即可。"))
+        form.addView(fieldLabel("名称"))
         val nameEdit = EditText(this).apply {
-            hint = "名称"
+            hint = "给订阅起个名字，例如：我的订阅"
             setText(existing?.name ?: "")
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
         }
+        form.addView(nameEdit)
+
+        form.addView(fieldLabel("订阅链接"))
         val urlEdit = EditText(this).apply {
-            hint = "订阅 URL（Clash YAML）"
+            hint = "把服务商提供的订阅链接粘贴到这里"
             setText(existing?.url ?: "")
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
+        form.addView(urlEdit)
+        form.addView(helper("保存后会自动刷新并连接，无需再手动点测速。"))
+
+        form.addView(fieldLabel("分流规则"))
+        val ruleOptions = listOf(
+            "智能分流（推荐）",
+            "使用订阅自带规则",
+            "全部走代理",
+        )
+        val initialRuleOption = when {
+            existing == null -> 0
+            existing.ruleMode == RuleMode.GFWLIST_GEOSITE -> 0
+            existing.preserveProviderRules -> 1
+            else -> 2
+        }
+        val ruleSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@SubscriptionActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                ruleOptions,
+            )
+            setSelection(initialRuleOption)
+        }
+        val ruleDesc = helper("")
+        fun showRuleDesc(position: Int) {
+            ruleDesc.text = when (position) {
+                0 -> "国内网站直连，国外网站自动走代理。不知道选哪个就保持这个。"
+                1 -> "按照订阅里服务商提供的规则分流；适合规则完整、自带分流规则的订阅。"
+                else -> "所有网站都走代理，速度可能更慢、流量消耗更大，一般不用选。"
+            }
+        }
+        showRuleDesc(initialRuleOption)
+        ruleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                showRuleDesc(position)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        form.addView(ruleSpinner)
+        form.addView(ruleDesc)
+
+        val advanced = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val advancedToggle = CheckBox(this).apply {
+            text = "更多选项（一般不用改）"
+            textSize = 15f
+            setTextColor(UiKit.MUTED)
+            isFocusable = true
+            isFocusableInTouchMode = false
+        }
+        advancedToggle.setOnCheckedChangeListener { _, checked ->
+            advanced.visibility = if (checked) View.VISIBLE else View.GONE
+        }
+        form.addView(UiKit.dividerSpace(this, 6))
+        form.addView(advancedToggle)
+
+        advanced.addView(fieldLabel("刷新次数"))
         val refreshEdit = EditText(this).apply {
-            hint = "刷新组数（默认 3）"
+            hint = "默认 3"
             setText((existing?.refreshCount ?: 3).toString())
             inputType = InputType.TYPE_CLASS_NUMBER
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
         }
+        advanced.addView(refreshEdit)
+        advanced.addView(helper("每次刷新向服务商请求的次数。数字越大可能找到更多节点，但首次会更慢；一般保持 3。"))
+
+        val quotaCheck = CheckBox(this).apply {
+            text = "这是按流量计费的订阅（省流量模式）"
+            isChecked = existing?.quotaLimited ?: false
+            textSize = 15f
+            setTextColor(UiKit.TEXT)
+            isFocusable = true
+            isFocusableInTouchMode = false
+            setPadding(0, UiKit.dp(this@SubscriptionActivity, 8), 0, 0)
+        }
+        advanced.addView(quotaCheck)
+        advanced.addView(helper("开启后会减少重复刷新和测速，更省流量；没有流量限制的订阅不要开启。"))
+
+        val quotaFields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (quotaCheck.isChecked) View.VISIBLE else View.GONE
+        }
+        quotaFields.addView(fieldLabel("缓存刷新间隔（小时）"))
         val intervalEdit = EditText(this).apply {
-            hint = "限额订阅缓存节奏（小时，仅限额保护生效）"
+            hint = "默认 12"
             setText((existing?.updateIntervalHours ?: 12).toString())
             inputType = InputType.TYPE_CLASS_NUMBER
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
         }
-        val ruleModes = listOf(RuleMode.EDGETUNNEL_BUILTIN, RuleMode.GFWLIST_GEOSITE, RuleMode.CUSTOM)
-        val ruleSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@SubscriptionActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                ruleModes.map {
-                    when (it) {
-                        RuleMode.EDGETUNNEL_BUILTIN -> "edgetunnel 内置规则"
-                        RuleMode.GFWLIST_GEOSITE -> "gfwlist + geosite"
-                        RuleMode.CUSTOM -> "自定义/保留规则"
-                    }
-                },
-            )
-            setSelection(ruleModes.indexOf(existing?.ruleMode ?: RuleMode.GFWLIST_GEOSITE).coerceAtLeast(0))
-        }
-        val quotaCheck = CheckBox(this).apply {
-            text = "限额订阅保护（减少重复刷新/测速）"
-            isChecked = existing?.quotaLimited ?: false
-            setTextColor(UiKit.TEXT)
-        }
+        quotaFields.addView(intervalEdit)
+        quotaFields.addView(helper("开启省流量模式后，多久才重新拉取一次订阅，默认 12 小时。"))
+
+        quotaFields.addView(fieldLabel("每日测速流量上限（MB）"))
         val budgetEdit = EditText(this).apply {
-            hint = "每日测速流量预算（MB，默认 100）"
+            hint = "默认 100"
             setText((existing?.dailyTestBudgetMb ?: 100).toString())
             inputType = InputType.TYPE_CLASS_NUMBER
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
         }
-        val preserveCheck = CheckBox(this).apply {
-            text = "保留服务商分流规则"
-            isChecked = existing?.preserveProviderRules ?: true
-            setTextColor(UiKit.TEXT)
+        quotaFields.addView(budgetEdit)
+        quotaFields.addView(helper("省流量模式下，每天用于测速的流量上限，默认 100 MB。"))
+        advanced.addView(quotaFields)
+        quotaCheck.setOnCheckedChangeListener { _, checked ->
+            quotaFields.visibility = if (checked) View.VISIBLE else View.GONE
         }
-        listOf(nameEdit, urlEdit, refreshEdit, intervalEdit, UiKit.textView(this, "规则模式", 15f, UiKit.MUTED), ruleSpinner, quotaCheck, budgetEdit, preserveCheck).forEach { form.addView(it) }
+        form.addView(advanced)
 
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "添加订阅" else "编辑订阅")
-            .setView(form)
+            .setView(ScrollView(this).apply { addView(form) })
             .setNegativeButton("取消", null)
             .setPositiveButton("保存") { _, _ ->
                 val name = nameEdit.text.toString().trim().ifBlank { "订阅" }
                 val url = urlEdit.text.toString().trim()
                 if (url.isBlank()) {
-                    Toast.makeText(this, "订阅 URL 不能为空", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "请先填写订阅链接", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 val refresh = refreshEdit.text.toString().toIntOrNull()?.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT) ?: 3
                 val interval = intervalEdit.text.toString().toIntOrNull()?.coerceIn(1, 168) ?: 12
+                val ruleMode: RuleMode
+                val preserveProviderRules: Boolean
+                when (ruleSpinner.selectedItemPosition) {
+                    1 -> {
+                        ruleMode = RuleMode.EDGETUNNEL_BUILTIN
+                        preserveProviderRules = true
+                    }
+                    2 -> {
+                        ruleMode = RuleMode.CUSTOM
+                        preserveProviderRules = false
+                    }
+                    else -> {
+                        ruleMode = RuleMode.GFWLIST_GEOSITE
+                        preserveProviderRules = true
+                    }
+                }
                 val config = (existing ?: SubscriptionConfig(
                     id = UUID.randomUUID().toString(),
                     name = name,
@@ -212,10 +314,10 @@ class SubscriptionActivity : Activity() {
                     url = url,
                     refreshCount = refresh,
                     updateIntervalHours = interval,
-                    ruleMode = ruleModes[ruleSpinner.selectedItemPosition.coerceIn(0, ruleModes.size - 1)],
+                    ruleMode = ruleMode,
                     quotaLimited = quotaCheck.isChecked,
                     dailyTestBudgetMb = budgetEdit.text.toString().toIntOrNull()?.coerceIn(1, 2000) ?: 100,
-                    preserveProviderRules = preserveCheck.isChecked,
+                    preserveProviderRules = preserveProviderRules,
                 )
                 AppRepository.upsertSubscription(config)
                 if (AppRepository.getActiveSubscriptionId() == null) {

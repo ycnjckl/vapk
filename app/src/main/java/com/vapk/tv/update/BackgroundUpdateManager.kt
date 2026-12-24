@@ -23,6 +23,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class RefreshOutcome(
@@ -47,7 +48,10 @@ data class RefreshOutcome(
 object BackgroundUpdateManager {
     private const val STABILITY_TOP_N = 3
     private const val STABILITY_EXTRA_ROUNDS = 2
-    private const val STARTUP_REFRESH_MIN_INTERVAL_MS = 30 * 60 * 1000L
+    private const val SUSTAINED_TOP_N = 8
+    private val refreshQueued = AtomicBoolean(false)
+    private const val REFRESH_INTERVAL_MIN_MINUTES = 30
+    private const val REFRESH_INTERVAL_MAX_MINUTES = 1440
 
     private val single = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "vapk-update").apply { isDaemon = true }
@@ -58,6 +62,7 @@ object BackgroundUpdateManager {
         subscriptionId: String,
         onDone: (RefreshOutcome) -> Unit = {},
     ) {
+        if (!refreshQueued.compareAndSet(false, true)) return
         single.execute {
             val outcome = try {
                 doRefresh(context, subscriptionId)
@@ -76,6 +81,8 @@ object BackgroundUpdateManager {
                     message = "更新失败",
                     error = t.message ?: t.javaClass.simpleName,
                 )
+            } finally {
+                refreshQueued.set(false)
             }
             VapkRuntime.setUpdateState(false, if (outcome.error == null) outcome.message else "更新失败: ${outcome.error}")
             onDone(outcome)
@@ -87,9 +94,21 @@ object BackgroundUpdateManager {
      * and stability test when the cached snapshot is stale (or never tested).
      */
     fun onServiceConnected(subscriptionId: String) {
+        maybeRefreshIfStale(subscriptionId)
+    }
+
+    /** Shared stale check used by connection startup, app foreground and the periodic timer. */
+    fun maybeRefreshIfStale(subscriptionId: String) {
         val last = AppRepository.getLastUpdate(subscriptionId) ?: 0L
         val now = System.currentTimeMillis()
-        if (last > 0L && now - last < STARTUP_REFRESH_MIN_INTERVAL_MS) return
+        val prefs = AppRepository.loadPreferences()
+        val intervalMinutes = prefs.refreshIntervalMinutes.coerceIn(
+            REFRESH_INTERVAL_MIN_MINUTES,
+            REFRESH_INTERVAL_MAX_MINUTES,
+        )
+        val intervalMs = intervalMinutes * 60_000L
+        if (last > 0L && now - last < intervalMs) return
+        if (refreshQueued.get() || VapkRuntime.state().updateRunning) return
         refresh(VapkRuntime.context(), subscriptionId)
     }
 
@@ -119,19 +138,20 @@ object BackgroundUpdateManager {
         val fetcher = HttpSubscriptionFetcher()
         val service = SubscriptionRefreshService(fetcher)
         val result = service.refresh(config, attempts)
-        val now = System.currentTimeMillis()
-        AppRepository.upsertSubscription(config.copy(lastUpdatedAt = now))
-        AppRepository.setLastUpdate(subscriptionId, now)
-        AppRepository.savePool(subscriptionId, result.pool)
-
         val pool = result.pool
         // Native probe performs two HTTP attempts for each URL, so account for both download passes.
-        // Extra budget covers stability re-test rounds for the active node and top candidates.
-        val plannedBytes = (pool.nodes.size.toLong() + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
-            prefs.speedTestBytes.toLong() * 2L
+        // Quick pass runs the 65KB sample on every node; sustained pass + stability rounds run only
+        // on shortlisted candidates with the configured larger download.
+        val plannedBytes = (pool.nodes.size.toLong() * NodeProbe.QUICK_SPEED_BYTES +
+            (SUSTAINED_TOP_N.toLong() + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
+            prefs.speedTestBytes.toLong()) * 2L
         val usedBytesToday = AppRepository.getTestBytesUsedToday(subscriptionId)
         val canTest = QuotaGuard.canRunSpeedTest(config, usedBytesToday = usedBytesToday, plannedBytes = plannedBytes)
         if (!canTest) {
+            val skippedNow = System.currentTimeMillis()
+            AppRepository.upsertSubscription(config.copy(lastUpdatedAt = skippedNow))
+            AppRepository.setLastUpdate(subscriptionId, skippedNow)
+            AppRepository.savePool(subscriptionId, pool)
             return RefreshOutcome(
                 subscriptionId = subscriptionId,
                 nodeCount = pool.nodes.size,
@@ -147,29 +167,70 @@ object BackgroundUpdateManager {
             )
         }
 
-        val results = ArrayList<NodeProbe.Result>()
+        val quickResults = ArrayList<NodeProbe.Result>()
         val concurrency = prefs.testConcurrency.coerceIn(1, 6)
         val testPool = Executors.newFixedThreadPool(concurrency) { r ->
             Thread(r, "vapk-probe").apply { isDaemon = true }
         }
+        val resultByKey = LinkedHashMap<String, NodeProbe.Result>()
+        var consumedBytes = 0L
         try {
+            // Stage 1: cheap latency + small real-download pass over every candidate.
             val completion = ExecutorCompletionService<NodeProbe.Result>(testPool)
             pool.nodes.forEach { node ->
-                completion.submit(Callable { NodeProbe.probe(node, prefs) })
+                completion.submit(Callable { NodeProbe.probeQuick(node, prefs) })
             }
             val progress = AtomicInteger(0)
             repeat(pool.nodes.size) {
                 val future = completion.take()
                 val r = runCatching { future.get() }.getOrNull()
-                if (r != null) results.add(r)
+                if (r != null) {
+                    quickResults.add(r)
+                    resultByKey[r.node.uniqueKey()] = r
+                }
                 val done = progress.incrementAndGet()
-                VapkRuntime.setUpdateState(true, "正在测试节点 $done/${pool.nodes.size}（后台）")
+                VapkRuntime.setUpdateState(true, "快速测速节点 $done/${pool.nodes.size}（后台）")
+            }
+            consumedBytes += quickResults.size.toLong() * NodeProbe.QUICK_SPEED_BYTES * 2L
+
+            // Stage 2: sustained 1MB-style download on the shortlist so bursty nodes don't win.
+            val activeSubIdStage = AppRepository.getActiveSubscriptionId()
+            val runtimeKeyStage = if (activeSubIdStage == null || activeSubIdStage == subscriptionId) {
+                VapkRuntime.state().activeNodeKey
+            } else null
+            val shortlistKeys = LinkedHashSet<String>()
+            runtimeKeyStage?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
+            AppRepository.getManualNodeKey(subscriptionId)
+                ?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
+            quickResults.sortedWith(
+                compareByDescending<NodeProbe.Result> { it.score.eligible }
+                    .thenByDescending { it.score.score }
+                    .thenByDescending { it.score.speedMbps }
+            ).map { it.node.uniqueKey() }.take(SUSTAINED_TOP_N).forEach(shortlistKeys::add)
+            val shortlistNodes = shortlistKeys.mapNotNull { key -> pool.nodes.firstOrNull { it.uniqueKey() == key } }
+            if (shortlistNodes.isNotEmpty()) {
+                val completion2 = ExecutorCompletionService<NodeProbe.Result>(testPool)
+                shortlistNodes.forEach { node ->
+                    completion2.submit(Callable { NodeProbe.probeSustained(node, prefs) })
+                }
+                val progress2 = AtomicInteger(0)
+                var sustainedCount = 0
+                repeat(shortlistNodes.size) {
+                    val future = completion2.take()
+                    val r = runCatching { future.get() }.getOrNull()
+                    if (r != null) {
+                        resultByKey[r.node.uniqueKey()] = r
+                        sustainedCount++
+                    }
+                    val done = progress2.incrementAndGet()
+                    VapkRuntime.setUpdateState(true, "持续测速 $done/${shortlistNodes.size}（后台）")
+                }
+                consumedBytes += sustainedCount.toLong() * prefs.speedTestBytes.toLong() * 2L
             }
         } finally {
             testPool.shutdownNow()
         }
-
-        val consumedBytes = results.size.toLong() * prefs.speedTestBytes.toLong() * 2L
+        val results = resultByKey.values.toList()
         AppRepository.addTestBytesUsedToday(subscriptionId, consumedBytes)
 
         val activeSubId = AppRepository.getActiveSubscriptionId()
@@ -192,7 +253,7 @@ object BackgroundUpdateManager {
             }
             repeat(STABILITY_EXTRA_ROUNDS) { round ->
                 VapkRuntime.setUpdateState(true, "稳定性复测 ${index + 1}/${stabilityTargets.size} 第 ${round + 1} 轮...")
-                val r = runCatching { NodeProbe.probe(node, prefs) }.getOrNull()
+                val r = runCatching { NodeProbe.probeSustained(node, prefs) }.getOrNull()
                 if (r != null) {
                     rounds.add(ProbeRound(r.metrics.latencyMs, r.metrics.speedMbps, r.score.eligible))
                     extraConsumedBytes += prefs.speedTestBytes.toLong() * 2L
@@ -227,6 +288,12 @@ object BackgroundUpdateManager {
             )
         }
         AppRepository.saveScores(subscriptionId, stored)
+        // Commit the new pool only after its scores exist, so an interrupted refresh cannot leave
+        // a fresh node pool paired with stale scores (which made every row show "未测").
+        val doneNow = System.currentTimeMillis()
+        AppRepository.savePool(subscriptionId, pool)
+        AppRepository.setLastUpdate(subscriptionId, doneNow)
+        AppRepository.upsertSubscription(config.copy(lastUpdatedAt = doneNow))
 
         val bestStable = sortedResults.firstOrNull {
             it.score.eligible && stabilityResults[it.node.uniqueKey()]?.stable == true
@@ -236,6 +303,13 @@ object BackgroundUpdateManager {
         var best = bestStable ?: sortedResults.firstOrNull { it.score.eligible }
         var selectedKey = initialSelectedKey
         var switchedMessage = ""
+        // Re-read selection mode/manual lock after slow probing so a manual lock chosen while
+        // this refresh was running is never overwritten by auto-selection.
+        val selectionPrefs = AppRepository.loadPreferences()
+        val latestManualKey = AppRepository.getManualNodeKey(subscriptionId)
+        if (!selectionPrefs.autoSelect && latestManualKey != null) {
+            selectedKey = latestManualKey
+        }
 
         if (isActiveSubscription) {
             val currentKey = runtimeActiveKey ?: selectedKey
@@ -244,7 +318,7 @@ object BackgroundUpdateManager {
             val currentHealthy = currentResult != null && currentResult.score.eligible
             val currentStable = currentKey?.let { stabilityResults[it]?.stable } ?: false
             if (best != null) {
-                if (prefs.autoSelect) {
+                if (selectionPrefs.autoSelect) {
                     val candidateStable = stabilityResults[best.node.uniqueKey()]?.stable == true
                     val decision = NodeSelector.decideWithStability(
                         current = currentScore,

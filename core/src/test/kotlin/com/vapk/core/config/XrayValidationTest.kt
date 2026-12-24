@@ -127,6 +127,14 @@ class XrayValidationTest {
     }
 
     @Test
+    fun probePoolConfigIsAcceptedByXray() {
+        val builder = XrayConfigBuilder()
+        val pool = builder.buildProbePoolConfig(listOf(edgeNode, realityNode, ssNode), 39000)
+        validate(pool.json, "probe-pool")
+        assertTrue(pool.portsByNodeKey.values.containsAll(listOf(39000, 39001, 39002)))
+    }
+
+    @Test
     fun probeConfigsAreAcceptedByXray() {
         val builder = XrayConfigBuilder()
         listOf(edgeNode, realityNode, ssNode).forEachIndexed { index, node ->

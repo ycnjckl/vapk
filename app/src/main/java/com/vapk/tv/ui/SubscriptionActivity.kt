@@ -150,7 +150,7 @@ class SubscriptionActivity : Activity() {
             setHintTextColor(UiKit.MUTED)
         }
         val intervalEdit = EditText(this).apply {
-            hint = "自动更新间隔（小时）"
+            hint = "限额订阅缓存节奏（小时，仅限额保护生效）"
             setText((existing?.updateIntervalHours ?: 12).toString())
             inputType = InputType.TYPE_CLASS_NUMBER
             setTextColor(UiKit.TEXT)

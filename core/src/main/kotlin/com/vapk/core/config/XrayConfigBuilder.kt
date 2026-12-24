@@ -21,6 +21,21 @@ data class XrayBuildRequest(
     val mtu: Int = 1500,
     val dnsServers: List<String> = listOf("1.1.1.1", "8.8.8.8"),
     val observatoryProbeUrl: String = "https://www.gstatic.com/generate_204",
+    /**
+     * edgetunnel Workers reject VLESS UDP (non-Trojan, non-53) and Xray TUN otherwise blackholes
+     * QUIC packets; rejecting UDP/443 forces apps such as YouTube to fall back to TCP promptly.
+     */
+    val blockQuic: Boolean = true,
+    val logLevel: String = "warning",
+    val accessLogPath: String? = null,
+    val errorLogPath: String? = null,
+    /** Use FakeDNS for proxied domains so apps never wait on slow/poisoned remote DNS. */
+    val fakeDnsEnabled: Boolean = true,
+    val fakeDnsPool: String = "198.18.0.0/15",
+    val fakeDnsPoolSize: Int = 65535,
+    /** Domestic DNS answered directly for geosite:cn domains; other queries return fake IPs. */
+    val domesticDns: String = "223.5.5.5",
+    val domesticDnsTag: String = "vapk-dns-cn",
 )
 
 data class XrayBuildResult(
@@ -28,6 +43,12 @@ data class XrayBuildResult(
     val tagsByNodeKey: Map<String, String>,
     val activeTag: String?,
     val warnings: List<String>,
+)
+
+/** Multi-node local-SOCKS probe config used to measure each node's real egress region. */
+data class ProbePoolConfig(
+    val json: String,
+    val portsByNodeKey: Map<String, Int>,
 )
 
 /**
@@ -67,7 +88,11 @@ class XrayConfigBuilder {
         warnings.addAll(compiled.warnings)
 
         val json = buildObj {
-            obj("log") { str("loglevel", "warning") }
+            obj("log") {
+                str("loglevel", request.logLevel)
+                request.accessLogPath?.let { str("access", it) }
+                request.errorLogPath?.let { str("error", it) }
+            }
             obj("stats") {}
             obj("policy") {
                 obj("system") {
@@ -104,7 +129,7 @@ class XrayConfigBuilder {
                     }
                     obj("sniffing") {
                         bool("enabled", true)
-                        strArray("destOverride", listOf("http", "tls", "quic"))
+                        strArray("destOverride", sniffOverrides(request))
                     }
                 }
                 add {
@@ -119,7 +144,7 @@ class XrayConfigBuilder {
                     }
                     obj("sniffing") {
                         bool("enabled", true)
-                        strArray("destOverride", listOf("http", "tls", "quic"))
+                        strArray("destOverride", sniffOverrides(request))
                     }
                 }
             })
@@ -153,6 +178,21 @@ class XrayConfigBuilder {
                         str("port", "53")
                         str("outboundTag", "dns-out")
                     }
+                    if (request.fakeDnsEnabled) {
+                        add {
+                            str("type", "field")
+                            strArray("inboundTag", listOf(request.domesticDnsTag))
+                            str("outboundTag", RuleCompiler.TAG_DIRECT)
+                        }
+                    }
+                    if (request.blockQuic) {
+                        add {
+                            str("type", "field")
+                            str("network", "udp")
+                            str("port", "443")
+                            str("outboundTag", RuleCompiler.TAG_BLOCK)
+                        }
+                    }
                     compiled.rules.forEach { rule -> add { routeRule(rule) } }
                     add {
                         str("type", "field")
@@ -176,12 +216,80 @@ class XrayConfigBuilder {
                     obj("strategy") { str("type", "random") }
                 })
             }
-            obj("dns") {
-                strArray("servers", request.dnsServers)
+            if (request.fakeDnsEnabled) {
+                obj("fakeDns") {
+                    str("ipPool", request.fakeDnsPool)
+                    num("poolSize", request.fakeDnsPoolSize)
+                }
+                obj("dns") {
+                    str("queryStrategy", "UseIPv4")
+                    objArray("servers", listOf(
+                        { str("address", "fakedns") },
+                        {
+                            str("address", request.domesticDns)
+                            num("port", 53)
+                            strArray("domains", listOf("geosite:cn"))
+                            strArray("expectIPs", listOf("geoip:cn"))
+                            str("tag", request.domesticDnsTag)
+                        },
+                    ))
+                }
+            } else {
+                obj("dns") {
+                    strArray("servers", request.dnsServers)
+                }
             }
         }
 
         return XrayBuildResult(json, tagsByKey, activeTag, warnings)
+    }
+
+    /**
+     * Builds a temporary core config with one local SOCKS inbound per node (ports basePort..),
+     * each routed to its corresponding node outbound. Used for per-node exit IP/region probes
+     * without touching the active VPN core or TUN.
+     */
+    fun buildProbePoolConfig(nodes: List<ProxyNode>, basePort: Int): ProbePoolConfig {
+        require(nodes.isNotEmpty()) { "At least one node is required" }
+        val warnings = ArrayList<String>()
+        val ports = LinkedHashMap<String, Int>()
+        val inboundBuilders = ArrayList<JsonObj.() -> Unit>()
+        val outboundBuilders = ArrayList<JsonObj.() -> Unit>()
+        val ruleBuilders = ArrayList<JsonObj.() -> Unit>()
+        nodes.forEachIndexed { index, node ->
+            val port = basePort + index
+            ports[node.uniqueKey()] = port
+            inboundBuilders.add {
+                str("tag", "s$index")
+                str("listen", "127.0.0.1")
+                num("port", port)
+                str("protocol", "socks")
+                obj("settings") {
+                    str("auth", "noauth")
+                    bool("udp", false)
+                }
+            }
+            outboundBuilders.add { outboundFor(node, "p$index", warnings) }
+            ruleBuilders.add {
+                str("type", "field")
+                strArray("inboundTag", listOf("s$index"))
+                str("outboundTag", "p$index")
+            }
+        }
+        outboundBuilders.add {
+            str("tag", RuleCompiler.TAG_DIRECT)
+            str("protocol", "freedom")
+        }
+        val json = buildObj {
+            obj("log") { str("loglevel", "error") }
+            objArray("inbounds", inboundBuilders)
+            objArray("outbounds", outboundBuilders)
+            obj("routing") {
+                str("domainStrategy", "AsIs")
+                objArray("rules", ruleBuilders)
+            }
+        }
+        return ProbePoolConfig(json, ports)
     }
 
     /**
@@ -201,6 +309,10 @@ class XrayConfigBuilder {
             ))
         }
     }
+
+    private fun sniffOverrides(request: XrayBuildRequest): List<String> =
+        if (request.fakeDnsEnabled) listOf("http", "tls", "quic", "fakedns")
+        else listOf("http", "tls", "quic")
 
     private fun JsonObj.outboundFor(node: ProxyNode, tag: String, warnings: MutableList<String>) {
         str("tag", tag)

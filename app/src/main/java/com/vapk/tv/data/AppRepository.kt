@@ -17,15 +17,22 @@ data class AppPreferences(
     val autoStart: Boolean = false,
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
+    /** Full refresh/speed-test interval while connected (and stale threshold on reconnect/foreground). */
+    val refreshIntervalMinutes: Int = 120,
     val testConcurrency: Int = 1,
-    val speedTestBytes: Int = 257_056,
+    val speedTestBytes: Int = 1_048_576,
     // edgetunnel Worker intercepts cp.cloudflare.com / speed.cloudflare.com with a synthetic 204.
     // Use cp.cloudflare.com for low-overhead latency checks; it also works on regular proxies.
     val latencyTestUrl: String = "http://cp.cloudflare.com/generate_204",
     // Never use speed.cloudflare.com here: edgetunnel's local speed-test shortcut returns no body.
-    val speedTestUrl: String = "https://www.gstatic.com/webp/gallery/4.jpg",
-    val gfwlistUrl: String = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt",
-    val geositeUrl: String = "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
+    // Small 65KB samples overestimate burst bandwidth and selected nodes that stalled video; use a
+    // 1MB real file so the score reflects sustained throughput. (gstatic gallery/4.jpg failed on phone.)
+    val speedTestUrl: String = "https://proof.ovh.net/files/1Mb.dat",
+    // jsDelivr mirror avoids raw.githubusercontent.com timeouts observed on phone networks.
+    val gfwlistUrl: String = "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+    // GitHub Releases redirect and raw.githubusercontent.com both timed out on phone tests;
+    // jsDelivr serves the same release-branch dlc.dat quickly.
+    val geositeUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat",
 )
 
 data class StoredScore(
@@ -45,6 +52,13 @@ data class StoredScore(
 )
 
 object AppRepository {
+    private const val LEGACY_SPEED_TEST_URL = "https://www.gstatic.com/webp/gallery/4.jpg"
+    private const val LEGACY_SPEED_TEST_BYTES = 257_056
+    private const val INTERIM_SPEED_TEST_URL = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+    private const val INTERIM_SPEED_TEST_BYTES = 65_324
+    private const val LEGACY_GEOSITE_URL = "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat"
+    private const val LEGACY_GEOSITE_RAW_URL = "https://raw.githubusercontent.com/v2fly/domain-list-community/release/dlc.dat"
+    private const val LEGACY_GFWLIST_URL = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt"
     private const val PREFS = "vapk_prefs"
     private const val KEY_SUBS = "subscriptions"
     private const val KEY_ACTIVE_SUB = "active_subscription"
@@ -71,16 +85,31 @@ object AppRepository {
         val raw = prefs.getString(KEY_PREFS, null) ?: return AppPreferences()
         return try {
             val o = JSONObject(raw)
+            val defaults = AppPreferences()
+            val storedSpeedUrl = o.optString("speedTestUrl", defaults.speedTestUrl)
+            val storedBytes = o.optInt("speedTestBytes", defaults.speedTestBytes)
+            // Migrate the old defaults that failed through edgetunnel on real phone tests.
+            val legacySpeed = storedSpeedUrl == LEGACY_SPEED_TEST_URL ||
+                storedSpeedUrl == INTERIM_SPEED_TEST_URL
+            val legacyBytes = storedBytes == LEGACY_SPEED_TEST_BYTES ||
+                storedBytes == INTERIM_SPEED_TEST_BYTES
+            val speedUrl = if (legacySpeed) defaults.speedTestUrl else storedSpeedUrl
+            val speedBytes = if (legacySpeed && legacyBytes) defaults.speedTestBytes else storedBytes
+            val storedGfw = o.optString("gfwlistUrl", defaults.gfwlistUrl)
+            val gfwlistUrl = if (storedGfw == LEGACY_GFWLIST_URL) defaults.gfwlistUrl else storedGfw
+            val storedGeosite = o.optString("geositeUrl", defaults.geositeUrl)
+            val geositeUrl = if (storedGeosite == LEGACY_GEOSITE_URL || storedGeosite == LEGACY_GEOSITE_RAW_URL) defaults.geositeUrl else storedGeosite
             AppPreferences(
                 autoStart = o.optBoolean("autoStart", false),
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
+                refreshIntervalMinutes = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes).coerceIn(30, 1440),
                 testConcurrency = o.optInt("testConcurrency", 1).coerceIn(1, 4),
-                speedTestBytes = o.optInt("speedTestBytes", 257_056).coerceIn(20_000, 20_000_000),
-                latencyTestUrl = o.optString("latencyTestUrl", AppPreferences().latencyTestUrl),
-                speedTestUrl = o.optString("speedTestUrl", AppPreferences().speedTestUrl),
-                gfwlistUrl = o.optString("gfwlistUrl", AppPreferences().gfwlistUrl),
-                geositeUrl = o.optString("geositeUrl", AppPreferences().geositeUrl),
+                speedTestBytes = speedBytes.coerceIn(20_000, 20_000_000),
+                latencyTestUrl = o.optString("latencyTestUrl", defaults.latencyTestUrl),
+                speedTestUrl = speedUrl,
+                gfwlistUrl = gfwlistUrl,
+                geositeUrl = geositeUrl,
             )
         } catch (_: Exception) {
             AppPreferences()
@@ -93,6 +122,7 @@ object AppRepository {
             .put("autoStart", p.autoStart)
             .put("autoConnect", p.autoConnect)
             .put("autoSelect", p.autoSelect)
+            .put("refreshIntervalMinutes", p.refreshIntervalMinutes)
             .put("testConcurrency", p.testConcurrency)
             .put("speedTestBytes", p.speedTestBytes)
             .put("latencyTestUrl", p.latencyTestUrl)

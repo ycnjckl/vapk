@@ -10,6 +10,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.vapk.tv.data.AppRepository
+import com.vapk.tv.net.ExitRegionResolver
 import com.vapk.tv.service.RuntimeListener
 import com.vapk.tv.service.RuntimeState
 import com.vapk.tv.service.VapkRuntime
@@ -22,6 +23,7 @@ class MainActivity : Activity(), RuntimeListener {
     private lateinit var subView: TextView
     private lateinit var nodeView: TextView
     private lateinit var scoreView: TextView
+    private lateinit var exitView: TextView
     private lateinit var updateView: TextView
     private lateinit var errorView: TextView
     private lateinit var connectButton: Button
@@ -39,6 +41,9 @@ class MainActivity : Activity(), RuntimeListener {
         VapkRuntime.refreshSubscriptionInfo()
         render(VapkRuntime.state())
         maybeAutoConnect()
+        AppRepository.activeSubscription()?.let {
+            BackgroundUpdateManager.maybeRefreshIfStale(it.id)
+        }
     }
 
     override fun onPause() {
@@ -72,9 +77,10 @@ class MainActivity : Activity(), RuntimeListener {
         subView = UiKit.textView(this, "", 18f, UiKit.TEXT)
         nodeView = UiKit.textView(this, "", 18f, UiKit.TEXT)
         scoreView = UiKit.textView(this, "", 18f, UiKit.TEXT)
+        exitView = UiKit.textView(this, "", 16f, UiKit.TEXT)
         updateView = UiKit.textView(this, "", 16f, UiKit.MUTED)
         errorView = UiKit.textView(this, "", 15f, UiKit.DANGER)
-        listOf(statusView, subView, nodeView, scoreView, updateView, errorView).forEach { root.addView(it) }
+        listOf(statusView, subView, nodeView, scoreView, exitView, updateView, errorView).forEach { root.addView(it) }
         root.addView(UiKit.dividerSpace(this, 14))
 
         val firstRow = LinearLayout(this).apply {
@@ -176,11 +182,25 @@ class MainActivity : Activity(), RuntimeListener {
         statusView.text = if (state.connected) "● 已连接" else "○ ${state.statusText}"
         statusView.setTextColor(if (state.connected) 0xFF7ADFA0.toInt() else UiKit.ACCENT)
         subView.text = "当前订阅：${sub?.name ?: "无"}" + if (sub != null) "（${sub.ruleMode.name}）" else ""
-        nodeView.text = "当前节点：${state.activeNodeName.ifBlank { "未选择" }}"
+        val nodeName = state.activeNodeName.ifBlank { "未选择" }
+        nodeView.text = if (prefs.autoSelect) "当前节点：$nodeName（自动）" else "当前节点：$nodeName（手动锁定）"
         val speed = if (state.activeSpeedMbps > 0) String.format(Locale.US, "%.1f Mbps", state.activeSpeedMbps) else "--"
         val latency = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
         scoreView.text = "综合等级：${state.activeLabel}   下载：$speed   延迟：$latency"
-        updateView.text = if (state.updateRunning) "后台任务：${state.updateStatus}" else "后台任务：${state.updateStatus}"
+        val activeNode = state.activePool?.nodes?.firstOrNull { it.uniqueKey() == state.activeNodeKey }
+        val exitCached = activeNode?.let { ExitRegionResolver.cached(it) }
+        exitView.text = when {
+            !state.connected -> "出口IP/地区：--"
+            exitCached != null -> "出口IP/地区：${exitCached.label}"
+            else -> "出口IP/地区：检测中..."
+        }
+        if (state.connected && state.activePool?.nodes?.isNotEmpty() == true) {
+            val nodes = state.activePool.nodes
+            ExitRegionResolver.detectAsync(nodes, forceRefresh = false) {
+                runOnUiThread { if (!isFinishing) render(VapkRuntime.state()) }
+            }
+        }
+        updateView.text = "后台任务：${state.updateStatus}"
         errorView.text = state.lastError?.let { "提示：$it" } ?: ""
         connectButton.text = if (state.connected) "断开连接" else "连接"
         if (!state.connected && state.updateRunning) {

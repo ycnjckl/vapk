@@ -25,3 +25,7 @@ captures/
 # Python
 __pycache__/
 *.pyc
+
+# Release signing secrets
+keystore.properties
+*.jks

@@ -31,6 +31,8 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 class VapkVpnService : VpnService() {
     @Volatile private var vpnInterface: ParcelFileDescriptor? = null
@@ -38,6 +40,7 @@ class VapkVpnService : VpnService() {
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-service").apply { isDaemon = true }
     }
+    @Volatile private var periodicScheduler: ScheduledExecutorService? = null
     @Volatile private var activeTagsByKey: Map<String, String> = emptyMap()
     @Volatile private var activeNodeKey: String? = null
     @Volatile private var activeTag: String? = null
@@ -82,6 +85,7 @@ class VapkVpnService : VpnService() {
 
     override fun onDestroy() {
         instance = null
+        stopPeriodicTasks()
         stopping = true
         releaseCore()
         worker.shutdownNow()
@@ -138,6 +142,8 @@ class VapkVpnService : VpnService() {
             val fd = builder.establish() ?: error("无法建立 VPN 接口，请重新授权 VPN 权限")
             vpnInterface = fd
 
+            java.io.File(filesDir, "xray-access.log").delete()
+            java.io.File(filesDir, "xray-error.log").delete()
             val core = controller ?: Libv2ray.newCoreController(callback).also { controller = it }
             core.startLoop(build.json, fd.fd)
 
@@ -174,6 +180,7 @@ class VapkVpnService : VpnService() {
             }
             updateNotification("已连接 · ${activeNode?.name ?: ""}")
             startStartupHealthTask(sub.id, pool, selectedKey, startupPlan, activeNode?.name ?: "")
+            startPeriodicTasks(sub.id)
         } catch (e: Throwable) {
             releaseCore()
             val msg = e.message ?: e.javaClass.simpleName
@@ -261,6 +268,9 @@ class VapkVpnService : VpnService() {
                 apiEnabled = true,
                 socksPort = SOCKS_PORT,
                 apiPort = API_PORT,
+                logLevel = "info",
+                accessLogPath = java.io.File(filesDir, "xray-access.log").absolutePath,
+                errorLogPath = java.io.File(filesDir, "xray-error.log").absolutePath,
             )
         )
     }
@@ -366,7 +376,45 @@ class VapkVpnService : VpnService() {
         activeBuildResult = null
     }
 
+    private fun stopPeriodicTasks() {
+        val s = periodicScheduler
+        periodicScheduler = null
+        runCatching { s?.shutdownNow() }
+    }
+
+    /**
+     * While VPN is connected: every 5 minutes check the active path; refresh the subscription
+     * when the cached snapshot is older than the configurable refresh interval (default 120 min)
+     * or after two consecutive health failures.
+     */
+    private fun startPeriodicTasks(subscriptionId: String) {
+        stopPeriodicTasks()
+        val executor = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "vapk-periodic").apply { isDaemon = true }
+        }
+        periodicScheduler = executor
+        var healthFailures = 0
+        executor.scheduleWithFixedDelay({
+            try {
+                if (stopping || !isConnected()) return@scheduleWithFixedDelay
+                val healthy = ActivePathChecker.check(2500)
+                if (healthy) {
+                    healthFailures = 0
+                } else {
+                    healthFailures += 1
+                    if (healthFailures >= 2) {
+                        healthFailures = 0
+                        BackgroundUpdateManager.refresh(applicationContext, subscriptionId)
+                    }
+                }
+                BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
+            } catch (_: Throwable) {
+            }
+        }, 2, 5, TimeUnit.MINUTES)
+    }
+
     private fun stopVpn() {
+        stopPeriodicTasks()
         stopping = true
         VapkRuntime.update {
             it.copy(

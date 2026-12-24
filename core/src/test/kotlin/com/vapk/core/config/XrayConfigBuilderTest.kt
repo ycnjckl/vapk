@@ -121,10 +121,14 @@ class XrayConfigBuilderTest {
         assertEquals(1, balancers.getJSONObject(0).getJSONArray("selector").length())
         assertEquals("node-1", balancers.getJSONObject(0).getJSONArray("selector").getString(0))
         val routeRules = routing.getJSONArray("rules")
-        // dns hijack + youtube + ip + geoip + catch-all
-        assertEquals(5, routeRules.length())
-        assertEquals("active", routeRules.getJSONObject(1).getString("balancerTag"))
-        assertEquals("direct", routeRules.getJSONObject(2).getString("outboundTag"))
+        // dns hijack + domestic-dns direct + quic block + youtube + ip + geoip + catch-all
+        assertEquals(7, routeRules.length())
+        assertEquals("direct", routeRules.getJSONObject(1).getString("outboundTag"))
+        assertEquals("block", routeRules.getJSONObject(2).getString("outboundTag"))
+        assertEquals("udp", routeRules.getJSONObject(2).getString("network"))
+        assertEquals("443", routeRules.getJSONObject(2).getString("port"))
+        assertEquals("active", routeRules.getJSONObject(3).getString("balancerTag"))
+        assertEquals("direct", routeRules.getJSONObject(4).getString("outboundTag"))
         val catchAll = routeRules.getJSONObject(routeRules.length() - 1)
         assertEquals("active", catchAll.getString("balancerTag"))
 
@@ -138,7 +142,11 @@ class XrayConfigBuilderTest {
         }
 
         val dns = root.getJSONObject("dns")
-        assertEquals("1.1.1.1", dns.getJSONArray("servers").getString(0))
+        assertEquals("UseIPv4", dns.getString("queryStrategy"))
+        assertEquals("fakedns", dns.getJSONArray("servers").getJSONObject(0).getString("address"))
+        assertEquals("223.5.5.5", dns.getJSONArray("servers").getJSONObject(1).getString("address"))
+        assertEquals("198.18.0.0/15", root.getJSONObject("fakeDns").getString("ipPool"))
+        assertTrue(inbounds.getJSONObject(0).getJSONObject("sniffing").getJSONArray("destOverride").toString().contains("fakedns"))
     }
 
     @Test
@@ -159,8 +167,8 @@ class XrayConfigBuilderTest {
         assertEquals(1, inbounds.length())
         assertEquals("socks", inbounds.getJSONObject(0).getString("protocol"))
         val rules = root.getJSONObject("routing").getJSONArray("rules")
-        // dns + private + exception? none + gfw proxy + geosite cn + geoip cn + catch-all
-        assertEquals(6, rules.length())
+        // dns + domestic-dns direct + quic block + private + exception? none + gfw proxy + geosite cn + geoip cn + catch-all
+        assertEquals(8, rules.length())
         assertEquals("active", rules.getJSONObject(rules.length() - 1).getString("balancerTag"))
         val catchAllOutbound = rules.getJSONObject(rules.length() - 1).optString("outboundTag", "")
         assertEquals("", catchAllOutbound)

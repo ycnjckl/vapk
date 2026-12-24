@@ -1,7 +1,19 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     kotlin("android")
 }
+
+val releaseKeystore = System.getenv("VAPK_RELEASE_KEYSTORE")
+val releaseStorePassword = System.getenv("VAPK_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = System.getenv("VAPK_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("VAPK_RELEASE_KEY_PASSWORD")
+val hasReleaseSigning = !releaseKeystore.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank() &&
+    File(releaseKeystore).isFile
 
 android {
     namespace = "com.vapk.tv"
@@ -12,16 +24,29 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "1.0.0"
 
         ndk {
-            abiFilters += listOf("armeabi-v7a")
+            // TV 使用 armeabi-v7a；手机 / 卓易通为 64 位环境，需要 arm64-v8a。
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = File(releaseKeystore!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
 

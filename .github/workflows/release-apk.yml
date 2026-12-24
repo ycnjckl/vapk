@@ -1,0 +1,65 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download AndroidLibXrayLite AAR
+        run: bash scripts/fetch-libv2ray.sh
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.1'
+
+      - name: Install platform and build tools
+        run: |
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -path '*/bin/sdkmanager' -type f | sort | tail -1)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Prepare release keystore
+        run: |
+          mkdir -p "$RUNNER_TEMP/secrets"
+          echo "${{ secrets.VAPK_RELEASE_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/secrets/vapk-release.jks"
+
+      - name: Core tests
+        run: gradle :core:test --no-daemon --console=plain
+
+      - name: Android unit tests and signed release APK
+        env:
+          VAPK_RELEASE_KEYSTORE: ${{ runner.temp }}/secrets/vapk-release.jks
+          VAPK_RELEASE_STORE_PASSWORD: ${{ secrets.VAPK_RELEASE_STORE_PASSWORD }}
+          VAPK_RELEASE_KEY_ALIAS: ${{ secrets.VAPK_RELEASE_KEY_ALIAS }}
+          VAPK_RELEASE_KEY_PASSWORD: ${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}
+        run: gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+
+      - name: Publish to vapk-releases
+        env:
+          GH_TOKEN: ${{ secrets.VAPK_RELEASES_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ASSET="vapk-${TAG}-arm64-armv7-release.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$ASSET"
+          if gh release view "$TAG" --repo ycnjckl/vapk-releases >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --clobber
+          else
+            gh release create "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --title "Vapk ${TAG}" --notes "Vapk Android TV / 卓易通 release APK (arm64-v8a + armeabi-v7a)."
+          fi

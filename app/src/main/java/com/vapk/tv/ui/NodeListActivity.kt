@@ -6,7 +6,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.vapk.core.model.ProxyNode
 import com.vapk.tv.data.AppRepository
+import com.vapk.tv.data.StoredScore
+import com.vapk.tv.net.ExitRegionResolver
+import com.vapk.tv.net.IpLocationResolver
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.service.VapkVpnService
 import java.util.Locale
@@ -15,6 +19,7 @@ class NodeListActivity : Activity() {
     private lateinit var listContainer: LinearLayout
     private lateinit var header: TextView
     private lateinit var autoButton: android.widget.Button
+    private lateinit var exitButton: android.widget.Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,6 +39,8 @@ class NodeListActivity : Activity() {
         root.addView(header)
         autoButton = UiKit.actionButton(this, "自动选择：开") {}
         root.addView(autoButton)
+        exitButton = UiKit.actionButton(this, "检测全部节点出口IP/地区") {}
+        root.addView(exitButton)
         root.addView(UiKit.dividerSpace(this, 8))
         listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(listContainer)
@@ -48,10 +55,44 @@ class NodeListActivity : Activity() {
     private fun reload() {
         val sub = AppRepository.activeSubscription()
         val prefs = AppRepository.loadPreferences()
-        autoButton.text = "自动选择：${if (prefs.autoSelect) "开（下载速度优先）" else "关（手动锁定）"}"
+        autoButton.text = if (prefs.autoSelect) {
+            "自动选择：开（速度优先；点下方节点可手动锁定地区）"
+        } else {
+            "自动选择：关（手动锁定中；点击恢复自动选择）"
+        }
         autoButton.setOnClickListener {
             val p = AppRepository.loadPreferences()
-            AppRepository.savePreferences(p.copy(autoSelect = !p.autoSelect))
+            if (p.autoSelect) {
+                // Freeze the current active node as the manual lock target.
+                val activeKey = VapkRuntime.state().activeNodeKey
+                AppRepository.savePreferences(p.copy(autoSelect = false))
+                if (sub != null && activeKey != null) AppRepository.setManualNodeKey(sub.id, activeKey)
+                Toast.makeText(this, "已切换为手动锁定模式", Toast.LENGTH_SHORT).show()
+            } else {
+                AppRepository.savePreferences(p.copy(autoSelect = true))
+                Toast.makeText(this, "已恢复自动选择，刷新/重连后按测速结果自动切换", Toast.LENGTH_SHORT).show()
+            }
+            reload()
+        }
+        exitButton.text = if (ExitRegionResolver.isRunning()) {
+            "正在检测出口IP/地区..."
+        } else {
+            "检测全部节点出口IP/地区（重新探测）"
+        }
+        exitButton.setOnClickListener {
+            val nodes = AppRepository.loadPool(AppRepository.activeSubscription()?.id ?: "")?.nodes.orEmpty()
+            if (nodes.isEmpty()) {
+                Toast.makeText(this, "暂无节点", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val started = ExitRegionResolver.detectAsync(nodes, forceRefresh = true) {
+                runOnUiThread { if (!isFinishing) reload() }
+            }
+            Toast.makeText(
+                this,
+                if (started) "后台检测出口IP/地区中..." else "检测已在进行或暂不可用",
+                Toast.LENGTH_SHORT
+            ).show()
             reload()
         }
         listContainer.removeAllViews()
@@ -59,33 +100,89 @@ class NodeListActivity : Activity() {
             header.text = "当前没有订阅"
             return
         }
-        val scores = AppRepository.loadScores(sub.id).sortedWith(
-            compareByDescending<com.vapk.tv.data.StoredScore> { it.eligible }
-                .thenByDescending { it.score }
-                .thenByDescending { it.speedMbps }
-                .thenBy { it.latencyMs }
+        val scores = AppRepository.loadScores(sub.id)
+        val scoreByKey = scores.associateBy { it.nodeKey }
+        val poolNodes = AppRepository.loadPool(sub.id)?.nodes.orEmpty()
+        val nodeItems: List<Pair<ProxyNode, StoredScore?>> = if (poolNodes.isNotEmpty()) {
+            poolNodes.map { node -> node to scoreByKey[node.uniqueKey()] }
+        } else {
+            scores.mapNotNull { s ->
+                poolNodes.firstOrNull { it.uniqueKey() == s.nodeKey }?.let { it to s }
+            }
+        }.sortedWith(
+            compareBy<Pair<ProxyNode, StoredScore?>> { if (it.second?.eligible == true) 0 else 1 }
+                .thenByDescending { it.second?.score ?: -1.0 }
+                .thenByDescending { it.second?.speedMbps ?: 0.0 }
+                .thenBy { it.second?.latencyMs ?: Long.MAX_VALUE }
+                .thenBy { it.first.name }
         )
         val currentKey = VapkRuntime.state().activeNodeKey ?: AppRepository.getManualNodeKey(sub.id)
-        header.text = "${sub.name} · 已测试 ${scores.size} 个节点 · 当前节点 ${scores.firstOrNull { it.nodeKey == currentKey }?.nodeName ?: "未选择"}"
-        if (scores.isEmpty()) {
-            listContainer.addView(UiKit.textView(this, "暂无测速结果，请到订阅管理执行“刷新测试”。", 17f, UiKit.MUTED))
+        val currentEntry = nodeItems.firstOrNull { it.first.uniqueKey() == currentKey }
+        val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
+        header.text = "${sub.name} · 已测试 ${scores.size} 个节点 · ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
+        if (nodeItems.isEmpty()) {
+            listContainer.addView(UiKit.textView(this, "暂无节点，请到订阅管理执行“刷新测试”。", 17f, UiKit.MUTED))
             return
         }
-        scores.forEach { s ->
-            val speed = String.format(Locale.US, "%.1f Mbps", s.speedMbps)
-            val latency = if (s.latencyMs > 0) "${s.latencyMs} ms" else "--"
-            val mark = if (s.nodeKey == currentKey) "● " else "  "
-            val label = "$mark[${s.label}]  $speed  $latency  ${s.nodeName}" + if (!s.eligible) "  (${s.reason})" else ""
-            listContainer.addView(UiKit.rowButton(this, label) {
-                AppRepository.setManualNodeKey(sub.id, s.nodeKey)
-                val switched = VapkVpnService.switchNode(s.nodeKey)
+        if (scores.isNotEmpty()) {
+            listContainer.addView(UiKit.textView(this, "点击任意节点即切换为手动锁定并立即生效（需要特定地区 IP 时使用）。", 14f, UiKit.MUTED))
+        } else {
+            listContainer.addView(UiKit.textView(this, "节点尚未测速，可直接点击节点手动锁定并连接。", 14f, UiKit.MUTED))
+        }
+        val pendingGeoIps = LinkedHashSet<String>()
+        nodeItems.forEach { (node, s) ->
+            val key = node.uniqueKey()
+            val speed = if (s != null) String.format(Locale.US, "%.1f Mbps", s.speedMbps) else "--"
+            val latency = if (s != null && s.latencyMs > 0) "${s.latencyMs} ms" else "--"
+            val grade = if (s != null) "[${s.label}]" else "[未测]"
+            val mark = if (key == currentKey) "● " else "  "
+            val manualTag = if (!prefs.autoSelect && key == currentKey) " [手动]" else ""
+            val endpoint = "${node.server}:${node.port}"
+            val reason = if (s != null && !s.eligible) "  (${s.reason})" else ""
+            val cachedRegion = IpLocationResolver.cached(node.server)
+            if (cachedRegion == null) pendingGeoIps.add(node.server)
+            val region = cachedRegion ?: "查询中..."
+            val exitCached = ExitRegionResolver.cached(node)
+            val regionExit = exitCached?.label ?: if (ExitRegionResolver.isRunning()) "检测中..." else "未检测"
+            val title = "$mark$manualTag$grade  $speed  $latency  ${node.name}$reason"
+            val subtitle = "出口：$regionExit\n节点IP：$region · $endpoint"
+            listContainer.addView(UiKit.twoLineRowButton(this, title, subtitle) {
+                val wasAuto = AppRepository.loadPreferences().autoSelect
+                if (wasAuto) {
+                    AppRepository.savePreferences(AppRepository.loadPreferences().copy(autoSelect = false))
+                }
+                AppRepository.setManualNodeKey(sub.id, key)
+                val switched = VapkVpnService.switchNode(key)
+                val regionNow = IpLocationResolver.cached(node.server) ?: "属地加载中"
+                val exitNow = ExitRegionResolver.cached(node)?.label ?: "出口未检测"
+                val prefix = if (wasAuto) "已切换为手动锁定；" else ""
                 Toast.makeText(
                     this,
-                    if (switched) "已热切换到 ${s.nodeName}" else "已选择 ${s.nodeName}，连接/重连后生效",
-                    Toast.LENGTH_SHORT
+                    if (switched) "${prefix}已热切换到 ${node.name} · 出口：$exitNow · 节点：$regionNow · $endpoint"
+                    else "${prefix}已锁定 ${node.name} · 出口：$exitNow · 节点：$regionNow · $endpoint，连接/重连后生效",
+                    Toast.LENGTH_LONG
                 ).show()
                 reload()
             })
+        }
+        listContainer.addView(UiKit.textView(
+            this,
+            "出口IP/地区 = 经该节点访问外部网站时的实际出口 IP（连通后自动检测，约 30 分钟缓存）；节点IP为 Anycast 注册地，仅供参考。",
+            12f,
+            UiKit.MUTED,
+        ))
+        if (pendingGeoIps.isNotEmpty()) {
+            IpLocationResolver.resolveAsync(pendingGeoIps) {
+                runOnUiThread { if (!isFinishing) reload() }
+            }
+        }
+        // Auto-detect egress regions for uncached nodes while connected (or always; probe uses
+        // its own temporary core and does not require the VPN service to be connected).
+        val exitNodes = nodeItems.map { it.first }
+        if (exitNodes.isNotEmpty()) {
+            ExitRegionResolver.detectAsync(exitNodes, forceRefresh = false) {
+                runOnUiThread { if (!isFinishing) reload() }
+            }
         }
     }
 }

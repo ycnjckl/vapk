@@ -54,8 +54,10 @@ object UiKit {
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
             setPadding(dp(context, 18), 0, dp(context, 18), 0)
             background = focusableBackground(context)
+            // TV remote navigation only needs focusable; leaving touch-mode focus off lets a
+            // single touch tap activate buttons immediately on phones / 卓易通.
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = false
             minHeight = dp(context, 56)
             setOnClickListener { onClick() }
             if (onLongClick != null) setOnLongClickListener { onLongClick(); true }
@@ -66,6 +68,20 @@ object UiKit {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(context, 58),
+            ).apply { topMargin = dp(context, 6) }
+        }
+
+    fun twoLineRowButton(context: Context, title: String, subtitle: String, onClick: () -> Unit): Button =
+        button(context, "$title\n$subtitle", null, onClick).apply {
+            textSize = 14f
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setLineSpacing(0f, 1.05f)
+            setPadding(dp(context, 18), dp(context, 6), dp(context, 18), dp(context, 6))
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(context, 96),
             ).apply { topMargin = dp(context, 6) }
         }
 

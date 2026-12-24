@@ -1,11 +1,13 @@
 package com.vapk.tv.ui
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.os.Bundle
 import android.text.InputType
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.xray.XrayNative
@@ -17,6 +19,7 @@ class SettingsActivity : Activity() {
     private lateinit var autoStart: CheckBox
     private lateinit var autoConnect: CheckBox
     private lateinit var autoSelect: CheckBox
+    private lateinit var refreshInterval: EditText
     private lateinit var concurrency: EditText
     private lateinit var speedBytes: EditText
     private lateinit var latencyUrl: EditText
@@ -41,25 +44,29 @@ class SettingsActivity : Activity() {
 
         autoStart = checkBox("开机自动启动")
         autoConnect = checkBox("启动后自动连接")
-        autoSelect = checkBox("自动选择节点（下载速度优先，延迟为门槛）")
+        autoSelect = checkBox("自动选择节点（下载速度优先；关闭后在节点列表手动选择地区）")
         root.addView(autoStart)
         root.addView(autoConnect)
         root.addView(autoSelect)
         root.addView(UiKit.dividerSpace(this, 8))
 
+        refreshInterval = edit("完整刷新间隔（分钟，默认 120；如 60 / 90 / 120，连接后超过该间隔自动刷新）", InputType.TYPE_CLASS_NUMBER)
         concurrency = edit("测速并发数（建议 1，首次逐个测）", InputType.TYPE_CLASS_NUMBER)
         speedBytes = edit("单节点下载测试字节数", InputType.TYPE_CLASS_NUMBER)
         latencyUrl = edit("延迟测试 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         speedUrl = edit("下载测速 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         gfwUrl = edit("gfwlist 更新 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         geositeUrl = edit("geosite 更新 URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        listOf(concurrency, speedBytes, latencyUrl, speedUrl, gfwUrl, geositeUrl).forEach { root.addView(it) }
+        listOf(refreshInterval, concurrency, speedBytes, latencyUrl, speedUrl, gfwUrl, geositeUrl).forEach { root.addView(it) }
 
         root.addView(UiKit.dividerSpace(this, 12))
         root.addView(UiKit.actionButton(this, "保存设置") {
             save()
             Toast.makeText(this, "设置已保存", Toast.LENGTH_SHORT).show()
             finish()
+        })
+        root.addView(UiKit.actionButton(this, "查看 Xray 日志") {
+            showXrayLogs()
         })
         root.addView(UiKit.actionButton(this, "取消") { finish() })
         return ScrollView(this).apply {
@@ -73,7 +80,7 @@ class SettingsActivity : Activity() {
         textSize = 18f
         setTextColor(UiKit.TEXT)
         isFocusable = true
-        isFocusableInTouchMode = true
+        isFocusableInTouchMode = false
         setPadding(0, UiKit.dp(this@SettingsActivity, 6), 0, UiKit.dp(this@SettingsActivity, 6))
     }
 
@@ -91,6 +98,7 @@ class SettingsActivity : Activity() {
         autoStart.isChecked = p.autoStart
         autoConnect.isChecked = p.autoConnect
         autoSelect.isChecked = p.autoSelect
+        refreshInterval.setText(p.refreshIntervalMinutes.toString())
         concurrency.setText(p.testConcurrency.toString())
         speedBytes.setText(p.speedTestBytes.toString())
         latencyUrl.setText(p.latencyTestUrl)
@@ -105,6 +113,7 @@ class SettingsActivity : Activity() {
             autoStart = autoStart.isChecked,
             autoConnect = autoConnect.isChecked,
             autoSelect = autoSelect.isChecked,
+            refreshIntervalMinutes = refreshInterval.text.toString().toIntOrNull()?.coerceIn(30, 1440) ?: old.refreshIntervalMinutes,
             testConcurrency = concurrency.text.toString().toIntOrNull()?.coerceIn(1, 4) ?: old.testConcurrency,
             speedTestBytes = speedBytes.text.toString().toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: old.speedTestBytes,
             latencyTestUrl = latencyUrl.text.toString().trim().ifBlank { old.latencyTestUrl },
@@ -113,5 +122,31 @@ class SettingsActivity : Activity() {
             geositeUrl = geositeUrl.text.toString().trim().ifBlank { old.geositeUrl },
         )
         AppRepository.savePreferences(p)
+    }
+
+    private fun showXrayLogs() {
+        val chunks = ArrayList<String>()
+        for (name in listOf("xray-error.log", "xray-access.log")) {
+            val f = java.io.File(filesDir, name)
+            if (f.exists()) {
+                val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
+                chunks.add("== $name (${lines.size} lines) ==")
+                chunks.add(lines.takeLast(80).joinToString("\n"))
+            } else {
+                chunks.add("== $name: missing ==")
+            }
+        }
+        val text = chunks.joinToString("\n")
+        val view = TextView(this).apply {
+            this.text = text
+            textSize = 11f
+            setTextColor(UiKit.TEXT)
+            setPadding(32, 24, 32, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Xray 日志")
+            .setView(ScrollView(this).apply { addView(view) })
+            .setPositiveButton("关闭", null)
+            .show()
     }
 }

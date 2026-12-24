@@ -13,6 +13,7 @@ import com.vapk.core.scoring.StabilityPlanner
 import com.vapk.core.scoring.StabilityResult
 import com.vapk.core.subscription.HistoricalNodeScore
 import com.vapk.core.subscription.HistoricalNodes
+import com.vapk.core.subscription.NodePoolCurator
 import com.vapk.core.subscription.QuotaGuard
 import com.vapk.core.subscription.SubscriptionRefreshService
 import com.vapk.tv.data.AppRepository
@@ -367,31 +368,62 @@ object BackgroundUpdateManager {
                 .thenByDescending { it.score.speedMbps }
                 .thenBy { it.score.latencyMs }
         )
-        val stored = sortedResults.map { r ->
-            toStoredScore(r, stabilityResults[r.node.uniqueKey()]?.stable == true)
+        val eligibleResults = sortedResults.filter { it.score.eligible }
+        if (eligibleResults.isEmpty() && !cachedPool?.nodes.isNullOrEmpty()) {
+            // Never wipe a previously working pool because one test round hit a transient outage.
+            val manualKey = AppRepository.getManualNodeKey(subscriptionId)
+            val manualScore = cachedScores.firstOrNull { it.nodeKey == manualKey }
+            return RefreshOutcome(
+                subscriptionId = subscriptionId,
+                nodeCount = cachedPool.nodes.size,
+                duplicatesRemoved = fetchedPool.duplicatesRemoved,
+                tested = sortedResults.size,
+                eligible = 0,
+                bestNodeKey = manualKey,
+                bestNodeName = cachedPool.nodes.firstOrNull { it.uniqueKey() == manualKey }?.name,
+                bestLabel = manualScore?.label,
+                bestSpeedMbps = manualScore?.speedMbps ?: 0.0,
+                bestLatencyMs = manualScore?.latencyMs ?: -1,
+                message = "本轮测速无可用节点，已保留原节点池（${cachedPool.nodes.size} 个）；请稍后重试",
+            )
         }
+        val curated = NodePoolCurator.curate(
+            pool = pool,
+            rankedEligibleKeys = eligibleResults.map { it.node.uniqueKey() },
+            pinnedEligibleKeys = setOfNotNull(runtimeActiveKey, initialSelectedKey),
+        )
+        val finalPool = if (eligibleResults.isNotEmpty()) curated.pool else pool
+        val finalKeys = finalPool.nodes.map { it.uniqueKey() }.toSet()
+        val stored = sortedResults
+            .filter { eligibleResults.isEmpty() || it.node.uniqueKey() in finalKeys }
+            .map { r -> toStoredScore(r, stabilityResults[r.node.uniqueKey()]?.stable == true) }
         AppRepository.saveScores(subscriptionId, stored)
-        // Commit the new pool only after its scores exist, so an interrupted refresh cannot leave
-        // a fresh node pool paired with stale scores (which made every row show "未测").
+        // Persist only the curated best working pool (plus eligible manual/active nodes). Dead,
+        // slow or superseded nodes leave the pool here, so the cached pool always holds the best
+        // currently usable nodes instead of accumulating every fetched endpoint forever.
         val doneNow = System.currentTimeMillis()
-        AppRepository.savePool(subscriptionId, pool)
+        AppRepository.savePool(subscriptionId, finalPool)
         AppRepository.setLastUpdate(subscriptionId, doneNow)
         AppRepository.upsertSubscription(config.copy(lastUpdatedAt = doneNow))
 
-        val bestStable = sortedResults.firstOrNull {
-            it.score.eligible && stabilityResults[it.node.uniqueKey()]?.stable == true
+        val bestStable = eligibleResults.firstOrNull {
+            stabilityResults[it.node.uniqueKey()]?.stable == true
         }
         // If no stable candidate exists yet, only use the best eligible node for first-time
         // connection; automatic switching still requires candidate stability below.
-        var best = bestStable ?: sortedResults.firstOrNull { it.score.eligible }
+        var best = bestStable ?: eligibleResults.firstOrNull()
         var selectedKey = initialSelectedKey
         var switchedMessage = ""
         // Re-read selection mode/manual lock after slow probing so a manual lock chosen while
         // this refresh was running is never overwritten by auto-selection.
         val selectionPrefs = AppRepository.loadPreferences()
         val latestManualKey = AppRepository.getManualNodeKey(subscriptionId)
-        if (!selectionPrefs.autoSelect && latestManualKey != null) {
+        if (!selectionPrefs.autoSelect && latestManualKey != null && latestManualKey in finalKeys) {
             selectedKey = latestManualKey
+        } else if (selectedKey != null && selectedKey !in finalKeys) {
+            // Manually locked node was dropped as unusable; fall back to the best working node.
+            selectedKey = best?.node?.uniqueKey()
+            if (selectedKey != null) AppRepository.setManualNodeKey(subscriptionId, selectedKey)
         }
 
         if (isActiveSubscription) {
@@ -444,7 +476,7 @@ object BackgroundUpdateManager {
                             if (!ok) {
                                 // Newly discovered outbound: perform a controlled core reload on the
                                 // existing VPN interface instead of waiting for the next connect.
-                                ok = VapkVpnService.reloadWithPool(subscriptionId, pool, key)
+                                ok = VapkVpnService.reloadWithPool(subscriptionId, finalPool, key)
                                 switchedMessage = if (ok) "；已热重载并切换到更优节点" else "；更优节点将在下次连接时生效"
                             } else {
                                 switchedMessage = "；已热切换到更优节点"
@@ -490,18 +522,18 @@ object BackgroundUpdateManager {
         val bestLabel = best?.score?.label ?: selectedStored?.label
         return RefreshOutcome(
             subscriptionId = subscriptionId,
-            nodeCount = pool.nodes.size,
-            duplicatesRemoved = pool.duplicatesRemoved,
+            nodeCount = finalPool.nodes.size,
+            duplicatesRemoved = fetchedPool.duplicatesRemoved,
             tested = sortedResults.size,
-            eligible = sortedResults.count { it.score.eligible },
+            eligible = eligibleResults.size,
             bestNodeKey = selectedKey ?: best?.node?.uniqueKey(),
             bestNodeName = bestName,
             bestLabel = bestLabel,
             bestSpeedMbps = best?.score?.speedMbps ?: selectedStored?.speedMbps ?: 0.0,
             bestLatencyMs = best?.score?.latencyMs ?: selectedStored?.latencyMs ?: -1,
             message = "刷新完成：${fetchedPool.nodes.size} 个新节点（去重 ${fetchedPool.duplicatesRemoved}）" +
-                (if (retainedCount > 0) " + 保留 $retainedCount 个历史优选（共 ${pool.nodes.size} 个）" else "") +
-                "，可用 ${sortedResults.count { it.score.eligible }}；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage",
+                (if (retainedCount > 0) " + 复测 $retainedCount 个历史优选" else "") +
+                "，可用 ${eligibleResults.size}；保留最优 ${finalPool.nodes.size} 个（逐出 ${curated.droppedCount} 个）；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage",
         )
     }
 }

@@ -29,7 +29,7 @@ data class DesktopPrefs(
     val refreshIntervalMinutes: Int = 120,
     val testConcurrency: Int = 4,
     val speedTestBytes: Int = 1_048_576,
-    val latencyTestUrl: String = "http://cp.cloudflare.com/generate_204",
+    val latencyTestUrl: String = "https://cp.cloudflare.com/generate_204",
     val speedTestUrl: String = "https://proof.ovh.net/files/1Mb.dat",
     val gfwlistUrl: String = "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
     val geositeUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat",
@@ -54,7 +54,7 @@ data class NodeScoreRecord(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.4"
+    const val APP_VERSION = "1.0.8"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -130,6 +130,11 @@ object DesktopStore {
     fun loadPrefs(): DesktopPrefs {
         val p = loadProps(prefsFile)
         val d = DesktopPrefs()
+        val storedLatency = p.getProperty("latencyTestUrl")
+        val latencyUrl = when (storedLatency) {
+            null, "", "http://cp.cloudflare.com/generate_204", "https://www.gstatic.com/generate_204" -> d.latencyTestUrl
+            else -> storedLatency
+        }
         return DesktopPrefs(
             socksPort = p.getProperty("socksPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.socksPort,
             httpPort = p.getProperty("httpPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.httpPort,
@@ -139,7 +144,7 @@ object DesktopStore {
             refreshIntervalMinutes = p.getProperty("refreshIntervalMinutes")?.toIntOrNull()?.coerceIn(30, 1440) ?: d.refreshIntervalMinutes,
             testConcurrency = p.getProperty("testConcurrency")?.toIntOrNull()?.coerceIn(1, 8) ?: d.testConcurrency,
             speedTestBytes = p.getProperty("speedTestBytes")?.toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: d.speedTestBytes,
-            latencyTestUrl = p.getProperty("latencyTestUrl")?.takeIf { it.isNotBlank() } ?: d.latencyTestUrl,
+            latencyTestUrl = latencyUrl,
             speedTestUrl = p.getProperty("speedTestUrl")?.takeIf { it.isNotBlank() } ?: d.speedTestUrl,
             gfwlistUrl = p.getProperty("gfwlistUrl")?.takeIf { it.isNotBlank() } ?: d.gfwlistUrl,
             geositeUrl = p.getProperty("geositeUrl")?.takeIf { it.isNotBlank() } ?: d.geositeUrl,

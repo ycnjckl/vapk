@@ -119,7 +119,7 @@ class NodeListActivity : Activity() {
         val currentKey = VapkRuntime.state().activeNodeKey ?: AppRepository.getManualNodeKey(sub.id)
         val currentEntry = nodeItems.firstOrNull { it.first.uniqueKey() == currentKey }
         val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
-        header.text = "${sub.name} · 已测试 ${scores.size} 个节点 · ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
+        header.text = "${sub.name} · 池内 ${nodeItems.size} 个可用节点 · ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
         if (nodeItems.isEmpty()) {
             listContainer.addView(UiKit.textView(this, "暂无节点，请到订阅管理执行“刷新测试”。", 17f, UiKit.MUTED))
             return

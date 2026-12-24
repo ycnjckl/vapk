@@ -16,6 +16,9 @@ import com.vapk.core.scoring.StabilityPlanner
 import com.vapk.core.scoring.StabilityResult
 import com.vapk.core.startup.CachedNodeEntry
 import com.vapk.core.startup.StartupPlanner
+import com.vapk.core.subscription.HistoricalNodeScore
+import com.vapk.core.subscription.HistoricalNodes
+import com.vapk.core.subscription.NodePoolCurator
 import com.vapk.core.subscription.QuotaGuard
 import com.vapk.core.subscription.SubscriptionFetcher
 import com.vapk.core.subscription.SubscriptionRefreshService
@@ -503,11 +506,36 @@ object DesktopController {
             now = System.currentTimeMillis(),
             lastUpdatedAt = lastUpdate,
         )
-        val refreshLabel = if (bootstrapFastPath) "并行拉取" else "${attempts} 组"
-        DesktopRuntime.setUpdateState(true, "正在刷新 ${config.name}（$refreshLabel）...")
+        DesktopRuntime.setUpdateState(true, "正在刷新 ${config.name}（$attempts 组）...")
         val service = SubscriptionRefreshService(DesktopSubscriptionFetcher())
-        val result = if (bootstrapFastPath) service.refreshFastFirst(config, attempts) else service.refresh(config, attempts)
-        val pool = result.pool
+        val result = service.refresh(config, attempts)
+        val fetchedPool = result.pool
+        val activeSubBefore = DesktopStore.getActiveSubscriptionId()
+        val runtimeActiveBefore = if (activeSubBefore == null || activeSubBefore == subscriptionId) {
+            DesktopRuntime.state().activeNodeKey
+        } else null
+        val historicalNodes = HistoricalNodes.select(
+            cachedNodes = cachedPool?.nodes.orEmpty(),
+            scores = cachedScores.map {
+                HistoricalNodeScore(
+                    nodeKey = it.nodeKey,
+                    eligible = it.eligible,
+                    stable = it.stable,
+                    score = it.score,
+                    speedMbps = it.speedMbps,
+                    latencyMs = it.latencyMs,
+                    timestamp = it.timestamp,
+                )
+            },
+            keep = HistoricalNodes.DEFAULT_KEEP_N,
+            pinnedKeys = setOfNotNull(
+                runtimeActiveBefore,
+                DesktopStore.getManualNodeKey(subscriptionId),
+                DesktopStore.getLastGoodNodeKey(subscriptionId),
+            ),
+        )
+        val pool = HistoricalNodes.merge(fetchedPool, historicalNodes)
+        val retainedCount = pool.nodes.size - fetchedPool.nodes.size
 
         val plannedBytes = (pool.nodes.size.toLong() * ProbeSession.QUICK_SPEED_BYTES +
             (SUSTAINED_TOP_N.toLong() + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
@@ -519,7 +547,9 @@ object DesktopController {
             DesktopStore.upsertSubscription(config.copy(lastUpdatedAt = now))
             DesktopStore.setLastUpdate(subscriptionId, now)
             DesktopStore.savePool(subscriptionId, pool)
-            return "已刷新 ${pool.nodes.size} 个节点；省流量保护：今日测速预算不足，未测速"
+            return "已刷新 ${fetchedPool.nodes.size} 个节点" +
+                (if (retainedCount > 0) " + 保留 $retainedCount 个历史优选" else "") +
+                "；省流量保护：今日测速预算不足，未测速"
         }
 
         val quickResults = ArrayList<ProbeResult>()
@@ -631,24 +661,45 @@ object DesktopController {
                 .thenByDescending { it.score.speedMbps }
                 .thenBy { it.score.latencyMs }
         )
-        val stored = sortedResults.map { r -> toScoreRecord(r, stabilityResults[r.node.uniqueKey()]?.stable == true) }
+        val eligibleResults = sortedResults.filter { it.score.eligible }
+        val activeSubNow = DesktopStore.getActiveSubscriptionId()
+        val isActiveNow = activeSubNow == null || activeSubNow == subscriptionId
+        val runtimeActiveKey = if (isActiveNow) DesktopRuntime.state().activeNodeKey else null
+        val selectedBefore = DesktopStore.getManualNodeKey(subscriptionId)
+        if (eligibleResults.isEmpty() && !cachedPool?.nodes.isNullOrEmpty()) {
+            val manualScore = cachedScores.firstOrNull { it.nodeKey == selectedBefore }
+            return "本轮测速无可用节点，已保留原节点池（${cachedPool.nodes.size} 个）；请稍后重试" +
+                (manualScore?.label?.let { "（当前 $it）" } ?: "")
+        }
+        val curated = NodePoolCurator.curate(
+            pool = pool,
+            rankedEligibleKeys = eligibleResults.map { it.node.uniqueKey() },
+            pinnedEligibleKeys = setOfNotNull(runtimeActiveKey, selectedBefore),
+        )
+        val finalPool = if (eligibleResults.isNotEmpty()) curated.pool else pool
+        val finalKeys = finalPool.nodes.map { it.uniqueKey() }.toSet()
+        val stored = sortedResults
+            .filter { eligibleResults.isEmpty() || it.node.uniqueKey() in finalKeys }
+            .map { r -> toScoreRecord(r, stabilityResults[r.node.uniqueKey()]?.stable == true) }
         DesktopStore.saveScores(subscriptionId, stored)
         val doneNow = System.currentTimeMillis()
-        DesktopStore.savePool(subscriptionId, pool)
+        DesktopStore.savePool(subscriptionId, finalPool)
         DesktopStore.setLastUpdate(subscriptionId, doneNow)
         DesktopStore.upsertSubscription(config.copy(lastUpdatedAt = doneNow))
 
-        val activeSubNow = DesktopStore.getActiveSubscriptionId()
-        val isActiveNow = activeSubNow == null || activeSubNow == subscriptionId
-        val bestStable = sortedResults.firstOrNull { it.score.eligible && stabilityResults[it.node.uniqueKey()]?.stable == true }
-        val best = bestStable ?: sortedResults.firstOrNull { it.score.eligible }
+        val bestStable = eligibleResults.firstOrNull { stabilityResults[it.node.uniqueKey()]?.stable == true }
+        val best = bestStable ?: eligibleResults.firstOrNull()
         var selectedKey = DesktopStore.getManualNodeKey(subscriptionId)
+        if (selectedKey != null && selectedKey !in finalKeys) {
+            selectedKey = best?.node?.uniqueKey()
+            if (selectedKey != null) DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
+        }
         var switchedMessage = ""
 
         if (isActiveNow && best != null) {
             val selectionPrefs = DesktopStore.loadPrefs()
             val latestManual = DesktopStore.getManualNodeKey(subscriptionId)
-            if (!selectionPrefs.autoSelect && latestManual != null) {
+            if (!selectionPrefs.autoSelect && latestManual != null && latestManual in finalKeys) {
                 selectedKey = latestManual
             } else {
                 val runtimeNow = DesktopRuntime.state()
@@ -684,7 +735,7 @@ object DesktopController {
                     DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
                     if (currentKey == null || candidateStable) DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
                     if (runtimeNow.running && runtimeNow.subscriptionId == subscriptionId) {
-                        val ok = switchNodeBlocking(subscriptionId, pool, selectedKey!!)
+                        val ok = switchNodeBlocking(subscriptionId, finalPool, selectedKey!!)
                         switchedMessage = if (ok) "；已切换到更优节点 ${best.node.name}" else "；更优节点将在下次连接时生效"
                     }
                 } else {
@@ -706,7 +757,9 @@ object DesktopController {
         }
         val bestName = best?.node?.name ?: selectedStored?.nodeName
         val bestLabel = best?.score?.label ?: selectedStored?.label
-        return "刷新完成：${pool.nodes.size} 节点（去重 ${pool.duplicatesRemoved}），可用 ${sortedResults.count { it.score.eligible }}；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage"
+        return "刷新完成：${fetchedPool.nodes.size} 个新节点（去重 ${fetchedPool.duplicatesRemoved}）" +
+            (if (retainedCount > 0) " + 复测 $retainedCount 个历史优选" else "") +
+            "，可用 ${eligibleResults.size}；保留最优 ${finalPool.nodes.size} 个（逐出 ${curated.droppedCount} 个）；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage"
     }
 
     private fun publishEarlyUsable(

@@ -185,11 +185,9 @@ object BackgroundUpdateManager {
         VapkRuntime.setUpdateState(true, "正在刷新 ${config.name}（$attempts 组）...")
         val fetcher = HttpSubscriptionFetcher()
         val service = SubscriptionRefreshService(fetcher)
-        val result = if (bootstrapFastPath) {
-            service.refreshFastFirst(config, attempts)
-        } else {
-            service.refresh(config, attempts)
-        }
+        // Always merge all configured refresh groups (e.g. 3 x 16 = 48 CF endpoints), even on
+        // first-install bootstrap. Fetches run concurrently, so waiting for all groups is still fast.
+        val result = service.refresh(config, attempts)
         val pool = result.pool
         // Native probe performs two HTTP attempts for each URL, so account for both download passes.
         // Quick pass runs the 65KB sample on every node; sustained pass + stability rounds run only

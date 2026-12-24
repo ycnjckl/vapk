@@ -9,6 +9,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class SubscriptionMergerTest {
 
@@ -50,13 +51,13 @@ class SubscriptionMergerTest {
 
     @Test
     fun refreshServiceFetchesThreeTimesAndMergesUniqueNodes() {
-        var calls = 0
+        val calls = AtomicInteger(0)
         val fetcher = object : SubscriptionFetcher {
             override fun fetch(url: String, headers: Map<String, String>): String {
-                calls++
+                val call = calls.incrementAndGet()
                 assertTrue(headers["User-Agent"]!!.contains("mihomo"))
                 assertTrue(headers["Cache-Control"]!!.contains("no-cache"))
-                val host = when (calls) { 1 -> "a"; 2 -> "b"; else -> "c" }
+                val host = when (call) { 1 -> "a"; 2 -> "b"; else -> "c" }
                 return """
                     proxies:
                       - {name: $host, type: vless, server: $host.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}
@@ -65,7 +66,7 @@ class SubscriptionMergerTest {
             }
         }
         val result = SubscriptionRefreshService(fetcher).refresh(config())
-        assertEquals(3, calls)
+        assertEquals(3, calls.get())
         assertEquals(3, result.attempts)
         assertEquals(3, result.pool.nodes.size)
         assertEquals(3, result.pool.duplicatesRemoved)
@@ -94,12 +95,12 @@ class SubscriptionMergerTest {
 
     @Test
     fun refreshToleratesPartialFailure() {
-        var calls = 0
+        val calls = AtomicInteger(0)
         val fetcher = object : SubscriptionFetcher {
             override fun fetch(url: String, headers: Map<String, String>): String {
-                calls++
-                if (calls == 2) throw RuntimeException("network error")
-                return "proxies: [{name: n$calls, type: vless, server: ok$calls.example.com, port: 443, uuid: u, tls: true, network: ws}]"
+                val call = calls.incrementAndGet()
+                if (call == 2) throw RuntimeException("network error")
+                return "proxies: [{name: n$call, type: vless, server: ok$call.example.com, port: 443, uuid: u, tls: true, network: ws}]"
             }
         }
         val result = SubscriptionRefreshService(fetcher).refresh(config())

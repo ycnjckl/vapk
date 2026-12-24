@@ -74,25 +74,49 @@ class SubscriptionRefreshService(
         attempts: Int = config.effectiveRefreshCount(),
     ): RefreshResult {
         val count = attempts.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT)
-        val snapshots = ArrayList<ClashSubscription>()
-        val failures = ArrayList<String>()
         val ua = resolveUserAgent(config)
-        for (i in 1..count) {
-            try {
-                val body = fetcher.fetch(config.url, requestHeaders(ua, i, count, clock()))
-                snapshots.add(parser.parse(body))
+        if (count == 1) {
+            val snapshot = try {
+                parser.parse(fetcher.fetch(config.url, requestHeaders(ua, 1, 1, clock())))
             } catch (e: Exception) {
-                failures.add("refresh #$i failed: ${e.message ?: e.javaClass.simpleName}")
+                throw SubscriptionRefreshException(
+                    "All 1 subscription refreshes failed: refresh #1 failed: ${e.message ?: e.javaClass.simpleName}",
+                )
             }
+            val pool = SubscriptionMerger.merge(listOf(snapshot))
+            if (pool.nodes.isEmpty()) throw SubscriptionRefreshException("Subscription returned no usable nodes")
+            return RefreshResult(pool, 1, emptyList(), listOf(snapshot))
         }
-        if (snapshots.isEmpty()) {
-            throw SubscriptionRefreshException("All $count subscription refreshes failed: ${failures.joinToString("; ")}")
+        val snapshots = arrayOfNulls<ClashSubscription>(count)
+        val failures = arrayOfNulls<String>(count)
+        val fetchPool = Executors.newFixedThreadPool(minOf(count, 4)) { r ->
+            Thread(r, "vapk-sub-fetch").apply { isDaemon = true }
         }
-        val pool = SubscriptionMerger.merge(snapshots)
+        try {
+            val futures = (1..count).map { index ->
+                fetchPool.submit(Callable {
+                    try {
+                        val body = fetcher.fetch(config.url, requestHeaders(ua, index, count, clock()))
+                        snapshots[index - 1] = parser.parse(body)
+                    } catch (e: Exception) {
+                        failures[index - 1] = "refresh #$index failed: ${e.message ?: e.javaClass.simpleName}"
+                    }
+                })
+            }
+            futures.forEach { runCatching { it.get() } }
+        } finally {
+            fetchPool.shutdownNow()
+        }
+        val successful = snapshots.filterNotNull()
+        val failureMessages = failures.filterNotNull()
+        if (successful.isEmpty()) {
+            throw SubscriptionRefreshException("All $count subscription refreshes failed: ${failureMessages.joinToString("; ")}")
+        }
+        val pool = SubscriptionMerger.merge(successful)
         if (pool.nodes.isEmpty()) {
             throw SubscriptionRefreshException("Subscription returned no usable nodes")
         }
-        return RefreshResult(pool, count, failures, snapshots)
+        return RefreshResult(pool, count, failureMessages, successful)
     }
 
     /**

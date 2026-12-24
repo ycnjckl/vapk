@@ -1,0 +1,199 @@
+package com.vapk.desktop
+
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+data class HttpProbeResult(
+    val status: Int,
+    val bytesRead: Long,
+    val totalMs: Long,
+)
+
+/** Minimal HTTP/1.1 client over a local SOCKS5 proxy, used for node probing on desktop. */
+object SocksHttpClient {
+    private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Vapk/1.0"
+
+    fun request(
+        socksPort: Int,
+        url: String,
+        readBody: Boolean,
+        maxBodyBytes: Long,
+        timeoutMs: Int,
+    ): HttpProbeResult {
+        var current = URI(url)
+        repeat(4) { hop ->
+            val r = requestOnce(socksPort, current, readBody, maxBodyBytes, timeoutMs)
+            if (!readBody && r.status in setOf(301, 302, 303, 307, 308)) {
+                val location = r.location ?: return HttpProbeResult(r.status, r.bytesRead, r.totalMs)
+                current = current.resolve(location.replace(" ", "%20"))
+                if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs)
+            } else {
+                return HttpProbeResult(r.status, r.bytesRead, r.totalMs)
+            }
+        }
+        throw IOException("too many redirects")
+    }
+
+    private data class RawResult(
+        val status: Int,
+        val bytesRead: Long,
+        val totalMs: Long,
+        val location: String?,
+    )
+
+    private fun requestOnce(
+        socksPort: Int,
+        uri: URI,
+        readBody: Boolean,
+        maxBodyBytes: Long,
+        timeoutMs: Int,
+    ): RawResult {
+        val host = uri.host ?: throw IOException("invalid URL host: $uri")
+        val https = uri.scheme.equals("https", ignoreCase = true)
+        val port = if (uri.port > 0) uri.port else if (https) 443 else 80
+        val path = buildString {
+            append(uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/")
+            uri.rawQuery?.let { append('?').append(it) }
+        }
+        val started = System.nanoTime()
+        var raw: Socket? = null
+        var socket: Socket? = null
+        try {
+            raw = Socket()
+            raw.soTimeout = timeoutMs
+            raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs.coerceAtMost(5000))
+            val out = BufferedOutputStream(raw.getOutputStream())
+            val inp = BufferedInputStream(raw.getInputStream())
+
+            // SOCKS5 no-auth greeting.
+            out.write(byteArrayOf(5, 1, 0))
+            out.flush()
+            val greeting = readExact(inp, 2)
+            if (greeting[0].toInt() != 5 || greeting[1].toInt() != 0) throw IOException("SOCKS auth rejected")
+
+            val hostBytes = host.toByteArray(StandardCharsets.US_ASCII)
+            val connect = ByteArray(4 + 1 + hostBytes.size + 2)
+            connect[0] = 5
+            connect[1] = 1
+            connect[2] = 0
+            connect[3] = 3
+            connect[4] = hostBytes.size.toByte()
+            hostBytes.copyInto(connect, 5)
+            connect[5 + hostBytes.size] = ((port shr 8) and 0xFF).toByte()
+            connect[6 + hostBytes.size] = (port and 0xFF).toByte()
+            out.write(connect)
+            out.flush()
+
+            val header = readExact(inp, 4)
+            if (header[0].toInt() != 5 || header[1].toInt() != 0) throw IOException("SOCKS connect failed: ${header[1]}")
+            when (header[3].toInt()) {
+                1 -> readExact(inp, 4 + 2)
+                3 -> {
+                    val len = readExact(inp, 1)[0].toInt() and 0xFF
+                    readExact(inp, len + 2)
+                }
+                4 -> readExact(inp, 16 + 2)
+                else -> throw IOException("unsupported SOCKS address type")
+            }
+
+            val dataSocket: Socket = if (https) {
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val ssl = sslFactory.createSocket(raw, host, port, true) as SSLSocket
+                ssl.soTimeout = timeoutMs
+                val params = ssl.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                ssl.sslParameters = params
+                ssl.startHandshake()
+                ssl
+            } else raw
+            socket = dataSocket
+            val dataOut = BufferedOutputStream(socket.getOutputStream())
+            val dataIn = BufferedInputStream(socket.getInputStream())
+            val hostHeader = if ((https && port != 443) || (!https && port != 80)) "$host:$port" else host
+            val req = "GET $path HTTP/1.1\r\n" +
+                "Host: $hostHeader\r\n" +
+                "User-Agent: $USER_AGENT\r\n" +
+                "Accept: */*\r\n" +
+                "Connection: close\r\n\r\n"
+            dataOut.write(req.toByteArray(StandardCharsets.US_ASCII))
+            dataOut.flush()
+
+            val statusLine = readLine(dataIn)
+            val parts = statusLine.split(' ', limit = 3)
+            val status = parts.getOrNull(1)?.toIntOrNull() ?: throw IOException("bad HTTP status: $statusLine")
+            var contentLength = -1L
+            var location: String? = null
+            while (true) {
+                val line = readLine(dataIn)
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val name = line.substring(0, idx).trim().lowercase()
+                    val value = line.substring(idx + 1).trim()
+                    if (name == "content-length") contentLength = value.toLongOrNull() ?: -1L
+                    if (name == "location") location = value
+                }
+            }
+            if (!readBody) {
+                val elapsed = (System.nanoTime() - started) / 1_000_000L
+                return RawResult(status, 0, elapsed, location)
+            }
+            if (status !in 200..299) {
+                val elapsed = (System.nanoTime() - started) / 1_000_000L
+                return RawResult(status, 0, elapsed, location)
+            }
+            val limit = when {
+                maxBodyBytes > 0 && contentLength > 0 -> minOf(maxBodyBytes, contentLength)
+                maxBodyBytes > 0 -> maxBodyBytes
+                else -> Long.MAX_VALUE
+            }
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (total < limit) {
+                val want = minOf(buf.size.toLong(), limit - total).toInt()
+                val n = dataIn.read(buf, 0, want)
+                if (n < 0) break
+                total += n
+            }
+            val elapsed = (System.nanoTime() - started) / 1_000_000L
+            return RawResult(status, total, elapsed, location)
+        } finally {
+            runCatching { socket?.close() }
+            if (socket !== raw) runCatching { raw?.close() }
+        }
+    }
+
+    private fun readExact(inp: BufferedInputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val n = inp.read(buf, offset, count - offset)
+            if (n < 0) throw IOException("unexpected EOF")
+            offset += n
+        }
+        return buf
+    }
+
+    private fun readLine(inp: BufferedInputStream): String {
+        val sb = StringBuilder()
+        var prev = -1
+        while (sb.length < 8192) {
+            val b = inp.read()
+            if (b < 0) break
+            if (prev == '\r'.code && b == '\n'.code) {
+                sb.setLength(sb.length - 1)
+                break
+            }
+            sb.append(b.toChar())
+            prev = b
+        }
+        return sb.toString()
+    }
+}

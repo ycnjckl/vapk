@@ -4,6 +4,8 @@ import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.RoutingRule
 import com.vapk.core.model.RuleMode
 import com.vapk.core.rules.GfwListParser
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -125,6 +127,53 @@ class XrayValidationTest {
             )
         )
         validate(result.json, "generic-full")
+    }
+
+    @Test
+    fun buildsDesktopLocalProxyConfigWithSocksAndHttpInbounds() {
+        val gfw = GfwListParser.parse("||youtube.com\n")
+        val result = XrayConfigBuilder().buildDesktop(
+            DesktopXrayBuildRequest(
+                node = edgeNode,
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                gfwRules = gfw,
+                socksPort = 12808,
+                httpPort = 12809,
+            )
+        )
+        val root = JSONObject(result.json)
+        val inbounds = root.getJSONArray("inbounds")
+        assertEquals(2, inbounds.length())
+        assertEquals("socks", inbounds.getJSONObject(0).getString("protocol"))
+        assertEquals(12808, inbounds.getJSONObject(0).getInt("port"))
+        assertEquals("http", inbounds.getJSONObject(1).getString("protocol"))
+        assertEquals(12809, inbounds.getJSONObject(1).getInt("port"))
+        val outbounds = root.getJSONArray("outbounds")
+        assertEquals("vless", outbounds.getJSONObject(0).getString("protocol"))
+        assertEquals("proxy", outbounds.getJSONObject(0).getString("tag"))
+        assertEquals("direct", outbounds.getJSONObject(1).getString("tag"))
+        assertEquals("block", outbounds.getJSONObject(2).getString("tag"))
+        val routing = root.getJSONObject("routing")
+        val rules = routing.getJSONArray("rules")
+        val catchAll = rules.getJSONObject(rules.length() - 1)
+        assertEquals("tcp,udp", catchAll.getString("network"))
+        assertEquals("proxy", catchAll.getString("outboundTag"))
+        assertTrue(!result.json.contains("\"api\""))
+    }
+
+    @Test
+    fun generatedDesktopProxyConfigIsAcceptedByXray() {
+        val gfw = GfwListParser.parse("||youtube.com\n@@||direct.example.com\n")
+        val result = XrayConfigBuilder().buildDesktop(
+            DesktopXrayBuildRequest(
+                node = edgeNode,
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                gfwRules = gfw,
+                socksPort = 12808,
+                httpPort = 12809,
+            )
+        )
+        validate(result.json, "desktop-proxy")
     }
 
     @Test

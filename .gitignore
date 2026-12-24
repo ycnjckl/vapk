@@ -22,6 +22,11 @@ captures/
 # Kotlin/Gradle scratch
 .kotlin/
 
+# Bundled Windows payload (download via scripts/fetch-xray-windows.sh)
+/desktop/runtime/
+/build/win-stage/
+/build/jre-cache/
+
 # Python
 __pycache__/
 *.pyc

@@ -45,6 +45,21 @@ data class XrayBuildResult(
     val warnings: List<String>,
 )
 
+/** Windows desktop local-proxy config: HTTP/SOCKS inbounds, no TUN or Android gRPC API. */
+data class DesktopXrayBuildRequest(
+    val node: ProxyNode,
+    val ruleMode: RuleMode = RuleMode.GFWLIST_GEOSITE,
+    val providerRules: List<RoutingRule> = emptyList(),
+    val gfwRules: List<GfwRule> = emptyList(),
+    val preserveProviderRules: Boolean = true,
+    val socksPort: Int = 12808,
+    val httpPort: Int = 12809,
+    val logLevel: String = "warning",
+    val accessLogPath: String? = null,
+    val errorLogPath: String? = null,
+    val blockQuic: Boolean = false,
+)
+
 /** Multi-node local-SOCKS probe config used to measure each node's real egress region. */
 data class ProbePoolConfig(
     val json: String,
@@ -245,6 +260,107 @@ class XrayConfigBuilder {
     }
 
     /**
+     * Builds a Windows desktop proxy config: local SOCKS + HTTP inbounds forwarding to one node,
+     * with the same rule compiler as the Android client. No TUN/FakeDNS/API is required; the
+     * desktop app restarts Xray only when the chosen node or rules change.
+     */
+    fun buildDesktop(request: DesktopXrayBuildRequest): XrayBuildResult {
+        val warnings = ArrayList<String>()
+        val compiled = RuleCompiler.compileForMode(
+            mode = request.ruleMode,
+            providerRules = request.providerRules,
+            gfwRules = request.gfwRules,
+            preserveProviderRules = request.preserveProviderRules,
+        )
+        warnings.addAll(compiled.warnings)
+        val proxyTag = "proxy"
+        val json = buildObj {
+            obj("log") {
+                str("loglevel", request.logLevel)
+                request.accessLogPath?.let { str("access", it) }
+                request.errorLogPath?.let { str("error", it) }
+            }
+            objArray("inbounds", listOf(
+                {
+                    str("tag", "socks")
+                    str("listen", "127.0.0.1")
+                    num("port", request.socksPort)
+                    str("protocol", "socks")
+                    obj("settings") {
+                        str("auth", "noauth")
+                        bool("udp", true)
+                        num("userLevel", 8)
+                    }
+                    obj("sniffing") {
+                        bool("enabled", true)
+                        strArray("destOverride", listOf("http", "tls", "quic"))
+                    }
+                },
+                {
+                    str("tag", "http")
+                    str("listen", "127.0.0.1")
+                    num("port", request.httpPort)
+                    str("protocol", "http")
+                    obj("settings") {
+                        bool("allowTransparent", false)
+                        num("userLevel", 8)
+                    }
+                    obj("sniffing") {
+                        bool("enabled", true)
+                        strArray("destOverride", listOf("http", "tls", "quic"))
+                    }
+                },
+            ))
+            objArray("outbounds", listOf(
+                { outboundFor(request.node, proxyTag, warnings) },
+                {
+                    str("tag", RuleCompiler.TAG_DIRECT)
+                    str("protocol", "freedom")
+                    obj("streamSettings") {
+                        obj("sockopt") { str("domainStrategy", "UseIP") }
+                    }
+                },
+                {
+                    str("tag", RuleCompiler.TAG_BLOCK)
+                    str("protocol", "blackhole")
+                    obj("settings") {
+                        obj("response") { str("type", "http") }
+                    }
+                },
+            ))
+            obj("routing") {
+                str("domainStrategy", "IPIfNonMatch")
+                objArray("rules", buildList<JsonObj.() -> Unit> {
+                    if (request.blockQuic) {
+                        add {
+                            str("type", "field")
+                            str("network", "udp")
+                            str("port", "443")
+                            str("outboundTag", RuleCompiler.TAG_BLOCK)
+                        }
+                    }
+                    compiled.rules.forEach { rule -> add { routeRule(rule, proxyOutboundTag = proxyTag) } }
+                    add {
+                        str("type", "field")
+                        str("network", "tcp,udp")
+                        if (compiled.finalTarget == RuleCompiler.TAG_PROXY) {
+                            str("outboundTag", proxyTag)
+                        } else {
+                            str("outboundTag", compiled.finalTarget)
+                        }
+                    }
+                })
+            }
+        }
+        return XrayBuildResult(
+            json = json,
+            tagsByNodeKey = mapOf(request.node.uniqueKey() to proxyTag),
+            activeTag = proxyTag,
+            warnings = warnings,
+        )
+    }
+
+    /**
      * Builds a temporary core config with one local SOCKS inbound per node (ports basePort..),
      * each routed to its corresponding node outbound. Used for per-node exit IP/region probes
      * without touching the active VPN core or TUN.
@@ -394,7 +510,7 @@ class XrayConfigBuilder {
         }
     }
 
-    private fun JsonObj.routeRule(rule: XrayRouteRule) {
+    private fun JsonObj.routeRule(rule: XrayRouteRule, proxyOutboundTag: String? = null) {
         str("type", "field")
         if (rule.inboundTag.isNotEmpty()) strArray("inboundTag", rule.inboundTag)
         if (rule.domains.isNotEmpty()) strArray("domain", rule.domains)
@@ -403,7 +519,8 @@ class XrayConfigBuilder {
         if (rule.process.isNotEmpty()) strArray("process", rule.process)
         val outbound = rule.outboundTag
         if (outbound == RuleCompiler.TAG_PROXY) {
-            str("balancerTag", BALANCER_TAG)
+            if (proxyOutboundTag != null) str("outboundTag", proxyOutboundTag)
+            else str("balancerTag", BALANCER_TAG)
         } else if (outbound != null) {
             str("outboundTag", outbound)
         } else if (rule.balancerTag != null) {

@@ -1,0 +1,487 @@
+package com.vapk.desktop
+
+import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.ProxyGroup
+import com.vapk.core.model.ProxyNode
+import com.vapk.core.model.RoutingRule
+import com.vapk.core.model.RuleMode
+import com.vapk.core.model.SubscriptionConfig
+import com.vapk.core.model.UserAgentMode
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.Properties
+import java.util.UUID
+
+data class DesktopPrefs(
+    val socksPort: Int = 12808,
+    val httpPort: Int = 12809,
+    val autoConnect: Boolean = true,
+    val autoSelect: Boolean = true,
+    val minimizeToTray: Boolean = true,
+    val refreshIntervalMinutes: Int = 120,
+    val testConcurrency: Int = 4,
+    val speedTestBytes: Int = 1_048_576,
+    val latencyTestUrl: String = "http://cp.cloudflare.com/generate_204",
+    val speedTestUrl: String = "https://proof.ovh.net/files/1Mb.dat",
+    val gfwlistUrl: String = "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+    val geositeUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat",
+    val geoipUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/geoip@release/geoip.dat",
+)
+
+data class NodeScoreRecord(
+    val nodeKey: String,
+    val nodeName: String,
+    val speedMbps: Double,
+    val latencyMs: Long,
+    val successRate: Double,
+    val score: Double,
+    val label: String,
+    val speedGrade: String,
+    val latencyGrade: String,
+    val eligible: Boolean,
+    val reason: String,
+    val timestamp: Long,
+    val stable: Boolean = false,
+)
+
+/** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
+object DesktopStore {
+    const val APP_VERSION = "1.0.4"
+
+    private lateinit var dataDir: File
+    private lateinit var prefsFile: File
+    private lateinit var subsFile: File
+    private lateinit var stateFile: File
+
+    fun init(customDataDir: File? = null) {
+        val override = customDataDir
+            ?: System.getProperty("vapk.dataDir")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: System.getenv("VAPK_DESKTOP_DATA")?.takeIf { it.isNotBlank() }?.let(::File)
+        dataDir = override ?: run {
+            val appData = System.getenv("APPDATA")
+            if (!appData.isNullOrBlank()) File(appData, "Vapk") else File(System.getProperty("user.home"), ".vapk")
+        }
+        dataDir.mkdirs()
+        prefsFile = File(dataDir, "settings.properties")
+        subsFile = File(dataDir, "subscriptions.properties")
+        stateFile = File(dataDir, "state.properties")
+        ensureAssets()
+    }
+
+    fun dataDir(): File = dataDir
+
+    fun runtimeDir(): File {
+        val override = System.getProperty("vapk.runtimeDir")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: System.getenv("VAPK_DESKTOP_RUNTIME")?.takeIf { it.isNotBlank() }?.let(::File)
+        if (override != null) return override
+        val codeSource = runCatching {
+            File(DesktopStore::class.java.protectionDomain.codeSource.location.toURI())
+        }.getOrNull()
+        val nearJar = codeSource?.parentFile?.resolve("runtime")
+        if (nearJar != null && nearJar.isDirectory) return nearJar
+        return File("runtime").absoluteFile
+    }
+
+    fun assetDir(): File = dataDir
+
+    fun xrayBin(): File {
+        val override = System.getenv("VAPK_XRAY_BIN")?.takeIf { it.isNotBlank() }
+            ?: System.getProperty("vapk.xrayBin")?.takeIf { it.isNotBlank() }
+        if (override != null) return File(override)
+        val isWindows = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
+        return File(runtimeDir(), if (isWindows) "xray.exe" else "xray")
+    }
+
+    fun ensureAssets() {
+        val runtime = runtimeDir()
+        for (name in listOf("geosite.dat", "geoip.dat", "gfwlist.txt")) {
+            val target = File(dataDir, name)
+            val source = File(runtime, name)
+            if (!target.exists() && source.isFile) {
+                runCatching { source.copyTo(target, overwrite = false) }
+            }
+        }
+    }
+
+    private fun loadProps(file: File): Properties {
+        val p = Properties()
+        if (file.isFile) runCatching { FileInputStream(file).use { p.load(it) } }
+        return p
+    }
+
+    private fun saveProps(file: File, p: Properties) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        FileOutputStream(tmp).use { p.store(it, "Vapk desktop") }
+        if (!tmp.renameTo(file)) {
+            tmp.copyTo(file, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    @Synchronized
+    fun loadPrefs(): DesktopPrefs {
+        val p = loadProps(prefsFile)
+        val d = DesktopPrefs()
+        return DesktopPrefs(
+            socksPort = p.getProperty("socksPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.socksPort,
+            httpPort = p.getProperty("httpPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.httpPort,
+            autoConnect = p.getProperty("autoConnect")?.toBooleanStrictOrNull() ?: d.autoConnect,
+            autoSelect = p.getProperty("autoSelect")?.toBooleanStrictOrNull() ?: d.autoSelect,
+            minimizeToTray = p.getProperty("minimizeToTray")?.toBooleanStrictOrNull() ?: d.minimizeToTray,
+            refreshIntervalMinutes = p.getProperty("refreshIntervalMinutes")?.toIntOrNull()?.coerceIn(30, 1440) ?: d.refreshIntervalMinutes,
+            testConcurrency = p.getProperty("testConcurrency")?.toIntOrNull()?.coerceIn(1, 8) ?: d.testConcurrency,
+            speedTestBytes = p.getProperty("speedTestBytes")?.toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: d.speedTestBytes,
+            latencyTestUrl = p.getProperty("latencyTestUrl")?.takeIf { it.isNotBlank() } ?: d.latencyTestUrl,
+            speedTestUrl = p.getProperty("speedTestUrl")?.takeIf { it.isNotBlank() } ?: d.speedTestUrl,
+            gfwlistUrl = p.getProperty("gfwlistUrl")?.takeIf { it.isNotBlank() } ?: d.gfwlistUrl,
+            geositeUrl = p.getProperty("geositeUrl")?.takeIf { it.isNotBlank() } ?: d.geositeUrl,
+            geoipUrl = p.getProperty("geoipUrl")?.takeIf { it.isNotBlank() } ?: d.geoipUrl,
+        )
+    }
+
+    @Synchronized
+    fun savePrefs(p: DesktopPrefs) {
+        val o = Properties()
+        o.setProperty("socksPort", p.socksPort.toString())
+        o.setProperty("httpPort", p.httpPort.toString())
+        o.setProperty("autoConnect", p.autoConnect.toString())
+        o.setProperty("autoSelect", p.autoSelect.toString())
+        o.setProperty("minimizeToTray", p.minimizeToTray.toString())
+        o.setProperty("refreshIntervalMinutes", p.refreshIntervalMinutes.toString())
+        o.setProperty("testConcurrency", p.testConcurrency.toString())
+        o.setProperty("speedTestBytes", p.speedTestBytes.toString())
+        o.setProperty("latencyTestUrl", p.latencyTestUrl)
+        o.setProperty("speedTestUrl", p.speedTestUrl)
+        o.setProperty("gfwlistUrl", p.gfwlistUrl)
+        o.setProperty("geositeUrl", p.geositeUrl)
+        o.setProperty("geoipUrl", p.geoipUrl)
+        saveProps(prefsFile, o)
+    }
+
+    @Synchronized
+    fun loadSubscriptions(): List<SubscriptionConfig> {
+        val p = loadProps(subsFile)
+        val count = p.getProperty("count")?.toIntOrNull() ?: 0
+        return (0 until count).mapNotNull { i ->
+            val prefix = "s$i."
+            val id = p.getProperty(prefix + "id") ?: return@mapNotNull null
+            val url = p.getProperty(prefix + "url") ?: return@mapNotNull null
+            SubscriptionConfig(
+                id = id,
+                name = p.getProperty(prefix + "name") ?: "订阅",
+                url = url,
+                enabled = p.getProperty(prefix + "enabled")?.toBooleanStrictOrNull() ?: true,
+                refreshCount = p.getProperty(prefix + "refreshCount")?.toIntOrNull()?.coerceIn(1, 10) ?: 3,
+                updateIntervalHours = p.getProperty(prefix + "updateIntervalHours")?.toIntOrNull()?.coerceIn(1, 168) ?: 12,
+                ruleMode = runCatching { RuleMode.valueOf(p.getProperty(prefix + "ruleMode") ?: RuleMode.GFWLIST_GEOSITE.name) }
+                    .getOrDefault(RuleMode.GFWLIST_GEOSITE),
+                preserveProviderRules = p.getProperty(prefix + "preserveProviderRules")?.toBooleanStrictOrNull() ?: true,
+                quotaLimited = p.getProperty(prefix + "quotaLimited")?.toBooleanStrictOrNull() ?: false,
+                dailyTestBudgetMb = p.getProperty(prefix + "dailyTestBudgetMb")?.toIntOrNull()?.coerceIn(1, 2000) ?: 100,
+                userAgentMode = UserAgentMode.AUTO,
+                downloadViaProxy = false,
+                lastUpdatedAt = p.getProperty(prefix + "lastUpdatedAt")?.toLongOrNull(),
+            )
+        }
+    }
+
+    @Synchronized
+    fun saveSubscriptions(list: List<SubscriptionConfig>) {
+        val p = Properties()
+        p.setProperty("count", list.size.toString())
+        list.forEachIndexed { i, s ->
+            val prefix = "s$i."
+            p.setProperty(prefix + "id", s.id)
+            p.setProperty(prefix + "name", s.name)
+            p.setProperty(prefix + "url", s.url)
+            p.setProperty(prefix + "enabled", s.enabled.toString())
+            p.setProperty(prefix + "refreshCount", s.refreshCount.toString())
+            p.setProperty(prefix + "updateIntervalHours", s.updateIntervalHours.toString())
+            p.setProperty(prefix + "ruleMode", s.ruleMode.name)
+            p.setProperty(prefix + "preserveProviderRules", s.preserveProviderRules.toString())
+            p.setProperty(prefix + "quotaLimited", s.quotaLimited.toString())
+            p.setProperty(prefix + "dailyTestBudgetMb", s.dailyTestBudgetMb.toString())
+            s.lastUpdatedAt?.let { p.setProperty(prefix + "lastUpdatedAt", it.toString()) }
+        }
+        saveProps(subsFile, p)
+    }
+
+    @Synchronized
+    fun upsertSubscription(config: SubscriptionConfig) {
+        val list = loadSubscriptions().toMutableList()
+        val idx = list.indexOfFirst { it.id == config.id }
+        if (idx >= 0) list[idx] = config else list.add(config)
+        saveSubscriptions(list)
+    }
+
+    @Synchronized
+    fun deleteSubscription(id: String) {
+        saveSubscriptions(loadSubscriptions().filterNot { it.id == id })
+        val st = loadProps(stateFile)
+        st.remove("activeSubscription")
+        st.keys().toList().forEach { key ->
+            val k = key.toString()
+            if (k.endsWith("_$id")) st.remove(key)
+        }
+        saveProps(stateFile, st)
+        File(dataDir, "pool_$id.bin").delete()
+        File(dataDir, "scores_$id.bin").delete()
+    }
+
+    @Synchronized
+    fun getActiveSubscriptionId(): String? = loadProps(stateFile).getProperty("activeSubscription")
+
+    @Synchronized
+    fun setActiveSubscriptionId(id: String?) {
+        val st = loadProps(stateFile)
+        if (id == null) st.remove("activeSubscription") else st.setProperty("activeSubscription", id)
+        saveProps(stateFile, st)
+    }
+
+    @Synchronized
+    fun activeSubscription(): SubscriptionConfig? {
+        val list = loadSubscriptions().filter { it.enabled }
+        if (list.isEmpty()) return null
+        val id = getActiveSubscriptionId()
+        return list.firstOrNull { it.id == id } ?: list.firstOrNull()
+    }
+
+    private fun stateGet(key: String): String? = loadProps(stateFile).getProperty(key)
+
+    private fun stateSet(key: String, value: String?) {
+        val st = loadProps(stateFile)
+        if (value == null) st.remove(key) else st.setProperty(key, value)
+        saveProps(stateFile, st)
+    }
+
+    fun getManualNodeKey(subId: String): String? = stateGet("manual_$subId")
+    fun setManualNodeKey(subId: String, key: String?) = stateSet("manual_$subId", key)
+    fun getLastGoodNodeKey(subId: String): String? = stateGet("lastGood_$subId")
+    fun setLastGoodNodeKey(subId: String, key: String?) = stateSet("lastGood_$subId", key)
+    fun getLastUpdate(subId: String): Long? = stateGet("lastUpdate_$subId")?.toLongOrNull()?.takeIf { it > 0L }
+    fun setLastUpdate(subId: String, ts: Long) = stateSet("lastUpdate_$subId", ts.toString())
+
+    private fun todayKey(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+
+    @Synchronized
+    fun getTestBytesUsedToday(subId: String): Long {
+        val st = loadProps(stateFile)
+        if (st.getProperty("testDate_$subId") != todayKey()) return 0L
+        return st.getProperty("testBytes_$subId")?.toLongOrNull() ?: 0L
+    }
+
+    @Synchronized
+    fun addTestBytesUsedToday(subId: String, bytes: Long) {
+        val st = loadProps(stateFile)
+        val today = todayKey()
+        val used = if (st.getProperty("testDate_$subId") == today) {
+            st.getProperty("testBytes_$subId")?.toLongOrNull() ?: 0L
+        } else 0L
+        st.setProperty("testDate_$subId", today)
+        st.setProperty("testBytes_$subId", (used + bytes.coerceAtLeast(0L)).toString())
+        saveProps(stateFile, st)
+    }
+
+    // ---------- Pool / scores binary persistence ----------
+
+    private fun writeNullable(out: DataOutputStream, value: String?) {
+        if (value == null) {
+            out.writeBoolean(false)
+        } else {
+            out.writeBoolean(true)
+            out.writeUTF(value)
+        }
+    }
+
+    private fun readNullable(inp: DataInputStream): String? =
+        if (inp.readBoolean()) inp.readUTF() else null
+
+    private fun poolFile(id: String) = File(dataDir, "pool_$id.bin")
+    private fun scoresFile(id: String) = File(dataDir, "scores_$id.bin")
+
+    @Synchronized
+    fun savePool(id: String, pool: CandidatePool) {
+        val tmp = File(dataDir, "pool_$id.bin.tmp")
+        DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
+            out.writeInt(0x56504B31)
+            out.writeInt(1)
+            out.writeInt(pool.nodes.size)
+            pool.nodes.forEach { n ->
+                out.writeUTF(n.name)
+                out.writeUTF(n.type)
+                out.writeUTF(n.server)
+                out.writeInt(n.port)
+                writeNullable(out, n.uuid)
+                writeNullable(out, n.password)
+                writeNullable(out, n.cipher)
+                out.writeBoolean(n.tls)
+                writeNullable(out, n.servername)
+                out.writeBoolean(n.skipCertVerify)
+                writeNullable(out, n.network)
+                writeNullable(out, n.wsPath)
+                out.writeInt(n.wsHeaders.size)
+                n.wsHeaders.forEach { (k, v) -> out.writeUTF(k); out.writeUTF(v) }
+                writeNullable(out, n.flow)
+                writeNullable(out, n.realityPublicKey)
+                writeNullable(out, n.realityShortId)
+                writeNullable(out, n.clientFingerprint)
+                out.writeBoolean(n.udp)
+                out.writeInt(n.raw.size)
+                n.raw.forEach { (k, v) -> out.writeUTF(k); writeNullable(out, v?.toString()) }
+            }
+            out.writeInt(pool.groups.size)
+            pool.groups.forEach { g ->
+                out.writeUTF(g.name)
+                out.writeUTF(g.type)
+                out.writeInt(g.proxies.size); g.proxies.forEach { out.writeUTF(it) }
+                out.writeInt(g.use.size); g.use.forEach { out.writeUTF(it) }
+                writeNullable(out, g.url)
+                val interval = g.interval
+                out.writeBoolean(interval != null); if (interval != null) out.writeInt(interval)
+                val tolerance = g.tolerance
+                out.writeBoolean(tolerance != null); if (tolerance != null) out.writeInt(tolerance)
+            }
+            out.writeInt(pool.rules.size)
+            pool.rules.forEach { out.writeUTF(it.raw) }
+            out.writeInt(pool.duplicatesRemoved)
+            out.writeInt(pool.warnings.size)
+            pool.warnings.forEach { out.writeUTF(it) }
+        }
+        if (!tmp.renameTo(poolFile(id))) {
+            tmp.copyTo(poolFile(id), overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    @Synchronized
+    fun loadPool(id: String): CandidatePool? {
+        val file = poolFile(id)
+        if (!file.isFile) return null
+        return runCatching {
+            DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
+                if (inp.readInt() != 0x56504B31) return null
+                val version = inp.readInt()
+                if (version != 1) return null
+                val nodes = ArrayList<ProxyNode>()
+                repeat(inp.readInt()) {
+                    val name = inp.readUTF()
+                    val type = inp.readUTF()
+                    val server = inp.readUTF()
+                    val port = inp.readInt()
+                    val uuid = readNullable(inp)
+                    val password = readNullable(inp)
+                    val cipher = readNullable(inp)
+                    val tls = inp.readBoolean()
+                    val servername = readNullable(inp)
+                    val skipCertVerify = inp.readBoolean()
+                    val network = readNullable(inp)
+                    val wsPath = readNullable(inp)
+                    val headers = LinkedHashMap<String, String>()
+                    repeat(inp.readInt()) { headers[inp.readUTF()] = inp.readUTF() }
+                    val flow = readNullable(inp)
+                    val realityPublicKey = readNullable(inp)
+                    val realityShortId = readNullable(inp)
+                    val clientFingerprint = readNullable(inp)
+                    val udp = inp.readBoolean()
+                    val raw = LinkedHashMap<String, Any?>()
+                    repeat(inp.readInt()) { raw[inp.readUTF()] = readNullable(inp) }
+                    nodes.add(ProxyNode(
+                        name = name, type = type, server = server, port = port,
+                        uuid = uuid, password = password, cipher = cipher, tls = tls,
+                        servername = servername, skipCertVerify = skipCertVerify,
+                        network = network, wsPath = wsPath, wsHeaders = headers,
+                        flow = flow, realityPublicKey = realityPublicKey,
+                        realityShortId = realityShortId, clientFingerprint = clientFingerprint,
+                        udp = udp, raw = raw,
+                    ))
+                }
+                val groups = ArrayList<ProxyGroup>()
+                repeat(inp.readInt()) {
+                    val name = inp.readUTF()
+                    val type = inp.readUTF()
+                    val proxies = List(inp.readInt()) { inp.readUTF() }
+                    val use = List(inp.readInt()) { inp.readUTF() }
+                    val url = readNullable(inp)
+                    val interval = if (inp.readBoolean()) inp.readInt() else null
+                    val tolerance = if (inp.readBoolean()) inp.readInt() else null
+                    groups.add(ProxyGroup(name, type, proxies, use, url, interval, tolerance))
+                }
+                val rules = ArrayList<RoutingRule>()
+                repeat(inp.readInt()) { RoutingRule.parse(inp.readUTF())?.let { r -> rules.add(r) } }
+                val duplicates = inp.readInt()
+                val warnings = List(inp.readInt()) { inp.readUTF() }
+                CandidatePool(nodes, groups, rules, duplicates, warnings)
+            }
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun saveScores(id: String, scores: List<NodeScoreRecord>) {
+        val tmp = File(dataDir, "scores_$id.bin.tmp")
+        DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
+            out.writeInt(scores.size)
+            scores.forEach { s ->
+                out.writeUTF(s.nodeKey)
+                out.writeUTF(s.nodeName)
+                out.writeDouble(s.speedMbps)
+                out.writeLong(s.latencyMs)
+                out.writeDouble(s.successRate)
+                out.writeDouble(s.score)
+                out.writeUTF(s.label)
+                out.writeUTF(s.speedGrade)
+                out.writeUTF(s.latencyGrade)
+                out.writeBoolean(s.eligible)
+                out.writeUTF(s.reason)
+                out.writeLong(s.timestamp)
+                out.writeBoolean(s.stable)
+            }
+        }
+        if (!tmp.renameTo(scoresFile(id))) {
+            tmp.copyTo(scoresFile(id), overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    @Synchronized
+    fun loadScores(id: String): List<NodeScoreRecord> {
+        val file = scoresFile(id)
+        if (!file.isFile) return emptyList()
+        return runCatching {
+            DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
+                List(inp.readInt()) {
+                    NodeScoreRecord(
+                        nodeKey = inp.readUTF(),
+                        nodeName = inp.readUTF(),
+                        speedMbps = inp.readDouble(),
+                        latencyMs = inp.readLong(),
+                        successRate = inp.readDouble(),
+                        score = inp.readDouble(),
+                        label = inp.readUTF(),
+                        speedGrade = inp.readUTF(),
+                        latencyGrade = inp.readUTF(),
+                        eligible = inp.readBoolean(),
+                        reason = inp.readUTF(),
+                        timestamp = inp.readLong(),
+                        stable = inp.readBoolean(),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun newSubscription(name: String, url: String): SubscriptionConfig = SubscriptionConfig(
+        id = UUID.randomUUID().toString(),
+        name = name.ifBlank { "订阅" },
+        url = url,
+        ruleMode = RuleMode.GFWLIST_GEOSITE,
+        preserveProviderRules = true,
+    )
+}

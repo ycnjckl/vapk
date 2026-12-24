@@ -1,0 +1,84 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.1'
+
+      - name: Core tests and desktop jar
+        shell: bash
+        run: gradle :core:test :desktop:fatJar --no-daemon --console=plain
+
+      - name: Fetch Xray Windows runtime
+        shell: bash
+        run: bash scripts/fetch-xray-windows.sh
+
+      - name: Build Windows installer stage
+        shell: bash
+        run: bash scripts/build-windows-stage.sh
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          if (-not $version) { $version = "1.0.4" }
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc "/DAppVersion=$version" "desktop\installer\vapk.iss"
+          Get-ChildItem dist\Vapk-Setup-*.exe | Format-Table Name,Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vapk-windows-installer
+          path: dist/Vapk-Setup-*-win64.exe
+
+      - name: Publish to vapk-releases
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.VAPK_RELEASES_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ASSET=$(ls dist/Vapk-Setup-*-win64.exe | head -n 1)
+          for i in 1 2 3 4 5 6; do
+            if gh release view "$TAG" --repo ycnjckl/vapk-releases >/dev/null 2>&1; then
+              gh release upload "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --clobber
+              exit 0
+            fi
+            if [ "$i" = "4" ]; then
+              gh release create "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --title "Vapk ${TAG}" --notes "Vapk Android TV / 手机 APK 与 Windows 桌面版安装包。" || true
+            fi
+            sleep 5
+          done
+          gh release upload "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --clobber

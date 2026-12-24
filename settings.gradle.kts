@@ -21,6 +21,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "vapk"
 include(":core")
+include(":desktop")
 if (System.getenv("VAPK_CORE_ONLY") != "1") {
     include(":app")
 }

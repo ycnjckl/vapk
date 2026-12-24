@@ -11,10 +11,12 @@ data class ProbeRound(
 
 data class StabilityConfig(
     val minRounds: Int = 2,
-    val minSuccessRate: Double = 0.75,
+    // Allow one transient timeout among three probe rounds while still rejecting flaky nodes.
+    val minSuccessRate: Double = 0.60,
     val maxLatencyMs: Long = 2000,
-    val maxLatencyJitterRatio: Double = 0.60,
-    val minSpeedRetention: Double = 0.60,
+    val maxLatencyJitterRatio: Double = 0.80,
+    // Worker/proxy throughput naturally fluctuates; reject only clearly unstable throughput.
+    val minSpeedRetention: Double = 0.40,
 )
 
 data class StabilityResult(

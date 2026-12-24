@@ -252,11 +252,11 @@ object BackgroundUpdateManager {
         }
 
         val quickResults = ArrayList<NodeProbe.Result>()
-        val configuredConcurrency = prefs.testConcurrency.coerceIn(1, 6)
-        val quickConcurrency = if (bootstrapFastPath) {
-            maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY)
-        } else configuredConcurrency
-        val testPool = Executors.newFixedThreadPool(quickConcurrency) { r ->
+        val configuredConcurrency = prefs.testConcurrency.coerceIn(1, 4)
+        // The quick pass only transfers 65KB per node; run it in parallel even when a cached pool
+        // exists so a background refresh does not spend 12s sequentially on every dead endpoint.
+        val quickConcurrency = maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY)
+        val quickPool = Executors.newFixedThreadPool(quickConcurrency) { r ->
             Thread(r, "vapk-probe").apply { isDaemon = true }
         }
         val resultByKey = LinkedHashMap<String, NodeProbe.Result>()
@@ -265,7 +265,7 @@ object BackgroundUpdateManager {
         var earlyNodeName: String? = null
         try {
             // Stage 1: cheap latency + small real-download pass over every candidate.
-            val completion = ExecutorCompletionService<NodeProbe.Result>(testPool)
+            val completion = ExecutorCompletionService<NodeProbe.Result>(quickPool)
             pool.nodes.forEach { node ->
                 completion.submit(Callable { NodeProbe.probeQuick(node, prefs) })
             }
@@ -290,25 +290,33 @@ object BackgroundUpdateManager {
                 }
                 VapkRuntime.setUpdateState(true, status)
             }
-            consumedBytes += quickResults.size.toLong() * NodeProbe.QUICK_SPEED_BYTES * 2L
+        } finally {
+            quickPool.shutdownNow()
+        }
+        consumedBytes += quickResults.size.toLong() * NodeProbe.QUICK_SPEED_BYTES * 2L
 
-            // Stage 2: sustained 1MB-style download on the shortlist so bursty nodes don't win.
-            val activeSubIdStage = AppRepository.getActiveSubscriptionId()
-            val runtimeKeyStage = if (activeSubIdStage == null || activeSubIdStage == subscriptionId) {
-                VapkRuntime.state().activeNodeKey
-            } else null
-            val shortlistKeys = LinkedHashSet<String>()
-            runtimeKeyStage?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
-            AppRepository.getManualNodeKey(subscriptionId)
-                ?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
-            quickResults.sortedWith(
-                compareByDescending<NodeProbe.Result> { it.score.eligible }
-                    .thenByDescending { it.score.score }
-                    .thenByDescending { it.score.speedMbps }
-            ).map { it.node.uniqueKey() }.take(SUSTAINED_TOP_N).forEach(shortlistKeys::add)
-            val shortlistNodes = shortlistKeys.mapNotNull { key -> pool.nodes.firstOrNull { it.uniqueKey() == key } }
-            if (shortlistNodes.isNotEmpty()) {
-                val completion2 = ExecutorCompletionService<NodeProbe.Result>(testPool)
+        // Stage 2: sustained 1MB-style download on the shortlist so bursty nodes don't win.
+        // Use the configured (conservative) concurrency here to avoid competing with TV playback.
+        val activeSubIdStage = AppRepository.getActiveSubscriptionId()
+        val runtimeKeyStage = if (activeSubIdStage == null || activeSubIdStage == subscriptionId) {
+            VapkRuntime.state().activeNodeKey
+        } else null
+        val shortlistKeys = LinkedHashSet<String>()
+        runtimeKeyStage?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
+        AppRepository.getManualNodeKey(subscriptionId)
+            ?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
+        quickResults.sortedWith(
+            compareByDescending<NodeProbe.Result> { it.score.eligible }
+                .thenByDescending { it.score.score }
+                .thenByDescending { it.score.speedMbps }
+        ).map { it.node.uniqueKey() }.take(SUSTAINED_TOP_N).forEach(shortlistKeys::add)
+        val shortlistNodes = shortlistKeys.mapNotNull { key -> pool.nodes.firstOrNull { it.uniqueKey() == key } }
+        if (shortlistNodes.isNotEmpty()) {
+            val sustainedPool = Executors.newFixedThreadPool(configuredConcurrency) { r ->
+                Thread(r, "vapk-probe-sustained").apply { isDaemon = true }
+            }
+            try {
+                val completion2 = ExecutorCompletionService<NodeProbe.Result>(sustainedPool)
                 shortlistNodes.forEach { node ->
                     completion2.submit(Callable { NodeProbe.probeSustained(node, prefs) })
                 }
@@ -325,9 +333,9 @@ object BackgroundUpdateManager {
                     VapkRuntime.setUpdateState(true, "持续测速 $done/${shortlistNodes.size}（后台）")
                 }
                 consumedBytes += sustainedCount.toLong() * prefs.speedTestBytes.toLong() * 2L
+            } finally {
+                sustainedPool.shutdownNow()
             }
-        } finally {
-            testPool.shutdownNow()
         }
         val results = resultByKey.values.toList()
         AppRepository.addTestBytesUsedToday(subscriptionId, consumedBytes)

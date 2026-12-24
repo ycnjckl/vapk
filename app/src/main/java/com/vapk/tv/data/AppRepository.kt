@@ -18,7 +18,7 @@ data class AppPreferences(
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
     /** Full refresh/speed-test interval while connected (and stale threshold on reconnect/foreground). */
-    val refreshIntervalMinutes: Int = 120,
+    val refreshIntervalMinutes: Int = 60,
     val testConcurrency: Int = 1,
     val speedTestBytes: Int = 1_048_576,
     // edgetunnel Worker intercepts cp.cloudflare.com / speed.cloudflare.com with a synthetic 204.
@@ -73,6 +73,8 @@ object AppRepository {
     private const val KEY_RULE_UPDATED = "rule_updated_at"
     private const val KEY_LAST_UPDATE_PREFIX = "last_update_"
     private const val KEY_LAST_GOOD_PREFIX = "last_good_"
+    private const val KEY_REFRESH_COUNT_MIGRATED = "refresh_count_v2_migrated"
+    private const val KEY_REFRESH_INTERVAL_MIGRATED = "refresh_interval_v2_migrated"
 
     private lateinit var appContext: Context
     private lateinit var prefs: android.content.SharedPreferences
@@ -107,11 +109,17 @@ object AppRepository {
             val gfwlistUrl = if (storedGfw == LEGACY_GFWLIST_URL) defaults.gfwlistUrl else storedGfw
             val storedGeosite = o.optString("geositeUrl", defaults.geositeUrl)
             val geositeUrl = if (storedGeosite == LEGACY_GEOSITE_URL || storedGeosite == LEGACY_GEOSITE_RAW_URL) defaults.geositeUrl else storedGeosite
+            var storedInterval = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes)
+            if (!prefs.getBoolean(KEY_REFRESH_INTERVAL_MIGRATED, false)) {
+                // Old default was 120 minutes; migrate it once to the new 60-minute schedule.
+                if (storedInterval == 120) storedInterval = defaults.refreshIntervalMinutes
+                prefs.edit().putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true).apply()
+            }
             AppPreferences(
                 autoStart = o.optBoolean("autoStart", false),
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
-                refreshIntervalMinutes = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes).coerceIn(30, 1440),
+                refreshIntervalMinutes = storedInterval.coerceIn(30, 1440),
                 testConcurrency = o.optInt("testConcurrency", 1).coerceIn(1, 4),
                 speedTestBytes = speedBytes.coerceIn(20_000, 20_000_000),
                 latencyTestUrl = latencyUrl,
@@ -137,18 +145,30 @@ object AppRepository {
             .put("speedTestUrl", p.speedTestUrl)
             .put("gfwlistUrl", p.gfwlistUrl)
             .put("geositeUrl", p.geositeUrl)
-        prefs.edit().putString(KEY_PREFS, o.toString()).apply()
+        prefs.edit()
+            .putString(KEY_PREFS, o.toString())
+            .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)
+            .apply()
     }
 
     @Synchronized
     fun loadSubscriptions(): List<SubscriptionConfig> {
         val raw = prefs.getString(KEY_SUBS, null) ?: return emptyList()
-        return try {
+        val list = try {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i -> decodeSubscription(arr.optJSONObject(i)) }
         } catch (_: Exception) {
             emptyList()
         }
+        if (!prefs.getBoolean(KEY_REFRESH_COUNT_MIGRATED, false)) {
+            // Old default was 3 refreshes per round; the persistent pool design now uses 1 fetch
+            // per round and accumulates best nodes across rounds.
+            val migrated = list.map { if (it.refreshCount == 3) it.copy(refreshCount = 1) else it }
+            prefs.edit().putBoolean(KEY_REFRESH_COUNT_MIGRATED, true).apply()
+            if (migrated != list) saveSubscriptions(migrated)
+            return migrated
+        }
+        return list
     }
 
     @Synchronized
@@ -378,7 +398,7 @@ object AppRepository {
             name = o.optString("name").ifBlank { "Subscription" },
             url = url,
             enabled = o.optBoolean("enabled", true),
-            refreshCount = o.optInt("refreshCount", 3),
+            refreshCount = o.optInt("refreshCount", 1),
             updateIntervalHours = o.optInt("updateIntervalHours", 12),
             ruleMode = runCatching { RuleMode.valueOf(o.optString("ruleMode", RuleMode.GFWLIST_GEOSITE.name)) }
                 .getOrDefault(RuleMode.GFWLIST_GEOSITE),

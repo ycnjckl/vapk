@@ -26,7 +26,7 @@ data class DesktopPrefs(
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
     val minimizeToTray: Boolean = true,
-    val refreshIntervalMinutes: Int = 120,
+    val refreshIntervalMinutes: Int = 60,
     val testConcurrency: Int = 4,
     val speedTestBytes: Int = 1_048_576,
     val latencyTestUrl: String = "https://cp.cloudflare.com/generate_204",
@@ -54,7 +54,7 @@ data class NodeScoreRecord(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.8"
+    const val APP_VERSION = "1.0.12"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -135,13 +135,21 @@ object DesktopStore {
             null, "", "http://cp.cloudflare.com/generate_204", "https://www.gstatic.com/generate_204" -> d.latencyTestUrl
             else -> storedLatency
         }
+        var storedInterval = p.getProperty("refreshIntervalMinutes")?.toIntOrNull()?.coerceIn(30, 1440) ?: d.refreshIntervalMinutes
+        if (p.getProperty("refreshIntervalV2Migrated") != "true") {
+            // Old default was 120 minutes; migrate once to the hourly schedule.
+            if (storedInterval == 120) storedInterval = d.refreshIntervalMinutes
+            p.setProperty("refreshIntervalMinutes", storedInterval.toString())
+            p.setProperty("refreshIntervalV2Migrated", "true")
+            saveProps(prefsFile, p)
+        }
         return DesktopPrefs(
             socksPort = p.getProperty("socksPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.socksPort,
             httpPort = p.getProperty("httpPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.httpPort,
             autoConnect = p.getProperty("autoConnect")?.toBooleanStrictOrNull() ?: d.autoConnect,
             autoSelect = p.getProperty("autoSelect")?.toBooleanStrictOrNull() ?: d.autoSelect,
             minimizeToTray = p.getProperty("minimizeToTray")?.toBooleanStrictOrNull() ?: d.minimizeToTray,
-            refreshIntervalMinutes = p.getProperty("refreshIntervalMinutes")?.toIntOrNull()?.coerceIn(30, 1440) ?: d.refreshIntervalMinutes,
+            refreshIntervalMinutes = storedInterval,
             testConcurrency = p.getProperty("testConcurrency")?.toIntOrNull()?.coerceIn(1, 8) ?: d.testConcurrency,
             speedTestBytes = p.getProperty("speedTestBytes")?.toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: d.speedTestBytes,
             latencyTestUrl = latencyUrl,
@@ -161,6 +169,7 @@ object DesktopStore {
         o.setProperty("autoSelect", p.autoSelect.toString())
         o.setProperty("minimizeToTray", p.minimizeToTray.toString())
         o.setProperty("refreshIntervalMinutes", p.refreshIntervalMinutes.toString())
+        o.setProperty("refreshIntervalV2Migrated", "true")
         o.setProperty("testConcurrency", p.testConcurrency.toString())
         o.setProperty("speedTestBytes", p.speedTestBytes.toString())
         o.setProperty("latencyTestUrl", p.latencyTestUrl)
@@ -175,7 +184,7 @@ object DesktopStore {
     fun loadSubscriptions(): List<SubscriptionConfig> {
         val p = loadProps(subsFile)
         val count = p.getProperty("count")?.toIntOrNull() ?: 0
-        return (0 until count).mapNotNull { i ->
+        val list = (0 until count).mapNotNull { i ->
             val prefix = "s$i."
             val id = p.getProperty(prefix + "id") ?: return@mapNotNull null
             val url = p.getProperty(prefix + "url") ?: return@mapNotNull null
@@ -184,7 +193,7 @@ object DesktopStore {
                 name = p.getProperty(prefix + "name") ?: "订阅",
                 url = url,
                 enabled = p.getProperty(prefix + "enabled")?.toBooleanStrictOrNull() ?: true,
-                refreshCount = p.getProperty(prefix + "refreshCount")?.toIntOrNull()?.coerceIn(1, 10) ?: 3,
+                refreshCount = p.getProperty(prefix + "refreshCount")?.toIntOrNull()?.coerceIn(1, 10) ?: 1,
                 updateIntervalHours = p.getProperty(prefix + "updateIntervalHours")?.toIntOrNull()?.coerceIn(1, 168) ?: 12,
                 ruleMode = runCatching { RuleMode.valueOf(p.getProperty(prefix + "ruleMode") ?: RuleMode.GFWLIST_GEOSITE.name) }
                     .getOrDefault(RuleMode.GFWLIST_GEOSITE),
@@ -196,12 +205,19 @@ object DesktopStore {
                 lastUpdatedAt = p.getProperty(prefix + "lastUpdatedAt")?.toLongOrNull(),
             )
         }
+        if (p.getProperty("poolV2Migrated") != "true") {
+            val migrated = list.map { if (it.refreshCount == 3) it.copy(refreshCount = 1) else it }
+            saveSubscriptions(migrated)
+            return migrated
+        }
+        return list
     }
 
     @Synchronized
     fun saveSubscriptions(list: List<SubscriptionConfig>) {
         val p = Properties()
         p.setProperty("count", list.size.toString())
+        p.setProperty("poolV2Migrated", "true")
         list.forEachIndexed { i, s ->
             val prefix = "s$i."
             p.setProperty(prefix + "id", s.id)

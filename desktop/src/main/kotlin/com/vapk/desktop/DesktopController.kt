@@ -130,7 +130,7 @@ internal class DesktopSubscriptionFetcher : SubscriptionFetcher {
 
 object DesktopController {
     private const val STABILITY_TOP_N = 3
-    private const val STABILITY_EXTRA_ROUNDS = 2
+    private const val STABILITY_EXTRA_ROUNDS = 1
     private const val SUSTAINED_TOP_N = 8
     private const val BOOTSTRAP_PROBE_CONCURRENCY = 4
 
@@ -244,7 +244,8 @@ object DesktopController {
         var key = plan.primaryKey ?: pool.nodes.firstOrNull()?.uniqueKey()
         var lastError: String? = null
         var attempts = 0
-        while (key != null && attempts < 4) {
+        val maxAttempts = maxOf(4, pool.nodes.size)
+        while (key != null && attempts < maxAttempts) {
             tried.add(key)
             attempts++
             val node = pool.nodes.firstOrNull { it.uniqueKey() == key }
@@ -538,7 +539,7 @@ object DesktopController {
         val retainedCount = pool.nodes.size - fetchedPool.nodes.size
 
         val plannedBytes = (pool.nodes.size.toLong() * ProbeSession.QUICK_SPEED_BYTES +
-            (SUSTAINED_TOP_N.toLong() + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
+            (SUSTAINED_TOP_N.toLong() + 2L + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
             prefs.speedTestBytes.toLong()) * 2L
         val usedBytesToday = DesktopStore.getTestBytesUsedToday(subscriptionId)
         val canTest = QuotaGuard.canRunSpeedTest(config, usedBytesToday = usedBytesToday, plannedBytes = plannedBytes)
@@ -563,7 +564,9 @@ object DesktopController {
 
         ProbeSession(pool.nodes, prefs).use { session ->
             val configuredConcurrency = prefs.testConcurrency.coerceIn(1, 8)
-            val quickConcurrency = if (bootstrapFastPath) maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY) else configuredConcurrency
+            // Quick pass only fetches 65KB per node; parallelize it so one dead endpoint cannot
+            // stall the whole hourly refresh. Sustained/stability probes keep conservative settings.
+            val quickConcurrency = maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY)
             val probePool = Executors.newFixedThreadPool(quickConcurrency) { r -> Thread(r, "vapk-probe").apply { isDaemon = true } }
             try {
                 // Stage 1: quick probe over all nodes; publish the first usable node immediately.
@@ -688,58 +691,85 @@ object DesktopController {
         DesktopStore.upsertSubscription(config.copy(lastUpdatedAt = doneNow))
 
         val bestStable = eligibleResults.firstOrNull { stabilityResults[it.node.uniqueKey()]?.stable == true }
-        val best = bestStable ?: eligibleResults.firstOrNull()
+        val bestOverall = eligibleResults.firstOrNull()
+        var best = bestStable ?: bestOverall
         var selectedKey = DesktopStore.getManualNodeKey(subscriptionId)
         if (selectedKey != null && selectedKey !in finalKeys) {
-            selectedKey = best?.node?.uniqueKey()
+            selectedKey = (bestStable ?: bestOverall)?.node?.uniqueKey()
             if (selectedKey != null) DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
         }
         var switchedMessage = ""
 
-        if (isActiveNow && best != null) {
+        if (isActiveNow) {
             val selectionPrefs = DesktopStore.loadPrefs()
             val latestManual = DesktopStore.getManualNodeKey(subscriptionId)
             if (!selectionPrefs.autoSelect && latestManual != null && latestManual in finalKeys) {
                 selectedKey = latestManual
-            } else {
+            } else if (selectionPrefs.autoSelect) {
                 val runtimeNow = DesktopRuntime.state()
                 val currentKey = runtimeNow.activeNodeKey ?: selectedKey
                 val currentResult = results.firstOrNull { it.node.uniqueKey() == currentKey }
                 val currentScore = currentResult?.score
                 val currentHealthy = currentResult?.score?.eligible == true
                 val currentStable = currentKey?.let { stabilityResults[it]?.stable } == true
-                val candidateStable = stabilityResults[best.node.uniqueKey()]?.stable == true
-                val decision = if (candidateStable) {
-                    NodeSelector.decideWithStability(
-                        current = currentScore,
-                        candidate = best.score,
-                        currentHealthy = currentHealthy,
-                        currentStable = currentStable,
-                        candidateStable = true,
-                        config = ScoringConfig(),
-                    )
-                } else if (bootstrapFastPath) {
-                    NodeSelector.decide(currentScore, best.score, currentHealthy, ScoringConfig())
-                } else {
-                    NodeSelector.decideWithStability(
-                        current = currentScore,
-                        candidate = best.score,
-                        currentHealthy = currentHealthy,
-                        currentStable = currentStable,
-                        candidateStable = false,
-                        config = ScoringConfig(),
-                    )
-                }
-                if (currentKey == null || decision.switchToCandidate) {
-                    selectedKey = best.node.uniqueKey()
-                    DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
-                    if (currentKey == null || candidateStable) DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
-                    if (runtimeNow.running && runtimeNow.subscriptionId == subscriptionId) {
-                        val ok = switchNodeBlocking(subscriptionId, finalPool, selectedKey!!)
-                        switchedMessage = if (ok) "；已切换到更优节点 ${best.node.name}" else "；更优节点将在下次连接时生效"
+                if (currentKey == null) {
+                    val firstPick = bestStable ?: bestOverall
+                    if (firstPick != null) {
+                        best = firstPick
+                        selectedKey = firstPick.node.uniqueKey()
+                        DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
+                        if (stabilityResults[selectedKey]?.stable == true) {
+                            DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
+                        }
                     }
                 } else {
-                    selectedKey = currentKey
+                    val candidates = listOfNotNull(bestOverall, bestStable).distinctBy { it.node.uniqueKey() }
+                    var chosen: ProbeResult? = null
+                    var chosenStable = false
+                    for (candidate in candidates) {
+                        val candidateStable = stabilityResults[candidate.node.uniqueKey()]?.stable == true
+                        val decision = if (bootstrapFastPath && !candidateStable) {
+                            NodeSelector.decide(currentScore, candidate.score, currentHealthy, ScoringConfig())
+                        } else {
+                            NodeSelector.decideWithStability(
+                                current = currentScore,
+                                candidate = candidate.score,
+                                currentHealthy = currentHealthy,
+                                currentStable = currentStable,
+                                candidateStable = candidateStable,
+                                config = ScoringConfig(),
+                            )
+                        }
+                        if (decision.switchToCandidate) {
+                            chosen = candidate
+                            chosenStable = candidateStable
+                            break
+                        }
+                    }
+                    if (chosen != null) {
+                        best = chosen
+                        selectedKey = chosen.node.uniqueKey()
+                        DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
+                        if (chosenStable) DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
+                        if (runtimeNow.running && runtimeNow.subscriptionId == subscriptionId) {
+                            val ok = switchNodeBlocking(subscriptionId, finalPool, selectedKey!!)
+                            switchedMessage = if (ok) "；已切换到更优节点 ${chosen.node.name}" else "；更优节点将在下次连接时生效"
+                        }
+                    } else {
+                        selectedKey = currentKey
+                        val currentDisplay = currentResult?.takeIf { it.score.eligible }
+                        if (currentDisplay != null) best = currentDisplay
+                        if (currentHealthy && currentStable) {
+                            DesktopStore.setLastGoodNodeKey(subscriptionId, currentKey)
+                        }
+                    }
+                }
+            } else if (selectedKey == null) {
+                val firstPick = bestStable ?: bestOverall
+                if (firstPick != null) {
+                    best = firstPick
+                    selectedKey = firstPick.node.uniqueKey()
+                    DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
                 }
             }
         } else if (selectedKey == null && best != null) {

@@ -68,13 +68,10 @@ object StartupPlanner {
             else -> "first cached node (no verified score yet)"
         }
 
-        val fallbacks = nodes.map { it.uniqueKey() }
-            .filter { it != primaryKey }
-            .sortedWith(compareByDescending<String> { byKey[it]?.stable == true }
-                .thenByDescending { byKey[it]?.eligible == true }
-                .thenByDescending { byKey[it]?.score ?: -1.0 }
-                .thenByDescending { byKey[it]?.speedMbps ?: 0.0 }
-                .thenBy { byKey[it]?.latencyMs ?: Long.MAX_VALUE })
+        // The persisted curated pool is already ordered best-first by the last refresh. Keep that
+        // order for failover so cold-start fallback walks #2, #3, ... instead of re-sorting by an
+        // older score snapshot that may disagree with the current pool order.
+        val fallbacks = nodes.map { it.uniqueKey() }.filter { it != primaryKey }
         return StartupPlan(primaryKey, fallbacks, reason)
     }
 

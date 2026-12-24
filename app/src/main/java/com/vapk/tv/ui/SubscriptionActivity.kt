@@ -224,14 +224,14 @@ class SubscriptionActivity : Activity() {
 
         advanced.addView(fieldLabel("刷新次数"))
         val refreshEdit = EditText(this).apply {
-            hint = "默认 3"
-            setText((existing?.refreshCount ?: 3).toString())
+            hint = "默认 1"
+            setText((existing?.refreshCount ?: 1).toString())
             inputType = InputType.TYPE_CLASS_NUMBER
             setTextColor(UiKit.TEXT)
             setHintTextColor(UiKit.MUTED)
         }
         advanced.addView(refreshEdit)
-        advanced.addView(helper("每次刷新向服务商请求的次数。数字越大可能找到更多节点，但首次会更慢；一般保持 3。"))
+        advanced.addView(helper("每轮向服务商请求的次数。优选池会保留历史最优节点并逐轮合并测试，一般保持 1 即可。"))
 
         val quotaCheck = CheckBox(this).apply {
             text = "这是按流量计费的订阅（省流量模式）"
@@ -287,7 +287,7 @@ class SubscriptionActivity : Activity() {
                     Toast.makeText(this, "请先填写订阅链接", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                val refresh = refreshEdit.text.toString().toIntOrNull()?.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT) ?: 3
+                val refresh = refreshEdit.text.toString().toIntOrNull()?.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT) ?: 1
                 val interval = intervalEdit.text.toString().toIntOrNull()?.coerceIn(1, 168) ?: 12
                 val ruleMode: RuleMode
                 val preserveProviderRules: Boolean

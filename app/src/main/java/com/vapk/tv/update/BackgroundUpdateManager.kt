@@ -50,7 +50,9 @@ data class RefreshOutcome(
  */
 object BackgroundUpdateManager {
     private const val STABILITY_TOP_N = 3
-    private const val STABILITY_EXTRA_ROUNDS = 2
+    // A refresh round already probes each shortlisted node once; one extra sustained round gives
+    // the two observations required by StabilityEvaluator without spending three full downloads.
+    private const val STABILITY_EXTRA_ROUNDS = 1
     private const val SUSTAINED_TOP_N = 8
     // First install has no cached usable node. Probe a few candidates in parallel so a working
     // node is found in seconds, while normal background refreshes keep the configured concurrency.
@@ -224,8 +226,9 @@ object BackgroundUpdateManager {
         // Native probe performs two HTTP attempts for each URL, so account for both download passes.
         // Quick pass runs the 65KB sample on every node; sustained pass + stability rounds run only
         // on shortlisted candidates with the configured larger download.
+        // Include up to two pinned shortlist entries (active + manual) in addition to the top N.
         val plannedBytes = (pool.nodes.size.toLong() * NodeProbe.QUICK_SPEED_BYTES +
-            (SUSTAINED_TOP_N.toLong() + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
+            (SUSTAINED_TOP_N.toLong() + 2L + STABILITY_TOP_N.toLong() * STABILITY_EXTRA_ROUNDS) *
             prefs.speedTestBytes.toLong()) * 2L
         val usedBytesToday = AppRepository.getTestBytesUsedToday(subscriptionId)
         val canTest = QuotaGuard.canRunSpeedTest(config, usedBytesToday = usedBytesToday, plannedBytes = plannedBytes)

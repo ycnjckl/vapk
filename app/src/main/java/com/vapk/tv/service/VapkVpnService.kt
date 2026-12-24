@@ -213,12 +213,16 @@ class VapkVpnService : VpnService() {
                 val tried = LinkedHashSet<String>()
                 tried.add(selectedKey)
                 var attempts = 0
-                while (!healthy && attempts < 3 && isConnected()) {
+                // Walk the entire persisted pool in its best-first order instead of stopping after
+                // three dead endpoints; this is the ordered fallback (#2, #3, ...) the TV relies on.
+                val maxFallbackAttempts = plan.fallbackKeys.size
+                while (!healthy && attempts < maxFallbackAttempts && isConnected()) {
                     val next = StartupPlanner.nextFallback(plan, tried)
                     if (next == null) break
                     tried.add(next)
                     attempts++
-                    val tag = activeTagsByKey[next] ?: continue
+                    if (activeTagsByKey[next] == null) continue
+                    val fallbackNode = pool.nodes.firstOrNull { it.uniqueKey() == next }
                     VapkRuntime.setUpdateState(true, "缓存节点不可用，快速回退中...")
                     val switched = switchToNodeKey(next)
                     if (switched) {
@@ -228,6 +232,9 @@ class VapkVpnService : VpnService() {
                             effectiveKey = next
                             AppRepository.setLastGoodNodeKey(subscriptionId, next)
                             AppRepository.setManualNodeKey(subscriptionId, next)
+                            if (fallbackNode != null) {
+                                VapkRuntime.setUpdateState(false, "已快速回退到备用节点 ${fallbackNode.name}")
+                            }
                         }
                     }
                 }
@@ -383,9 +390,9 @@ class VapkVpnService : VpnService() {
     }
 
     /**
-     * While VPN is connected: every 5 minutes check the active path; refresh the subscription
-     * when the cached snapshot is older than the configurable refresh interval (default 120 min)
-     * or after two consecutive health failures.
+     * While VPN is connected: every 2 minutes check the active path and fail over through the
+     * ordered pool; refresh when the cached snapshot is older than the configurable interval
+     * (default 60 min) or after two consecutive health failures where no fallback is healthy.
      */
     private fun startPeriodicTasks(subscriptionId: String) {
         stopPeriodicTasks()
@@ -397,20 +404,55 @@ class VapkVpnService : VpnService() {
         executor.scheduleWithFixedDelay({
             try {
                 if (stopping || !isConnected()) return@scheduleWithFixedDelay
-                val healthy = ActivePathChecker.check(2500)
+                val healthy = ActivePathChecker.check(3000)
                 if (healthy) {
                     healthFailures = 0
                 } else {
-                    healthFailures += 1
-                    if (healthFailures >= 2) {
+                    // First try the next nodes in the persisted ordered pool immediately so a TV
+                    // that is playing video recovers without waiting for the next full refresh.
+                    val fallbackKey = tryOrderedPoolFailover(subscriptionId, activeNodeKey)
+                    if (fallbackKey != null) {
                         healthFailures = 0
-                        BackgroundUpdateManager.refresh(applicationContext, subscriptionId)
+                    } else {
+                        healthFailures += 1
+                        if (healthFailures >= 2) {
+                            healthFailures = 0
+                            BackgroundUpdateManager.refresh(applicationContext, subscriptionId)
+                        }
                     }
                 }
                 BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
             } catch (_: Throwable) {
             }
-        }, 2, 5, TimeUnit.MINUTES)
+        }, 2, 2, TimeUnit.MINUTES)
+    }
+
+    /**
+     * Tries the persisted pool in its curated best-first order, excluding the node that just
+     * failed. Restores the original selection if every fallback is also unreachable.
+     */
+    private fun tryOrderedPoolFailover(subscriptionId: String, failedKey: String?): String? {
+        val pool = activePool ?: AppRepository.loadPool(subscriptionId) ?: return null
+        val originalKey = activeNodeKey ?: failedKey
+        val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
+        for (key in candidates) {
+            if (stopping || !isConnected()) return null
+            if (activeTagsByKey[key] == null) continue
+            val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
+            VapkRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
+            if (!switchToNodeKey(key)) continue
+            Thread.sleep(300)
+            if (ActivePathChecker.check(3000)) {
+                AppRepository.setLastGoodNodeKey(subscriptionId, key)
+                VapkRuntime.setUpdateState(false, "已自动切换到备用节点 ${node.name}")
+                return key
+            }
+        }
+        if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null) {
+            switchToNodeKey(originalKey)
+        }
+        VapkRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
+        return null
     }
 
     private fun stopVpn() {

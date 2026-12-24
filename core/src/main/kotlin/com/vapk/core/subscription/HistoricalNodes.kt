@@ -21,7 +21,7 @@ data class HistoricalNodeScore(
  * scoring eligible.
  */
 object HistoricalNodes {
-    const val DEFAULT_KEEP_N = 4
+    const val DEFAULT_KEEP_N = 8
 
     fun select(
         cachedNodes: List<ProxyNode>,

@@ -224,7 +224,7 @@ class MainActivity : Activity(), RuntimeListener {
                 runOnUiThread { if (!isFinishing) render(VapkRuntime.state()) }
             }
         }
-        updateView.text = "后台任务：${state.updateStatus}"
+        updateView.text = "后台任务：${state.updateStatus}（每小时自动复测优选池）"
         errorView.text = state.lastError?.let { "提示：$it" } ?: ""
         connectButton.text = if (state.connected) "断开连接" else "连接"
         if (!state.connected && state.updateRunning) {

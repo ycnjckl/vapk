@@ -119,7 +119,7 @@ class NodeListActivity : Activity() {
         val currentKey = VapkRuntime.state().activeNodeKey ?: AppRepository.getManualNodeKey(sub.id)
         val currentEntry = nodeItems.firstOrNull { it.first.uniqueKey() == currentKey }
         val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
-        header.text = "${sub.name} · 池内 ${nodeItems.size} 个可用节点 · ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
+        header.text = "${sub.name} · 池内 ${nodeItems.size} 个可用节点（按综合评分排序，优先使用前面的节点）· ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
         if (nodeItems.isEmpty()) {
             listContainer.addView(UiKit.textView(this, "暂无节点，请到订阅管理执行“刷新测试”。", 17f, UiKit.MUTED))
             return
@@ -130,12 +130,14 @@ class NodeListActivity : Activity() {
             listContainer.addView(UiKit.textView(this, "节点尚未测速，可直接点击节点手动锁定并连接。", 14f, UiKit.MUTED))
         }
         val pendingGeoIps = LinkedHashSet<String>()
-        nodeItems.forEach { (node, s) ->
+        nodeItems.forEachIndexed { index, (node, s) ->
             val key = node.uniqueKey()
             val speed = if (s != null) String.format(Locale.US, "%.1f Mbps", s.speedMbps) else "--"
             val latency = if (s != null && s.latencyMs > 0) "${s.latencyMs} ms" else "--"
             val grade = if (s != null) "[${s.label}]" else "[未测]"
-            val mark = if (key == currentKey) "● " else "  "
+            val mark = if (key == currentKey) "● " else ""
+            val rank = "#${index + 1}"
+            val stableTag = if (s?.stable == true) " [稳定]" else ""
             val manualTag = if (!prefs.autoSelect && key == currentKey) " [手动]" else ""
             val endpoint = "${node.server}:${node.port}"
             val reason = if (s != null && !s.eligible) "  (${s.reason})" else ""
@@ -144,7 +146,7 @@ class NodeListActivity : Activity() {
             val region = cachedRegion ?: "查询中..."
             val exitCached = ExitRegionResolver.cached(node)
             val regionExit = exitCached?.label ?: if (ExitRegionResolver.isRunning()) "检测中..." else "未检测"
-            val title = "$mark$manualTag$grade  $speed  $latency  ${node.name}$reason"
+            val title = "$mark$rank$manualTag$stableTag$grade  $speed  $latency  ${node.name}$reason"
             val subtitle = "出口：$regionExit\n节点IP：$region · $endpoint"
             listContainer.addView(UiKit.twoLineRowButton(this, title, subtitle) {
                 val wasAuto = AppRepository.loadPreferences().autoSelect

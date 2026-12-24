@@ -153,7 +153,7 @@ data class SubscriptionConfig(
     val name: String,
     val url: String,
     val enabled: Boolean = true,
-    val refreshCount: Int = 3,
+    val refreshCount: Int = 1,
     val updateIntervalHours: Int = 12,
     val ruleMode: RuleMode = RuleMode.GFWLIST_GEOSITE,
     val preserveProviderRules: Boolean = true,

@@ -73,9 +73,9 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(helper("分流规则更新时间：$updatedText"))
 
         advancedContainer.addView(advancedFieldLabel("自动刷新间隔（分钟）"))
-        refreshInterval = edit("例如 120", InputType.TYPE_CLASS_NUMBER)
+        refreshInterval = edit("例如 60", InputType.TYPE_CLASS_NUMBER)
         advancedContainer.addView(refreshInterval)
-        advancedContainer.addView(helper("连接后超过这个时间会自动更新节点，默认 120 分钟。"))
+        advancedContainer.addView(helper("连接后超过这个时间会自动更新节点，默认 60 分钟。"))
 
         advancedContainer.addView(advancedFieldLabel("后台测速并发数"))
         concurrency = edit("默认 1", InputType.TYPE_CLASS_NUMBER)

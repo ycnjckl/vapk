@@ -316,7 +316,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("HTTP 代理端口", setHttpPort, "本地 HTTP 代理监听端口，默认 12809。"))
         advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("自动刷新间隔（分钟）", setRefreshInterval, "连接后超过这个时间会自动更新节点，默认 120。"))
+        advancedPanel.add(Ui.fieldBlock("自动刷新间隔（分钟）", setRefreshInterval, "连接后超过这个时间会自动更新节点，默认 60。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("后台测速并发数", setConcurrency, "同时测试的节点数量，默认 4。"))
         advancedPanel.add(Ui.spacer(4))
@@ -517,7 +517,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         form.add(Ui.spacer(4))
 
         val advanced = Ui.panel().apply { isVisible = false }
-        val refreshField = Ui.field((existing?.refreshCount ?: 3).toString())
+        val refreshField = Ui.field((existing?.refreshCount ?: 1).toString())
         val quotaCheck = Ui.checkBox("这是按流量计费的订阅（省流量模式）", existing?.quotaLimited ?: false)
         val intervalField = Ui.field((existing?.updateIntervalHours ?: 12).toString())
         val budgetField = Ui.field((existing?.dailyTestBudgetMb ?: 100).toString())
@@ -531,7 +531,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             advanced.revalidate()
             advanced.repaint()
         }
-        advanced.add(Ui.fieldBlock("刷新次数", refreshField, "每次刷新向服务商请求的次数，数字越大会更慢，一般保持 3。"))
+        advanced.add(Ui.fieldBlock("刷新次数", refreshField, "每轮向服务商请求的次数。优选池会保留历史最优节点并逐轮合并测试，一般保持 1 即可。"))
         advanced.add(Ui.spacer(4))
         advanced.add(quotaCheck)
         advanced.add(Ui.hint("开启后会减少重复刷新和测速，更省流量；没有流量限制的订阅不要开启。"))
@@ -565,7 +565,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             val config = (existing ?: DesktopStore.newSubscription(name, url)).copy(
                 name = name,
                 url = url,
-                refreshCount = refreshField.text.trim().toIntOrNull()?.coerceIn(1, 10) ?: 3,
+                refreshCount = refreshField.text.trim().toIntOrNull()?.coerceIn(1, 10) ?: 1,
                 updateIntervalHours = intervalField.text.trim().toIntOrNull()?.coerceIn(1, 168) ?: 12,
                 ruleMode = ruleMode,
                 quotaLimited = quotaCheck.isSelected,

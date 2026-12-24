@@ -99,4 +99,24 @@ class StartupPlannerTest {
         assertEquals(c.uniqueKey(), StartupPlanner.nextFallback(plan, setOf(a.uniqueKey(), b.uniqueKey())))
         assertNull(StartupPlanner.nextFallback(plan, plan.fallbackKeys.toSet() + a.uniqueKey()))
     }
+
+    @Test
+    fun fallbackFollowsCuratedPoolOrderEvenIfOldHistoryDisagrees() {
+        val top = node("top")
+        val second = node("second")
+        val third = node("third")
+        val history = listOf(
+            CachedNodeEntry(top.uniqueKey(), score = 90.0, eligible = true, stable = true),
+            CachedNodeEntry(second.uniqueKey(), score = 70.0, eligible = true, stable = false),
+            // Older score says third was better than second, but the curated pool order is authoritative.
+            CachedNodeEntry(third.uniqueKey(), score = 99.0, eligible = true, stable = true),
+        )
+        val plan = StartupPlanner.plan(
+            nodes = listOf(top, second, third),
+            history = history,
+            lastGoodKey = top.uniqueKey(),
+        )
+        assertEquals(top.uniqueKey(), plan.primaryKey)
+        assertEquals(listOf(second.uniqueKey(), third.uniqueKey()), plan.fallbackKeys)
+    }
 }

@@ -61,8 +61,10 @@ object SubscriptionMerger {
 }
 
 /**
- * Loads a subscription using a configurable number of refreshes (default 3), then merges and
+ * Loads a subscription using a configurable number of refreshes (default 1), then merges and
  * de-duplicates the results. Partial failures are tolerated if at least one refresh succeeded.
+ * The persistent curated pool is re-tested together with each single new fetch, so repeated
+ * hourly/manual rounds accumulate the best nodes without paying for 3 fetches per round.
  */
 class SubscriptionRefreshService(
     private val fetcher: SubscriptionFetcher,

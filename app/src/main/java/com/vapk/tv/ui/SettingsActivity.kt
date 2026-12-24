@@ -33,6 +33,7 @@ class SettingsActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
         load()
+        autoStart.post { if (!isFinishing) autoStart.requestFocus() }
     }
 
     private fun buildUi(): ScrollView {
@@ -136,7 +137,22 @@ class SettingsActivity : Activity() {
         setTextColor(UiKit.TEXT)
         isFocusable = true
         isFocusableInTouchMode = false
-        setPadding(0, UiKit.dp(this@SettingsActivity, 6), 0, UiKit.dp(this@SettingsActivity, 6))
+        // Android TV does not draw a clear focus state for a bare CheckBox; use the same
+        // high-contrast card + accent border as buttons so D-pad position is always obvious.
+        background = UiKit.focusableBackground(this@SettingsActivity)
+        setPadding(
+            UiKit.dp(this@SettingsActivity, 14),
+            UiKit.dp(this@SettingsActivity, 8),
+            UiKit.dp(this@SettingsActivity, 14),
+            UiKit.dp(this@SettingsActivity, 8),
+        )
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = UiKit.dp(this@SettingsActivity, 6) }
+        setOnFocusChangeListener { _, hasFocus ->
+            setTextColor(if (hasFocus) 0xFFFFFFFF.toInt() else UiKit.TEXT)
+        }
     }
 
     private fun edit(hintText: String, inputTypeValue: Int): EditText = EditText(this).apply {
@@ -145,7 +161,17 @@ class SettingsActivity : Activity() {
         textSize = 16f
         setTextColor(UiKit.TEXT)
         setHintTextColor(UiKit.MUTED)
-        setPadding(UiKit.dp(this@SettingsActivity, 12), UiKit.dp(this@SettingsActivity, 8), UiKit.dp(this@SettingsActivity, 12), UiKit.dp(this@SettingsActivity, 8))
+        background = UiKit.focusableBackground(this@SettingsActivity)
+        setPadding(
+            UiKit.dp(this@SettingsActivity, 14),
+            UiKit.dp(this@SettingsActivity, 8),
+            UiKit.dp(this@SettingsActivity, 14),
+            UiKit.dp(this@SettingsActivity, 8),
+        )
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = UiKit.dp(this@SettingsActivity, 4) }
     }
 
     private fun load() {

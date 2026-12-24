@@ -215,6 +215,9 @@ class SubscriptionActivity : Activity() {
             setTextColor(UiKit.MUTED)
             isFocusable = true
             isFocusableInTouchMode = false
+            background = UiKit.focusableBackground(this@SubscriptionActivity)
+            setPadding(UiKit.dp(this@SubscriptionActivity, 12), UiKit.dp(this@SubscriptionActivity, 8), UiKit.dp(this@SubscriptionActivity, 12), UiKit.dp(this@SubscriptionActivity, 8))
+            setOnFocusChangeListener { _, focused -> setTextColor(if (focused) 0xFFFFFFFF.toInt() else UiKit.MUTED) }
         }
         advancedToggle.setOnCheckedChangeListener { _, checked ->
             advanced.visibility = if (checked) View.VISIBLE else View.GONE
@@ -240,7 +243,9 @@ class SubscriptionActivity : Activity() {
             setTextColor(UiKit.TEXT)
             isFocusable = true
             isFocusableInTouchMode = false
-            setPadding(0, UiKit.dp(this@SubscriptionActivity, 8), 0, 0)
+            background = UiKit.focusableBackground(this@SubscriptionActivity)
+            setPadding(UiKit.dp(this@SubscriptionActivity, 12), UiKit.dp(this@SubscriptionActivity, 8), UiKit.dp(this@SubscriptionActivity, 12), UiKit.dp(this@SubscriptionActivity, 8))
+            setOnFocusChangeListener { _, focused -> setTextColor(if (focused) 0xFFFFFFFF.toInt() else UiKit.TEXT) }
         }
         advanced.addView(quotaCheck)
         advanced.addView(helper("开启后会减少重复刷新和测速，更省流量；没有流量限制的订阅不要开启。"))

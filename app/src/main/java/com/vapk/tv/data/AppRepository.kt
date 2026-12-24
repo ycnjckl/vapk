@@ -14,7 +14,7 @@ import java.io.File
 import java.util.UUID
 
 data class AppPreferences(
-    val autoStart: Boolean = false,
+    val autoStart: Boolean = true,
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
     /** Full refresh/speed-test interval while connected (and stale threshold on reconnect/foreground). */
@@ -79,6 +79,7 @@ object AppRepository {
     // marker so devices that ran that build still migrate 120 -> 60 once and save it.
     private const val KEY_REFRESH_INTERVAL_MIGRATED = "refresh_interval_v3_migrated"
     private const val KEY_TEST_CONCURRENCY_MIGRATED = "test_concurrency_v2_migrated"
+    private const val KEY_AUTO_START_MIGRATED = "auto_start_v2_migrated"
 
     private lateinit var appContext: Context
     private lateinit var prefs: android.content.SharedPreferences
@@ -115,6 +116,7 @@ object AppRepository {
             val geositeUrl = if (storedGeosite == LEGACY_GEOSITE_URL || storedGeosite == LEGACY_GEOSITE_RAW_URL) defaults.geositeUrl else storedGeosite
             var storedInterval = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes)
             var storedConcurrency = o.optInt("testConcurrency", defaults.testConcurrency)
+            var storedAutoStart = o.optBoolean("autoStart", defaults.autoStart)
             var prefsMigrated = false
             if (!prefs.getBoolean(KEY_REFRESH_INTERVAL_MIGRATED, false)) {
                 // Old default was 120 minutes; migrate it once to the new 60-minute schedule.
@@ -127,8 +129,14 @@ object AppRepository {
                 if (storedConcurrency == 1) storedConcurrency = defaults.testConcurrency
                 prefsMigrated = true
             }
+            if (!prefs.getBoolean(KEY_AUTO_START_MIGRATED, false)) {
+                // TV installs should come up with the proxy auto-started after boot by default;
+                // users can still turn it off explicitly in Settings afterwards.
+                storedAutoStart = defaults.autoStart
+                prefsMigrated = true
+            }
             val result = AppPreferences(
-                autoStart = o.optBoolean("autoStart", false),
+                autoStart = storedAutoStart,
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
                 refreshIntervalMinutes = storedInterval.coerceIn(30, 1440),
@@ -167,6 +175,7 @@ object AppRepository {
             .putString(KEY_PREFS, o.toString())
             .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)
             .putBoolean(KEY_TEST_CONCURRENCY_MIGRATED, true)
+            .putBoolean(KEY_AUTO_START_MIGRATED, true)
             .apply()
     }
 

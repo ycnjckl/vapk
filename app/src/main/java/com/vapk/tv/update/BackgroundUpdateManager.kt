@@ -11,6 +11,8 @@ import com.vapk.core.scoring.ScoringEngine
 import com.vapk.core.scoring.StabilityEvaluator
 import com.vapk.core.scoring.StabilityPlanner
 import com.vapk.core.scoring.StabilityResult
+import com.vapk.core.subscription.HistoricalNodeScore
+import com.vapk.core.subscription.HistoricalNodes
 import com.vapk.core.subscription.QuotaGuard
 import com.vapk.core.subscription.SubscriptionRefreshService
 import com.vapk.tv.data.AppRepository
@@ -188,7 +190,36 @@ object BackgroundUpdateManager {
         // Always merge all configured refresh groups (e.g. 3 x 16 = 48 CF endpoints), even on
         // first-install bootstrap. Fetches run concurrently, so waiting for all groups is still fast.
         val result = service.refresh(config, attempts)
-        val pool = result.pool
+        val fetchedPool = result.pool
+        // Bring back the best previously proven nodes (plus current/manual/last-good) and re-test
+        // them together with the fresh batch. A new random CF batch may have a weaker top end than
+        // an earlier one; only nodes that stay eligible after re-testing remain selected next time.
+        val activeSubBefore = AppRepository.getActiveSubscriptionId()
+        val runtimeActiveBefore = if (activeSubBefore == null || activeSubBefore == subscriptionId) {
+            VapkRuntime.state().activeNodeKey
+        } else null
+        val historicalNodes = HistoricalNodes.select(
+            cachedNodes = cachedPool?.nodes.orEmpty(),
+            scores = cachedScores.map {
+                HistoricalNodeScore(
+                    nodeKey = it.nodeKey,
+                    eligible = it.eligible,
+                    stable = it.stable,
+                    score = it.score,
+                    speedMbps = it.speedMbps,
+                    latencyMs = it.latencyMs,
+                    timestamp = it.timestamp,
+                )
+            },
+            keep = HistoricalNodes.DEFAULT_KEEP_N,
+            pinnedKeys = listOfNotNull(
+                runtimeActiveBefore,
+                AppRepository.getManualNodeKey(subscriptionId),
+                AppRepository.getLastGoodNodeKey(subscriptionId),
+            ).toSet(),
+        )
+        val pool = HistoricalNodes.merge(fetchedPool, historicalNodes)
+        val retainedCount = pool.nodes.size - fetchedPool.nodes.size
         // Native probe performs two HTTP attempts for each URL, so account for both download passes.
         // Quick pass runs the 65KB sample on every node; sustained pass + stability rounds run only
         // on shortlisted candidates with the configured larger download.
@@ -213,7 +244,9 @@ object BackgroundUpdateManager {
                 bestLabel = null,
                 bestSpeedMbps = 0.0,
                 bestLatencyMs = -1,
-                message = "已刷新 ${pool.nodes.size} 个唯一节点；限额保护：今日测速预算不足，未测速",
+                message = "已刷新 ${fetchedPool.nodes.size} 个新节点" +
+                    (if (retainedCount > 0) " + 保留 $retainedCount 个历史优选（共 ${pool.nodes.size} 个）" else "") +
+                    "；限额保护：今日测速预算不足，未测速",
             )
         }
 
@@ -466,7 +499,9 @@ object BackgroundUpdateManager {
             bestLabel = bestLabel,
             bestSpeedMbps = best?.score?.speedMbps ?: selectedStored?.speedMbps ?: 0.0,
             bestLatencyMs = best?.score?.latencyMs ?: selectedStored?.latencyMs ?: -1,
-            message = "刷新完成：${pool.nodes.size} 节点（去重 ${pool.duplicatesRemoved}），可用 ${sortedResults.count { it.score.eligible }}；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage",
+            message = "刷新完成：${fetchedPool.nodes.size} 个新节点（去重 ${fetchedPool.duplicatesRemoved}）" +
+                (if (retainedCount > 0) " + 保留 $retainedCount 个历史优选（共 ${pool.nodes.size} 个）" else "") +
+                "，可用 ${sortedResults.count { it.score.eligible }}；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage",
         )
     }
 }

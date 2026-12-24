@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import com.vapk.core.config.XrayBuildRequest
 import com.vapk.core.config.XrayBuildResult
 import com.vapk.core.model.CandidatePool
@@ -98,6 +99,10 @@ class VapkVpnService : VpnService() {
     private fun startVpnInternal() {
         if (stopping || isConnected()) return
         try {
+            // Ensure the VPN package is prepared for this boot; on first launch without consent
+            // this returns an Intent, while an already authorized app gets null.
+            val consent = prepare(applicationContext)
+            if (consent != null) error("VPN 授权未完成，请打开 Vapk 完成授权")
             XrayAssets.ensure(applicationContext)
             val sub = AppRepository.activeSubscription() ?: error("没有可用订阅，请先添加订阅")
             val pool = AppRepository.loadPool(sub.id) ?: error("订阅尚未刷新，请先刷新并测试节点")
@@ -186,6 +191,7 @@ class VapkVpnService : VpnService() {
             startStartupHealthTask(sub.id, pool, selectedKey, startupPlan, activeNode?.name ?: "")
             startPeriodicTasks(sub.id)
         } catch (e: Throwable) {
+            Log.e(TAG, "startVpnInternal failed: ${e.message}", e)
             releaseCore()
             val msg = e.message ?: e.javaClass.simpleName
             VapkRuntime.update {
@@ -587,6 +593,7 @@ class VapkVpnService : VpnService() {
         const val ACTION_STOP = "com.vapk.tv.action.STOP"
         private const val CHANNEL_ID = "vapk_vpn"
         private const val NOTIFICATION_ID = 1001
+        private const val TAG = "VapkService"
         private const val SOCKS_PORT = 10808
         const val API_PORT = 10815
         const val BALANCER_TAG = "active"

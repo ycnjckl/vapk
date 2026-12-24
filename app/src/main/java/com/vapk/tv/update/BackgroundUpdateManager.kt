@@ -3,6 +3,7 @@ package com.vapk.tv.update
 import android.content.Context
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScore
+import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.ScoringConfig
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.scoring.NodeSelector
@@ -54,9 +55,13 @@ object BackgroundUpdateManager {
     // the two observations required by StabilityEvaluator without spending three full downloads.
     private const val STABILITY_EXTRA_ROUNDS = 1
     private const val SUSTAINED_TOP_N = 8
-    // First install has no cached usable node. Probe a few candidates in parallel so a working
-    // node is found in seconds, while normal background refreshes keep the configured concurrency.
-    private const val BOOTSTRAP_PROBE_CONCURRENCY = 4
+    // Quick probe only downloads 65KB; 4-way parallel is just a dead-node filter and does not
+    // decide the final order. Sustained 1MB probes are limited to 2-3 way: real tests showed
+    // 2-3 parallel keeps per-node speeds/ranking accurate, while 4-5 lowers each reading by
+    // 15-35% and can reorder nodes. Stability retests stay at <=2-way to avoid score distortion.
+    private const val QUICK_PROBE_CONCURRENCY = 4
+    private const val SUSTAINED_PROBE_CONCURRENCY = 3
+    private const val STABILITY_PROBE_CONCURRENCY = 2
     private val refreshQueued = AtomicBoolean(false)
     private const val REFRESH_INTERVAL_MIN_MINUTES = 30
     private const val REFRESH_INTERVAL_MAX_MINUTES = 1440
@@ -255,11 +260,12 @@ object BackgroundUpdateManager {
         }
 
         val quickResults = ArrayList<NodeProbe.Result>()
-        val configuredConcurrency = prefs.testConcurrency.coerceIn(1, 4)
-        // The quick pass only transfers 65KB per node; run it in parallel even when a cached pool
-        // exists so a background refresh does not spend 12s sequentially on every dead endpoint.
-        val quickConcurrency = maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY)
-        val quickPool = Executors.newFixedThreadPool(quickConcurrency) { r ->
+        val configuredConcurrency = prefs.testConcurrency.coerceIn(1, SUSTAINED_PROBE_CONCURRENCY)
+        val sustainedConcurrency = configuredConcurrency.coerceIn(1, SUSTAINED_PROBE_CONCURRENCY)
+        val stabilityConcurrency = configuredConcurrency.coerceIn(1, STABILITY_PROBE_CONCURRENCY)
+        // The quick pass only transfers 65KB per node; always run it 4-way in parallel so a
+        // background refresh does not spend 12s sequentially on every dead endpoint.
+        val quickPool = Executors.newFixedThreadPool(QUICK_PROBE_CONCURRENCY) { r ->
             Thread(r, "vapk-probe").apply { isDaemon = true }
         }
         val resultByKey = LinkedHashMap<String, NodeProbe.Result>()
@@ -315,7 +321,7 @@ object BackgroundUpdateManager {
         ).map { it.node.uniqueKey() }.take(SUSTAINED_TOP_N).forEach(shortlistKeys::add)
         val shortlistNodes = shortlistKeys.mapNotNull { key -> pool.nodes.firstOrNull { it.uniqueKey() == key } }
         if (shortlistNodes.isNotEmpty()) {
-            val sustainedPool = Executors.newFixedThreadPool(configuredConcurrency) { r ->
+            val sustainedPool = Executors.newFixedThreadPool(sustainedConcurrency) { r ->
                 Thread(r, "vapk-probe-sustained").apply { isDaemon = true }
             }
             try {
@@ -333,7 +339,7 @@ object BackgroundUpdateManager {
                         sustainedCount++
                     }
                     val done = progress2.incrementAndGet()
-                    VapkRuntime.setUpdateState(true, "持续测速 $done/${shortlistNodes.size}（后台）")
+                    VapkRuntime.setUpdateState(true, "持续测速 $done/${shortlistNodes.size}（${sustainedConcurrency} 路并行）")
                 }
                 consumedBytes += sustainedCount.toLong() * prefs.speedTestBytes.toLong() * 2L
             } finally {
@@ -354,20 +360,52 @@ object BackgroundUpdateManager {
         )
         val stabilityResults = LinkedHashMap<String, StabilityResult>()
         var extraConsumedBytes = 0L
-        for ((index, key) in stabilityTargets.withIndex()) {
-            val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
+        val stabilityTasks = ArrayList<Pair<String, ProxyNode>>()
+        stabilityTargets.forEach { key ->
+            val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: return@forEach
+            repeat(STABILITY_EXTRA_ROUNDS) { stabilityTasks.add(key to node) }
+        }
+        val extraRoundsByKey = LinkedHashMap<String, MutableList<NodeProbe.Result>>()
+        if (stabilityTasks.isNotEmpty()) {
+            val stabilityPool = Executors.newFixedThreadPool(stabilityConcurrency) { r ->
+                Thread(r, "vapk-probe-stability").apply { isDaemon = true }
+            }
+            try {
+                val completion = ExecutorCompletionService<Pair<String, NodeProbe.Result?>>(stabilityPool)
+                stabilityTasks.forEach { (key, node) ->
+                    completion.submit(Callable {
+                        key to runCatching { NodeProbe.probeSustained(node, prefs) }.getOrNull()
+                    })
+                }
+                val progress = AtomicInteger(0)
+                repeat(stabilityTasks.size) {
+                    val future = completion.take()
+                    val pair = runCatching { future.get() }.getOrNull()
+                    if (pair != null) {
+                        val (key, r) = pair
+                        if (r != null) {
+                            extraRoundsByKey.getOrPut(key) { ArrayList() }.add(r)
+                            extraConsumedBytes += prefs.speedTestBytes.toLong() * 2L
+                        }
+                    }
+                    val done = progress.incrementAndGet()
+                    VapkRuntime.setUpdateState(
+                        true,
+                        "稳定性复测 $done/${stabilityTasks.size}（${stabilityConcurrency} 路并行）",
+                    )
+                }
+            } finally {
+                stabilityPool.shutdownNow()
+            }
+        }
+        for (key in stabilityTargets) {
             val rounds = ArrayList<ProbeRound>()
             val first = results.firstOrNull { it.node.uniqueKey() == key }
             if (first != null) {
                 rounds.add(ProbeRound(first.metrics.latencyMs, first.metrics.speedMbps, first.score.eligible))
             }
-            repeat(STABILITY_EXTRA_ROUNDS) { round ->
-                VapkRuntime.setUpdateState(true, "稳定性复测 ${index + 1}/${stabilityTargets.size} 第 ${round + 1} 轮...")
-                val r = runCatching { NodeProbe.probeSustained(node, prefs) }.getOrNull()
-                if (r != null) {
-                    rounds.add(ProbeRound(r.metrics.latencyMs, r.metrics.speedMbps, r.score.eligible))
-                    extraConsumedBytes += prefs.speedTestBytes.toLong() * 2L
-                }
+            extraRoundsByKey[key]?.forEach { r ->
+                rounds.add(ProbeRound(r.metrics.latencyMs, r.metrics.speedMbps, r.score.eligible))
             }
             stabilityResults[key] = StabilityEvaluator.evaluate(rounds)
         }

@@ -78,9 +78,9 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(helper("连接后超过这个时间会自动更新节点，默认 60 分钟。"))
 
         advancedContainer.addView(advancedFieldLabel("后台测速并发数"))
-        concurrency = edit("默认 1", InputType.TYPE_CLASS_NUMBER)
+        concurrency = edit("默认 3", InputType.TYPE_CLASS_NUMBER)
         advancedContainer.addView(concurrency)
-        advancedContainer.addView(helper("同时测试的节点数量。平时保持默认 1 即可；首次安装找可用节点时会自动临时加速。"))
+        advancedContainer.addView(helper("快速筛选固定 4 路并行；持续下载测速默认 3 路（最高 3 路），稳定性复测最高 2 路。设为 1 可恢复串行测速。"))
 
         advancedContainer.addView(advancedFieldLabel("单个节点测速下载量（字节）"))
         speedBytes = edit("默认 1048576", InputType.TYPE_CLASS_NUMBER)
@@ -169,7 +169,7 @@ class SettingsActivity : Activity() {
             autoConnect = autoConnect.isChecked,
             autoSelect = autoSelect.isChecked,
             refreshIntervalMinutes = refreshInterval.text.toString().toIntOrNull()?.coerceIn(30, 1440) ?: old.refreshIntervalMinutes,
-            testConcurrency = concurrency.text.toString().toIntOrNull()?.coerceIn(1, 4) ?: old.testConcurrency,
+            testConcurrency = concurrency.text.toString().toIntOrNull()?.coerceIn(1, 3) ?: old.testConcurrency,
             speedTestBytes = speedBytes.text.toString().toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: old.speedTestBytes,
             latencyTestUrl = latencyUrl.text.toString().trim().ifBlank { old.latencyTestUrl },
             speedTestUrl = speedUrl.text.toString().trim().ifBlank { old.speedTestUrl },

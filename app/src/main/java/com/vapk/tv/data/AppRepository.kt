@@ -19,7 +19,8 @@ data class AppPreferences(
     val autoSelect: Boolean = true,
     /** Full refresh/speed-test interval while connected (and stale threshold on reconnect/foreground). */
     val refreshIntervalMinutes: Int = 60,
-    val testConcurrency: Int = 1,
+    /** Sustained-probe concurrency (1..3). Quick screening is always fixed at 4-way parallel. */
+    val testConcurrency: Int = 3,
     val speedTestBytes: Int = 1_048_576,
     // edgetunnel Worker intercepts cp.cloudflare.com / speed.cloudflare.com with a synthetic 204.
     // The Worker's local shortcut only understands plaintext HTTP; using HTTPS here makes Xray
@@ -77,6 +78,7 @@ object AppRepository {
     // v2 marker was briefly written before the migrated value itself was persisted; use a fresh
     // marker so devices that ran that build still migrate 120 -> 60 once and save it.
     private const val KEY_REFRESH_INTERVAL_MIGRATED = "refresh_interval_v3_migrated"
+    private const val KEY_TEST_CONCURRENCY_MIGRATED = "test_concurrency_v2_migrated"
 
     private lateinit var appContext: Context
     private lateinit var prefs: android.content.SharedPreferences
@@ -112,27 +114,34 @@ object AppRepository {
             val storedGeosite = o.optString("geositeUrl", defaults.geositeUrl)
             val geositeUrl = if (storedGeosite == LEGACY_GEOSITE_URL || storedGeosite == LEGACY_GEOSITE_RAW_URL) defaults.geositeUrl else storedGeosite
             var storedInterval = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes)
-            var intervalMigrated = false
+            var storedConcurrency = o.optInt("testConcurrency", defaults.testConcurrency)
+            var prefsMigrated = false
             if (!prefs.getBoolean(KEY_REFRESH_INTERVAL_MIGRATED, false)) {
                 // Old default was 120 minutes; migrate it once to the new 60-minute schedule.
                 if (storedInterval == 120) storedInterval = defaults.refreshIntervalMinutes
-                intervalMigrated = true
+                prefsMigrated = true
+            }
+            if (!prefs.getBoolean(KEY_TEST_CONCURRENCY_MIGRATED, false)) {
+                // Old default was serial (1); real parallel tests showed 2-3 sustained probes keep
+                // ranking accurate while cutting refresh time substantially, so migrate default 1 -> 3.
+                if (storedConcurrency == 1) storedConcurrency = defaults.testConcurrency
+                prefsMigrated = true
             }
             val result = AppPreferences(
                 autoStart = o.optBoolean("autoStart", false),
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
                 refreshIntervalMinutes = storedInterval.coerceIn(30, 1440),
-                testConcurrency = o.optInt("testConcurrency", 1).coerceIn(1, 4),
+                testConcurrency = storedConcurrency.coerceIn(1, 3),
                 speedTestBytes = speedBytes.coerceIn(20_000, 20_000_000),
                 latencyTestUrl = latencyUrl,
                 speedTestUrl = speedUrl,
                 gfwlistUrl = gfwlistUrl,
                 geositeUrl = geositeUrl,
             )
-            if (intervalMigrated) {
-                // Persist the migrated value, otherwise the marker would make the next load read
-                // the old 120 again.
+            if (prefsMigrated) {
+                // Persist migrated values immediately, otherwise the markers would make the next
+                // load read the old stored numbers again.
                 savePreferences(result)
             }
             result
@@ -157,6 +166,7 @@ object AppRepository {
         prefs.edit()
             .putString(KEY_PREFS, o.toString())
             .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)
+            .putBoolean(KEY_TEST_CONCURRENCY_MIGRATED, true)
             .apply()
     }
 

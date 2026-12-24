@@ -132,7 +132,11 @@ object DesktopController {
     private const val STABILITY_TOP_N = 3
     private const val STABILITY_EXTRA_ROUNDS = 1
     private const val SUSTAINED_TOP_N = 8
-    private const val BOOTSTRAP_PROBE_CONCURRENCY = 4
+    // Quick 65KB filter is 4-way; sustained 1MB ranking uses 2-3 way (4-5 distorts speeds/order);
+    // final stability retests are capped at 2-way.
+    private const val QUICK_PROBE_CONCURRENCY = 4
+    private const val SUSTAINED_PROBE_CONCURRENCY = 3
+    private const val STABILITY_PROBE_CONCURRENCY = 2
 
     private val refreshExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "vapk-refresh").apply { isDaemon = true } }
     private val controlExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "vapk-control").apply { isDaemon = true } }
@@ -563,13 +567,12 @@ object DesktopController {
         val isActiveSub = activeSub == null || activeSub == subscriptionId
 
         ProbeSession(pool.nodes, prefs).use { session ->
-            val configuredConcurrency = prefs.testConcurrency.coerceIn(1, 8)
-            // Quick pass only fetches 65KB per node; parallelize it so one dead endpoint cannot
-            // stall the whole hourly refresh. Sustained/stability probes keep conservative settings.
-            val quickConcurrency = maxOf(configuredConcurrency, BOOTSTRAP_PROBE_CONCURRENCY)
-            val probePool = Executors.newFixedThreadPool(quickConcurrency) { r -> Thread(r, "vapk-probe").apply { isDaemon = true } }
+            val configuredConcurrency = prefs.testConcurrency.coerceIn(1, SUSTAINED_PROBE_CONCURRENCY)
+            val sustainedConcurrency = configuredConcurrency.coerceIn(1, SUSTAINED_PROBE_CONCURRENCY)
+            val stabilityConcurrency = configuredConcurrency.coerceIn(1, STABILITY_PROBE_CONCURRENCY)
+            // Stage 1 quick pass only fetches 65KB per node; always 4-way parallel dead-node filter.
+            val probePool = Executors.newFixedThreadPool(QUICK_PROBE_CONCURRENCY) { r -> Thread(r, "vapk-probe").apply { isDaemon = true } }
             try {
-                // Stage 1: quick probe over all nodes; publish the first usable node immediately.
                 val completion = ExecutorCompletionService<ProbeResult?>(probePool)
                 pool.nodes.forEach { node -> completion.submit(Callable { runCatching { session.probeQuick(node) }.getOrNull() }) }
                 val progress = AtomicInteger(0)
@@ -593,22 +596,28 @@ object DesktopController {
                     }
                     DesktopRuntime.setUpdateState(true, status)
                 }
-                consumedBytes += quickResults.size.toLong() * ProbeSession.QUICK_SPEED_BYTES * 2L
+            } finally {
+                probePool.shutdownNow()
+            }
+            consumedBytes += quickResults.size.toLong() * ProbeSession.QUICK_SPEED_BYTES * 2L
 
-                // Stage 2: sustained download on the shortlist.
-                val activeSubStage = DesktopStore.getActiveSubscriptionId()
-                val runtimeKeyStage = if (activeSubStage == null || activeSubStage == subscriptionId) DesktopRuntime.state().activeNodeKey else null
-                val shortlistKeys = LinkedHashSet<String>()
-                runtimeKeyStage?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
-                DesktopStore.getManualNodeKey(subscriptionId)?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
-                quickResults.sortedWith(
-                    compareByDescending<ProbeResult> { it.score.eligible }
-                        .thenByDescending { it.score.score }
-                        .thenByDescending { it.score.speedMbps }
-                ).map { it.node.uniqueKey() }.take(SUSTAINED_TOP_N).forEach(shortlistKeys::add)
-                val shortlistNodes = shortlistKeys.mapNotNull { key -> pool.nodes.firstOrNull { it.uniqueKey() == key } }
-                if (shortlistNodes.isNotEmpty()) {
-                    val completion2 = ExecutorCompletionService<ProbeResult?>(probePool)
+            // Stage 2: sustained download on the shortlist with 2-3 way parallelism so measured
+            // speeds and resulting ranking stay accurate.
+            val activeSubStage = DesktopStore.getActiveSubscriptionId()
+            val runtimeKeyStage = if (activeSubStage == null || activeSubStage == subscriptionId) DesktopRuntime.state().activeNodeKey else null
+            val shortlistKeys = LinkedHashSet<String>()
+            runtimeKeyStage?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
+            DesktopStore.getManualNodeKey(subscriptionId)?.takeIf { k -> pool.nodes.any { it.uniqueKey() == k } }?.let(shortlistKeys::add)
+            quickResults.sortedWith(
+                compareByDescending<ProbeResult> { it.score.eligible }
+                    .thenByDescending { it.score.score }
+                    .thenByDescending { it.score.speedMbps }
+            ).map { it.node.uniqueKey() }.take(SUSTAINED_TOP_N).forEach(shortlistKeys::add)
+            val shortlistNodes = shortlistKeys.mapNotNull { key -> pool.nodes.firstOrNull { it.uniqueKey() == key } }
+            if (shortlistNodes.isNotEmpty()) {
+                val sustainedPool = Executors.newFixedThreadPool(sustainedConcurrency) { r -> Thread(r, "vapk-probe-sustained").apply { isDaemon = true } }
+                try {
+                    val completion2 = ExecutorCompletionService<ProbeResult?>(sustainedPool)
                     shortlistNodes.forEach { node -> completion2.submit(Callable { runCatching { session.probeSustained(node) }.getOrNull() }) }
                     val progress2 = AtomicInteger(0)
                     var sustainedCount = 0
@@ -619,12 +628,12 @@ object DesktopController {
                             sustainedCount++
                         }
                         val done = progress2.incrementAndGet()
-                        DesktopRuntime.setUpdateState(true, "持续测速 $done/${shortlistNodes.size}（后台）")
+                        DesktopRuntime.setUpdateState(true, "持续测速 $done/${shortlistNodes.size}（${sustainedConcurrency} 路并行）")
                     }
                     consumedBytes += sustainedCount.toLong() * prefs.speedTestBytes.toLong() * 2L
+                } finally {
+                    sustainedPool.shutdownNow()
                 }
-            } finally {
-                probePool.shutdownNow()
             }
 
             val results = resultByKey.values.toList()
@@ -637,19 +646,46 @@ object DesktopController {
                 currentKey = runtimeActiveKey ?: selectedBefore,
                 topN = STABILITY_TOP_N,
             )
+            val stabilityTasks = ArrayList<Pair<String, ProxyNode>>()
+            stabilityTargets.forEach { key ->
+                val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: return@forEach
+                repeat(STABILITY_EXTRA_ROUNDS) { stabilityTasks.add(key to node) }
+            }
+            val extraRoundsByKey = LinkedHashMap<String, MutableList<ProbeResult>>()
             var extraConsumedBytes = 0L
-            for ((index, key) in stabilityTargets.withIndex()) {
-                val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
+            if (stabilityTasks.isNotEmpty()) {
+                val stabilityPool = Executors.newFixedThreadPool(stabilityConcurrency) { r -> Thread(r, "vapk-probe-stability").apply { isDaemon = true } }
+                try {
+                    val completion = ExecutorCompletionService<Pair<String, ProbeResult?>>(stabilityPool)
+                    stabilityTasks.forEach { (key, node) ->
+                        completion.submit(Callable {
+                            key to runCatching { session.probeSustained(node) }.getOrNull()
+                        })
+                    }
+                    val progress = AtomicInteger(0)
+                    repeat(stabilityTasks.size) {
+                        val future = completion.take()
+                        val pair = runCatching { future.get() }.getOrNull()
+                        if (pair != null) {
+                            val (key, r) = pair
+                            if (r != null) {
+                                extraRoundsByKey.getOrPut(key) { ArrayList() }.add(r)
+                                extraConsumedBytes += prefs.speedTestBytes.toLong() * 2L
+                            }
+                        }
+                        val done = progress.incrementAndGet()
+                        DesktopRuntime.setUpdateState(true, "稳定性复测 $done/${stabilityTasks.size}（${stabilityConcurrency} 路并行）")
+                    }
+                } finally {
+                    stabilityPool.shutdownNow()
+                }
+            }
+            for (key in stabilityTargets) {
                 val rounds = ArrayList<ProbeRound>()
                 val first = results.firstOrNull { it.node.uniqueKey() == key }
                 if (first != null) rounds.add(ProbeRound(first.metrics.latencyMs, first.metrics.speedMbps, first.score.eligible))
-                repeat(STABILITY_EXTRA_ROUNDS) { round ->
-                    DesktopRuntime.setUpdateState(true, "稳定性复测 ${index + 1}/${stabilityTargets.size} 第 ${round + 1} 轮...")
-                    val r = runCatching { session.probeSustained(node) }.getOrNull()
-                    if (r != null) {
-                        rounds.add(ProbeRound(r.metrics.latencyMs, r.metrics.speedMbps, r.score.eligible))
-                        extraConsumedBytes += prefs.speedTestBytes.toLong() * 2L
-                    }
+                extraRoundsByKey[key]?.forEach { r ->
+                    rounds.add(ProbeRound(r.metrics.latencyMs, r.metrics.speedMbps, r.score.eligible))
                 }
                 stabilityResults[key] = StabilityEvaluator.evaluate(rounds)
             }

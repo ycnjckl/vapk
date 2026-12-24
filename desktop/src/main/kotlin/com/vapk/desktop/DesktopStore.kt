@@ -27,7 +27,8 @@ data class DesktopPrefs(
     val autoSelect: Boolean = true,
     val minimizeToTray: Boolean = true,
     val refreshIntervalMinutes: Int = 60,
-    val testConcurrency: Int = 4,
+    /** Sustained-probe concurrency (1..3); quick screening is fixed at 4-way parallel. */
+    val testConcurrency: Int = 3,
     val speedTestBytes: Int = 1_048_576,
     val latencyTestUrl: String = "https://cp.cloudflare.com/generate_204",
     val speedTestUrl: String = "https://proof.ovh.net/files/1Mb.dat",
@@ -54,7 +55,7 @@ data class NodeScoreRecord(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.14"
+    const val APP_VERSION = "1.0.15"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -150,7 +151,7 @@ object DesktopStore {
             autoSelect = p.getProperty("autoSelect")?.toBooleanStrictOrNull() ?: d.autoSelect,
             minimizeToTray = p.getProperty("minimizeToTray")?.toBooleanStrictOrNull() ?: d.minimizeToTray,
             refreshIntervalMinutes = storedInterval,
-            testConcurrency = p.getProperty("testConcurrency")?.toIntOrNull()?.coerceIn(1, 8) ?: d.testConcurrency,
+            testConcurrency = p.getProperty("testConcurrency")?.toIntOrNull()?.coerceIn(1, 3) ?: d.testConcurrency,
             speedTestBytes = p.getProperty("speedTestBytes")?.toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: d.speedTestBytes,
             latencyTestUrl = latencyUrl,
             speedTestUrl = p.getProperty("speedTestUrl")?.takeIf { it.isNotBlank() } ?: d.speedTestUrl,

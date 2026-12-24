@@ -318,7 +318,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("自动刷新间隔（分钟）", setRefreshInterval, "连接后超过这个时间会自动更新节点，默认 60。"))
         advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("后台测速并发数", setConcurrency, "同时测试的节点数量，默认 4。"))
+        advancedPanel.add(Ui.fieldBlock("后台测速并发数", setConcurrency, "持续下载测速并发，默认 3（1-3 生效）；快速筛选固定 4 路并行，稳定性复测最多 2 路。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("单个节点测速下载量（字节）", setSpeedBytes, "测速时每个节点下载的数据量，默认 1048576（约 1MB）。"))
         advancedPanel.add(Ui.spacer(4))
@@ -402,7 +402,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             autoSelect = setAutoSelect.isSelected,
             minimizeToTray = setMinimizeTray.isSelected,
             refreshIntervalMinutes = intOr(setRefreshInterval, old.refreshIntervalMinutes).coerceIn(30, 1440),
-            testConcurrency = intOr(setConcurrency, old.testConcurrency).coerceIn(1, 8),
+            testConcurrency = intOr(setConcurrency, old.testConcurrency).coerceIn(1, 3),
             speedTestBytes = intOr(setSpeedBytes, old.speedTestBytes).coerceIn(20_000, 20_000_000),
             latencyTestUrl = setLatencyUrl.text.trim().ifBlank { old.latencyTestUrl },
             speedTestUrl = setSpeedUrl.text.trim().ifBlank { old.speedTestUrl },

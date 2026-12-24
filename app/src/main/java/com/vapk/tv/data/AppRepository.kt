@@ -74,7 +74,9 @@ object AppRepository {
     private const val KEY_LAST_UPDATE_PREFIX = "last_update_"
     private const val KEY_LAST_GOOD_PREFIX = "last_good_"
     private const val KEY_REFRESH_COUNT_MIGRATED = "refresh_count_v2_migrated"
-    private const val KEY_REFRESH_INTERVAL_MIGRATED = "refresh_interval_v2_migrated"
+    // v2 marker was briefly written before the migrated value itself was persisted; use a fresh
+    // marker so devices that ran that build still migrate 120 -> 60 once and save it.
+    private const val KEY_REFRESH_INTERVAL_MIGRATED = "refresh_interval_v3_migrated"
 
     private lateinit var appContext: Context
     private lateinit var prefs: android.content.SharedPreferences

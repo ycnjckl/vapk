@@ -116,11 +116,15 @@ class VapkVpnService : VpnService() {
                     lastSuccessAt = s.timestamp,
                 )
             }
+            val startupPrefs = AppRepository.loadPreferences()
+            val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
+            // In auto mode rank #1 of the curated pool is always the active node, so cold start
+            // dials that same first row shown in "节点与评分". Manual mode keeps the explicit lock.
             val startupPlan = StartupPlanner.plan(
                 nodes = pool.nodes,
                 history = cachedHistory,
-                lastGoodKey = AppRepository.getLastGoodNodeKey(sub.id),
-                manualKey = AppRepository.getManualNodeKey(sub.id),
+                lastGoodKey = if (startupPrefs.autoSelect) topCachedKey else AppRepository.getLastGoodNodeKey(sub.id),
+                manualKey = if (startupPrefs.autoSelect) null else AppRepository.getManualNodeKey(sub.id),
             )
             val selectedKey = startupPlan.primaryKey ?: pool.nodes.first().uniqueKey()
 
@@ -209,9 +213,12 @@ class VapkVpnService : VpnService() {
             var effectiveKey = selectedKey
             if (healthy) {
                 AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
+                AppRepository.setManualNodeKey(subscriptionId, selectedKey)
             } else {
                 val tried = LinkedHashSet<String>()
                 tried.add(selectedKey)
+                val failedKeys = LinkedHashSet<String>()
+                failedKeys.add(selectedKey)
                 var attempts = 0
                 // Walk the entire persisted pool in its best-first order instead of stopping after
                 // three dead endpoints; this is the ordered fallback (#2, #3, ...) the TV relies on.
@@ -232,14 +239,26 @@ class VapkVpnService : VpnService() {
                             effectiveKey = next
                             AppRepository.setLastGoodNodeKey(subscriptionId, next)
                             AppRepository.setManualNodeKey(subscriptionId, next)
-                            if (fallbackNode != null) {
-                                VapkRuntime.setUpdateState(false, "已快速回退到备用节点 ${fallbackNode.name}")
+                            // Failed earlier nodes leave the pool so the healthy fallback becomes
+                            // rank #1 in both the active state and "节点与评分".
+                            AppRepository.demoteNodes(subscriptionId, failedKeys)
+                            AppRepository.loadPool(subscriptionId)?.let { remaining ->
+                                syncActivePool(subscriptionId, remaining)
                             }
+                            if (fallbackNode != null) {
+                                VapkRuntime.setUpdateState(false, "已快速回退到优选池第 1 名 ${fallbackNode.name}")
+                            }
+                        } else {
+                            failedKeys.add(next)
                         }
+                    } else {
+                        failedKeys.add(next)
                     }
                 }
                 if (healthy) {
-                    VapkRuntime.setUpdateState(false, "已快速回退到可用节点")
+                    if (effectiveKey == selectedKey) {
+                        VapkRuntime.setUpdateState(false, "已快速回退到可用节点")
+                    }
                 } else {
                     VapkRuntime.setError("缓存节点暂不可用，正在后台重新测试")
                 }
@@ -446,6 +465,8 @@ class VapkVpnService : VpnService() {
         val pool = activePool ?: AppRepository.loadPool(subscriptionId) ?: return null
         val originalKey = activeNodeKey ?: failedKey
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
+        val failedKeys = LinkedHashSet<String>()
+        originalKey?.let { failedKeys.add(it) }
         for (key in candidates) {
             if (stopping || !isConnected()) return null
             // A refresh may have started between the periodic check and this failover attempt.
@@ -453,14 +474,24 @@ class VapkVpnService : VpnService() {
             if (activeTagsByKey[key] == null) continue
             val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
             VapkRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
-            if (!switchToNodeKey(key)) continue
+            if (!switchToNodeKey(key)) {
+                failedKeys.add(key)
+                continue
+            }
             Thread.sleep(300)
             if (ActivePathChecker.check(3000)) {
                 AppRepository.setManualNodeKey(subscriptionId, key)
                 AppRepository.setLastGoodNodeKey(subscriptionId, key)
-                VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到备用节点 ${node.name}")
+                // Remove failed nodes so the healthy fallback is now rank #1 of the persisted pool
+                // and the "节点与评分" first row matches the active node.
+                AppRepository.demoteNodes(subscriptionId, failedKeys)
+                AppRepository.loadPool(subscriptionId)?.let { remaining ->
+                    syncActivePool(subscriptionId, remaining)
+                }
+                VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
                 return key
             }
+            failedKeys.add(key)
         }
         if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null) {
             switchToNodeKey(originalKey)

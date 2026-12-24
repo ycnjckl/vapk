@@ -2,11 +2,8 @@ package com.vapk.tv.update
 
 import android.content.Context
 import com.vapk.core.model.CandidatePool
-import com.vapk.core.model.NodeScore
 import com.vapk.core.model.ProxyNode
-import com.vapk.core.model.ScoringConfig
 import com.vapk.core.model.SubscriptionConfig
-import com.vapk.core.scoring.NodeSelector
 import com.vapk.core.scoring.ProbeRound
 import com.vapk.core.scoring.ScoringEngine
 import com.vapk.core.scoring.StabilityEvaluator
@@ -458,113 +455,52 @@ object BackgroundUpdateManager {
         // this, a hot-switch can succeed while later failover still walks the old pre-refresh pool.
         VapkVpnService.syncActivePool(subscriptionId, finalPool)
 
-        val bestStable = eligibleResults.firstOrNull {
-            stabilityResults[it.node.uniqueKey()]?.stable == true
-        }
+        // The curated pool is ordered by score (speed first, latency as gate/modifier). In auto
+        // mode the active node must always be rank #1 of that pool so "当前节点" and the first row
+        // of "节点与评分" agree. Stability remains recorded as a tag, but does not reorder priority.
         val bestOverall = eligibleResults.firstOrNull()
-        var best = bestStable ?: bestOverall
+        var best = bestOverall
         var selectedKey = initialSelectedKey
         var switchedMessage = ""
         // Re-read selection mode/manual lock after slow probing so a manual lock chosen while
         // this refresh was running is never overwritten by auto-selection.
         val selectionPrefs = AppRepository.loadPreferences()
         val latestManualKey = AppRepository.getManualNodeKey(subscriptionId)
-        if (!selectionPrefs.autoSelect && latestManualKey != null && latestManualKey in finalKeys) {
+        if (selectionPrefs.autoSelect && bestOverall != null) {
+            selectedKey = bestOverall.node.uniqueKey()
+            AppRepository.setManualNodeKey(subscriptionId, selectedKey)
+            AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
+        } else if (!selectionPrefs.autoSelect && latestManualKey != null && latestManualKey in finalKeys) {
             selectedKey = latestManualKey
+            best = eligibleResults.firstOrNull { it.node.uniqueKey() == selectedKey } ?: bestOverall
         } else if (selectedKey != null && selectedKey !in finalKeys) {
-            // Manually locked node was dropped as unusable; fall back to the best working node.
-            selectedKey = (bestStable ?: bestOverall)?.node?.uniqueKey()
+            selectedKey = bestOverall?.node?.uniqueKey()
             if (selectedKey != null) AppRepository.setManualNodeKey(subscriptionId, selectedKey)
         }
 
         if (isActiveSubscription) {
-            val currentKey = runtimeActiveKey ?: selectedKey
-            val currentResult = results.firstOrNull { it.node.uniqueKey() == currentKey }
-            val currentScore = currentResult?.score
-            val currentHealthy = currentResult != null && currentResult.score.eligible
-            val currentStable = currentKey?.let { stabilityResults[it]?.stable } ?: false
-            if (selectionPrefs.autoSelect) {
-                if (currentKey == null) {
-                    val firstPick = bestStable ?: bestOverall
-                    if (firstPick != null) {
-                        best = firstPick
-                        selectedKey = firstPick.node.uniqueKey()
-                        AppRepository.setManualNodeKey(subscriptionId, selectedKey)
-                        if (stabilityResults[selectedKey]?.stable == true) {
-                            AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
-                        }
-                    }
-                } else {
-                    // Try the highest-scoring eligible node first (it may be allowed through if
-                    // clearly faster), then the best stable node as fallback.
-                    val candidates = listOfNotNull(bestOverall, bestStable).distinctBy { it.node.uniqueKey() }
-                    var chosen: NodeProbe.Result? = null
-                    var chosenStable = false
-                    for (candidate in candidates) {
-                        val candidateStable = stabilityResults[candidate.node.uniqueKey()]?.stable == true
-                        val decision = if (bootstrapFastPath && !candidateStable) {
-                            NodeSelector.decide(
-                                current = currentScore,
-                                candidate = candidate.score,
-                                currentHealthy = currentHealthy,
-                                config = ScoringConfig(),
-                            )
-                        } else {
-                            NodeSelector.decideWithStability(
-                                current = currentScore,
-                                candidate = candidate.score,
-                                currentHealthy = currentHealthy,
-                                currentStable = currentStable,
-                                candidateStable = candidateStable,
-                                config = ScoringConfig(),
-                            )
-                        }
-                        if (decision.switchToCandidate) {
-                            chosen = candidate
-                            chosenStable = candidateStable
-                            break
-                        }
-                    }
-                    if (chosen != null) {
-                        best = chosen
-                        selectedKey = chosen.node.uniqueKey()
-                        AppRepository.setManualNodeKey(subscriptionId, selectedKey)
-                        if (chosenStable) {
-                            AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
-                        }
-                        if (VapkRuntime.state().connected && VapkRuntime.state().subscriptionId == subscriptionId) {
-                            val key = selectedKey!!
-                            var ok = VapkVpnService.switchNode(key)
-                            if (!ok) {
-                                ok = VapkVpnService.reloadWithPool(subscriptionId, finalPool, key)
-                                switchedMessage = if (ok) "；已热重载并切换到更优节点" else "；更优节点将在下次连接时生效"
-                            } else {
-                                switchedMessage = "；已热切换到更优节点"
-                            }
-                        }
+            val runtimeNow = VapkRuntime.state()
+            val currentKey = runtimeActiveKey ?: initialSelectedKey
+            if (selectionPrefs.autoSelect && bestOverall != null) {
+                if (currentKey != selectedKey && runtimeNow.connected && runtimeNow.subscriptionId == subscriptionId) {
+                    val key = selectedKey!!
+                    var ok = VapkVpnService.switchNode(key)
+                    if (!ok) {
+                        ok = VapkVpnService.reloadWithPool(subscriptionId, finalPool, key)
+                        switchedMessage = if (ok) "；已热重载并切换到优选池第 1 名" else "；第 1 名将在下次连接时生效"
                     } else {
-                        selectedKey = currentKey
-                        val currentDisplay = currentResult?.takeIf { it.score.eligible }
-                        if (currentDisplay != null) best = currentDisplay
-                        if (currentHealthy && currentStable) {
-                            AppRepository.setLastGoodNodeKey(subscriptionId, currentKey)
-                        }
+                        switchedMessage = "；已热切换到优选池第 1 名"
                     }
                 }
-            } else if (selectedKey == null) {
-                val firstPick = bestStable ?: bestOverall
-                if (firstPick != null) {
-                    best = firstPick
-                    selectedKey = firstPick.node.uniqueKey()
-                    AppRepository.setManualNodeKey(subscriptionId, selectedKey)
-                }
+            } else if (!selectionPrefs.autoSelect && selectedKey == null && bestOverall != null) {
+                selectedKey = bestOverall.node.uniqueKey()
+                best = bestOverall
+                AppRepository.setManualNodeKey(subscriptionId, selectedKey)
             }
-        } else if (selectedKey == null && best != null) {
-            selectedKey = best.node.uniqueKey()
+        } else if (selectedKey == null && bestOverall != null) {
+            selectedKey = bestOverall.node.uniqueKey()
+            best = bestOverall
             AppRepository.setManualNodeKey(subscriptionId, selectedKey)
-            if (stabilityResults[selectedKey]?.stable == true) {
-                AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
-            }
         }
 
         val selectedStored = stored.firstOrNull { it.nodeKey == selectedKey }

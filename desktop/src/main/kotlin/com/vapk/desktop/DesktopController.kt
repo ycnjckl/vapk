@@ -3,13 +3,10 @@ package com.vapk.desktop
 import com.vapk.core.config.DesktopXrayBuildRequest
 import com.vapk.core.config.XrayConfigBuilder
 import com.vapk.core.model.CandidatePool
-import com.vapk.core.model.NodeScore
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.RuleMode
-import com.vapk.core.model.ScoringConfig
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.rules.GfwListParser
-import com.vapk.core.scoring.NodeSelector
 import com.vapk.core.scoring.ProbeRound
 import com.vapk.core.scoring.StabilityEvaluator
 import com.vapk.core.scoring.StabilityPlanner
@@ -238,11 +235,12 @@ object DesktopController {
                 lastSuccessAt = s.timestamp,
             )
         }
+        val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
         val plan = StartupPlanner.plan(
             nodes = pool.nodes,
             history = history,
-            lastGoodKey = DesktopStore.getLastGoodNodeKey(sub.id),
-            manualKey = DesktopStore.getManualNodeKey(sub.id),
+            lastGoodKey = if (prefs.autoSelect) topCachedKey else DesktopStore.getLastGoodNodeKey(sub.id),
+            manualKey = if (prefs.autoSelect) null else DesktopStore.getManualNodeKey(sub.id),
         )
         val tried = LinkedHashSet<String>()
         var key = plan.primaryKey ?: pool.nodes.firstOrNull()?.uniqueKey()
@@ -726,92 +724,42 @@ object DesktopController {
         DesktopStore.setLastUpdate(subscriptionId, doneNow)
         DesktopStore.upsertSubscription(config.copy(lastUpdatedAt = doneNow))
 
-        val bestStable = eligibleResults.firstOrNull { stabilityResults[it.node.uniqueKey()]?.stable == true }
+        // Auto-selection follows the curated pool's score order exactly: rank #1 is active.
         val bestOverall = eligibleResults.firstOrNull()
-        var best = bestStable ?: bestOverall
+        var best = bestOverall
         var selectedKey = DesktopStore.getManualNodeKey(subscriptionId)
-        if (selectedKey != null && selectedKey !in finalKeys) {
-            selectedKey = (bestStable ?: bestOverall)?.node?.uniqueKey()
+        val selectionPrefs = DesktopStore.loadPrefs()
+        val latestManual = DesktopStore.getManualNodeKey(subscriptionId)
+        if (selectionPrefs.autoSelect && bestOverall != null) {
+            selectedKey = bestOverall.node.uniqueKey()
+            DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
+            DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
+        } else if (!selectionPrefs.autoSelect && latestManual != null && latestManual in finalKeys) {
+            selectedKey = latestManual
+            best = eligibleResults.firstOrNull { it.node.uniqueKey() == selectedKey } ?: bestOverall
+        } else if (selectedKey != null && selectedKey !in finalKeys) {
+            selectedKey = bestOverall?.node?.uniqueKey()
             if (selectedKey != null) DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
         }
         var switchedMessage = ""
 
         if (isActiveNow) {
-            val selectionPrefs = DesktopStore.loadPrefs()
-            val latestManual = DesktopStore.getManualNodeKey(subscriptionId)
-            if (!selectionPrefs.autoSelect && latestManual != null && latestManual in finalKeys) {
-                selectedKey = latestManual
-            } else if (selectionPrefs.autoSelect) {
-                val runtimeNow = DesktopRuntime.state()
-                val currentKey = runtimeNow.activeNodeKey ?: selectedKey
-                val currentResult = results.firstOrNull { it.node.uniqueKey() == currentKey }
-                val currentScore = currentResult?.score
-                val currentHealthy = currentResult?.score?.eligible == true
-                val currentStable = currentKey?.let { stabilityResults[it]?.stable } == true
-                if (currentKey == null) {
-                    val firstPick = bestStable ?: bestOverall
-                    if (firstPick != null) {
-                        best = firstPick
-                        selectedKey = firstPick.node.uniqueKey()
-                        DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
-                        if (stabilityResults[selectedKey]?.stable == true) {
-                            DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
-                        }
-                    }
-                } else {
-                    val candidates = listOfNotNull(bestOverall, bestStable).distinctBy { it.node.uniqueKey() }
-                    var chosen: ProbeResult? = null
-                    var chosenStable = false
-                    for (candidate in candidates) {
-                        val candidateStable = stabilityResults[candidate.node.uniqueKey()]?.stable == true
-                        val decision = if (bootstrapFastPath && !candidateStable) {
-                            NodeSelector.decide(currentScore, candidate.score, currentHealthy, ScoringConfig())
-                        } else {
-                            NodeSelector.decideWithStability(
-                                current = currentScore,
-                                candidate = candidate.score,
-                                currentHealthy = currentHealthy,
-                                currentStable = currentStable,
-                                candidateStable = candidateStable,
-                                config = ScoringConfig(),
-                            )
-                        }
-                        if (decision.switchToCandidate) {
-                            chosen = candidate
-                            chosenStable = candidateStable
-                            break
-                        }
-                    }
-                    if (chosen != null) {
-                        best = chosen
-                        selectedKey = chosen.node.uniqueKey()
-                        DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
-                        if (chosenStable) DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
-                        if (runtimeNow.running && runtimeNow.subscriptionId == subscriptionId) {
-                            val ok = switchNodeBlocking(subscriptionId, finalPool, selectedKey!!)
-                            switchedMessage = if (ok) "；已切换到更优节点 ${chosen.node.name}" else "；更优节点将在下次连接时生效"
-                        }
-                    } else {
-                        selectedKey = currentKey
-                        val currentDisplay = currentResult?.takeIf { it.score.eligible }
-                        if (currentDisplay != null) best = currentDisplay
-                        if (currentHealthy && currentStable) {
-                            DesktopStore.setLastGoodNodeKey(subscriptionId, currentKey)
-                        }
-                    }
+            val runtimeNow = DesktopRuntime.state()
+            val currentKey = runtimeNow.activeNodeKey ?: DesktopStore.getManualNodeKey(subscriptionId)
+            if (selectionPrefs.autoSelect && bestOverall != null) {
+                if (currentKey != selectedKey && runtimeNow.running && runtimeNow.subscriptionId == subscriptionId) {
+                    val ok = switchNodeBlocking(subscriptionId, finalPool, selectedKey!!)
+                    switchedMessage = if (ok) "；已切换到优选池第 1 名" else "；第 1 名将在下次连接时生效"
                 }
-            } else if (selectedKey == null) {
-                val firstPick = bestStable ?: bestOverall
-                if (firstPick != null) {
-                    best = firstPick
-                    selectedKey = firstPick.node.uniqueKey()
-                    DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
-                }
+            } else if (!selectionPrefs.autoSelect && selectedKey == null && bestOverall != null) {
+                selectedKey = bestOverall.node.uniqueKey()
+                best = bestOverall
+                DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
             }
-        } else if (selectedKey == null && best != null) {
-            selectedKey = best.node.uniqueKey()
+        } else if (selectedKey == null && bestOverall != null) {
+            selectedKey = bestOverall.node.uniqueKey()
+            best = bestOverall
             DesktopStore.setManualNodeKey(subscriptionId, selectedKey)
-            if (stabilityResults[selectedKey]?.stable == true) DesktopStore.setLastGoodNodeKey(subscriptionId, selectedKey)
         }
 
         val selectedStored = stored.firstOrNull { it.nodeKey == selectedKey }

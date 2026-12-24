@@ -273,6 +273,30 @@ object AppRepository {
         prefs.edit().remove(KEY_POOL_PREFIX + subscriptionId).apply()
     }
 
+    /**
+     * Removes nodes that failed a live health check from the persisted curated pool and marks
+     * their scores ineligible, so the successful fallback node becomes rank #1 in the UI and
+     * remains first in the next startup/fallback order.
+     */
+    @Synchronized
+    fun demoteNodes(subscriptionId: String, failedKeys: Set<String>, reason: String = "健康检查失败，已移出优选池") {
+        if (failedKeys.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val scores = loadScores(subscriptionId)
+        if (scores.isNotEmpty()) {
+            saveScores(subscriptionId, scores.map { s ->
+                if (s.nodeKey in failedKeys) {
+                    s.copy(eligible = false, score = 0.0, stable = false, reason = reason, timestamp = now)
+                } else s
+            })
+        }
+        val pool = loadPool(subscriptionId) ?: return
+        val remaining = pool.nodes.filterNot { it.uniqueKey() in failedKeys }
+        if (remaining.isNotEmpty() && remaining.size != pool.nodes.size) {
+            savePool(subscriptionId, pool.copy(nodes = remaining))
+        }
+    }
+
     @Synchronized
     fun loadScores(subscriptionId: String): List<StoredScore> {
         val raw = prefs.getString(KEY_SCORES_PREFIX + subscriptionId, null) ?: return emptyList()

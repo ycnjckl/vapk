@@ -103,29 +103,20 @@ class NodeListActivity : Activity() {
         val scores = AppRepository.loadScores(sub.id)
         val scoreByKey = scores.associateBy { it.nodeKey }
         val poolNodes = AppRepository.loadPool(sub.id)?.nodes.orEmpty()
-        val nodeItems: List<Pair<ProxyNode, StoredScore?>> = if (poolNodes.isNotEmpty()) {
+        // Keep the persisted curated pool order exactly. Auto-selection promotes rank #1 to the
+        // active node, and health failover removes failed nodes so the list and current node agree.
+        val nodeItems: List<Pair<ProxyNode, StoredScore?>> =
             poolNodes.map { node -> node to scoreByKey[node.uniqueKey()] }
-        } else {
-            scores.mapNotNull { s ->
-                poolNodes.firstOrNull { it.uniqueKey() == s.nodeKey }?.let { it to s }
-            }
-        }.sortedWith(
-            compareBy<Pair<ProxyNode, StoredScore?>> { if (it.second?.eligible == true) 0 else 1 }
-                .thenByDescending { it.second?.score ?: -1.0 }
-                .thenByDescending { it.second?.speedMbps ?: 0.0 }
-                .thenBy { it.second?.latencyMs ?: Long.MAX_VALUE }
-                .thenBy { it.first.name }
-        )
         val currentKey = VapkRuntime.state().activeNodeKey ?: AppRepository.getManualNodeKey(sub.id)
         val currentEntry = nodeItems.firstOrNull { it.first.uniqueKey() == currentKey }
         val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
-        header.text = "${sub.name} · 池内 ${nodeItems.size} 个可用节点（按综合评分排序，优先使用前面的节点）· ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
+        header.text = "${sub.name} · 优选池 ${nodeItems.size} 个节点（按综合评分排序）· ${modeText} · 当前节点 ${currentEntry?.first?.name ?: "未选择"}"
         if (nodeItems.isEmpty()) {
             listContainer.addView(UiKit.textView(this, "暂无节点，请到订阅管理执行“刷新测试”。", 17f, UiKit.MUTED))
             return
         }
         if (scores.isNotEmpty()) {
-            listContainer.addView(UiKit.textView(this, "点击任意节点即切换为手动锁定并立即生效（需要特定地区 IP 时使用）。", 14f, UiKit.MUTED))
+            listContainer.addView(UiKit.textView(this, "自动选择时当前节点始终是优选池第 1 名；点击其他节点会切换为手动锁定并立即生效。", 14f, UiKit.MUTED))
         } else {
             listContainer.addView(UiKit.textView(this, "节点尚未测速，可直接点击节点手动锁定并连接。", 14f, UiKit.MUTED))
         }

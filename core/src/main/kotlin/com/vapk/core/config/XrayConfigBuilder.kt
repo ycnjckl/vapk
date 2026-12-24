@@ -354,9 +354,14 @@ class XrayConfigBuilder {
                 }
                 node.tls -> {
                     str("security", "tls")
+                    // Xray-core v26.12+ removed allowInsecure (true is rejected even though
+                    // Clash subscriptions commonly set skip-cert-verify). TLS certificates are
+                    // verified normally against serverName instead.
+                    if (node.skipCertVerify) {
+                        warnings.add("Node '${node.name}': skip-cert-verify ignored; Xray 26 removed allowInsecure and verifies certificates normally")
+                    }
                     obj("tlsSettings") {
                         str("serverName", node.servername ?: node.server)
-                        bool("allowInsecure", node.skipCertVerify)
                         str("fingerprint", node.clientFingerprint ?: "chrome")
                     }
                 }

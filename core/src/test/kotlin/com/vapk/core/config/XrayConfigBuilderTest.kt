@@ -88,6 +88,7 @@ class XrayConfigBuilderTest {
         assertEquals("tls", stream.getString("security"))
         assertEquals("/ws", stream.getJSONObject("wsSettings").getString("path"))
         assertEquals("edge.example.com", stream.getJSONObject("tlsSettings").getString("serverName"))
+        assertTrue(!stream.getJSONObject("tlsSettings").has("allowInsecure"))
 
         assertEquals("104.19.39.165", vless.getJSONObject("settings").getString("address"))
         assertEquals(2083, vless.getJSONObject("settings").getInt("port"))

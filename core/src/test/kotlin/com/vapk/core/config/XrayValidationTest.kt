@@ -29,6 +29,7 @@ class XrayValidationTest {
         port = 2083,
         uuid = "11111111-1111-1111-1111-111111111111",
         tls = true,
+        skipCertVerify = true,
         servername = "fq1.example.com",
         network = "ws",
         wsPath = "/",

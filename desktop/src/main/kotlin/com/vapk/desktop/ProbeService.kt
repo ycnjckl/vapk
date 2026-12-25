@@ -1,10 +1,13 @@
 package com.vapk.desktop
 
 import com.vapk.core.config.XrayConfigBuilder
-import com.vapk.core.model.NodeScore
-import com.vapk.core.model.NodeTestMetrics
+import com.vapk.core.config.AppDefaults
 import com.vapk.core.model.ProxyNode
+import com.vapk.core.net.SocksHttpClient
 import com.vapk.core.probe.ProbeCalculator
+import com.vapk.core.probe.ProbeResult
+import com.vapk.core.refresh.ProbeSession
+import com.vapk.core.refresh.RefreshPreferences
 import com.vapk.core.scoring.ScoringEngine
 import java.io.Closeable
 import java.io.File
@@ -14,22 +17,16 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
 
-data class ProbeResult(
-    val node: ProxyNode,
-    val metrics: NodeTestMetrics,
-    val score: NodeScore,
-)
-
 /**
  * Starts one temporary Xray process exposing a local SOCKS inbound per candidate node, then
  * measures latency and real downloads through those ports.
  */
-class ProbeSession(
+class DesktopProbeSession(
     nodes: List<ProxyNode>,
-    private val prefs: DesktopPrefs,
-) : Closeable {
+    private val preferences: RefreshPreferences,
+) : ProbeSession {
     private val process: Process
-    private val portsByKey: Map<String, Int>
+    val portsByKey: Map<String, Int>
     private val configFile: File
     private val logFile: File
 
@@ -49,7 +46,8 @@ class ProbeSession(
             throw e
         }
         try {
-            waitForPort(portsByKey.values.first(), 8000)
+            val deadline = System.currentTimeMillis() + 8000
+            portsByKey.values.forEach { waitForPort(it, deadline) }
         } catch (e: Throwable) {
             XrayProcess.stop(process)
             configFile.delete()
@@ -58,17 +56,17 @@ class ProbeSession(
         }
     }
 
-    fun probeQuick(node: ProxyNode): ProbeResult = probeWith(
+    override fun probeQuick(node: ProxyNode): ProbeResult = probeWith(
         node = node,
-        speedUrl = QUICK_SPEED_URL,
-        downloadBytes = QUICK_SPEED_BYTES,
+        speedUrl = AppDefaults.QUICK_SPEED_URL,
+        downloadBytes = AppDefaults.QUICK_SPEED_BYTES,
         timeoutMs = 25_000,
     )
 
-    fun probeSustained(node: ProxyNode): ProbeResult = probeWith(
+    override fun probeSustained(node: ProxyNode): ProbeResult = probeWith(
         node = node,
-        speedUrl = prefs.speedTestUrl,
-        downloadBytes = prefs.speedTestBytes.toLong(),
+        speedUrl = preferences.speedTestUrl,
+        downloadBytes = preferences.speedTestBytes.toLong(),
         timeoutMs = 35_000,
     )
 
@@ -107,7 +105,7 @@ class ProbeSession(
         return try {
             val res = SocksHttpClient.request(
                 socksPort = port,
-                url = prefs.latencyTestUrl,
+                url = preferences.latencyTestUrl,
                 readBody = false,
                 maxBodyBytes = 0,
                 timeoutMs = 10_000,
@@ -118,9 +116,8 @@ class ProbeSession(
         }
     }
 
-    private fun waitForPort(port: Int, timeoutMs: Long) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
+    private fun waitForPort(port: Int, deadlineMs: Long) {
+        while (System.currentTimeMillis() < deadlineMs) {
             if (!process.isAlive) throw IOException("测速核心提前退出（exit=${process.exitValue()}）")
             try {
                 Socket().use { s ->
@@ -140,9 +137,6 @@ class ProbeSession(
     }
 
     companion object {
-        const val QUICK_SPEED_URL = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
-        const val QUICK_SPEED_BYTES = 65_324L
-
         private fun allocateBasePort(count: Int): Int {
             val start = 24000 + (System.nanoTime().toInt() and 0x7FF)
             for (attempt in 0..200) {

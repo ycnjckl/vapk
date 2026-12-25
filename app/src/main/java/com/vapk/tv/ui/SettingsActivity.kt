@@ -12,6 +12,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.vapk.tv.data.AppRepository
+import com.vapk.core.config.PreferenceMigrations
 import com.vapk.tv.xray.XrayNative
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -194,9 +195,15 @@ class SettingsActivity : Activity() {
             autoStart = autoStart.isChecked,
             autoConnect = autoConnect.isChecked,
             autoSelect = autoSelect.isChecked,
-            refreshIntervalMinutes = refreshInterval.text.toString().toIntOrNull()?.coerceIn(30, 1440) ?: old.refreshIntervalMinutes,
-            testConcurrency = concurrency.text.toString().toIntOrNull()?.coerceIn(1, 3) ?: old.testConcurrency,
-            speedTestBytes = speedBytes.text.toString().toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: old.speedTestBytes,
+            refreshIntervalMinutes = PreferenceMigrations.clampRefreshInterval(
+                refreshInterval.text.toString().toIntOrNull() ?: old.refreshIntervalMinutes,
+            ),
+            testConcurrency = PreferenceMigrations.clampConcurrency(
+                concurrency.text.toString().toIntOrNull() ?: old.testConcurrency,
+            ),
+            speedTestBytes = PreferenceMigrations.clampSpeedTestBytes(
+                speedBytes.text.toString().toIntOrNull() ?: old.speedTestBytes,
+            ),
             latencyTestUrl = latencyUrl.text.toString().trim().ifBlank { old.latencyTestUrl },
             speedTestUrl = speedUrl.text.toString().trim().ifBlank { old.speedTestUrl },
             gfwlistUrl = gfwUrl.text.toString().trim().ifBlank { old.gfwlistUrl },

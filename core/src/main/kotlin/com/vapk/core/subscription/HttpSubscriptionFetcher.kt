@@ -1,16 +1,23 @@
-package com.vapk.tv.net
+package com.vapk.core.subscription
 
-import com.vapk.core.subscription.SubscriptionFetcher
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
-class HttpSubscriptionFetcher : SubscriptionFetcher {
+/**
+ * Shared JVM implementation of the subscription fetcher used by Android and Windows.
+ * Android previously had its own copy; Windows had another with different timeouts.
+ */
+class HttpSubscriptionFetcher(
+    private val connectTimeoutMs: Int = 15_000,
+    private val readTimeoutMs: Int = 30_000,
+    private val maxBytes: Int = 25 * 1024 * 1024,
+) : SubscriptionFetcher {
     override fun fetch(url: String, headers: Map<String, String>): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             instanceFollowRedirects = true
             requestMethod = "GET"
             setRequestProperty("Accept-Encoding", "identity")
@@ -30,16 +37,12 @@ class HttpSubscriptionFetcher : SubscriptionFetcher {
                 val read = input.read(buf)
                 if (read < 0) break
                 total += read
-                if (total > MAX_BYTES) throw IOException("Subscription exceeds ${MAX_BYTES / 1024 / 1024} MB limit")
+                if (total > maxBytes) throw IOException("Subscription exceeds ${maxBytes / 1024 / 1024} MB limit")
                 out.write(buf, 0, read)
             }
             return out.toString(Charsets.UTF_8.name())
         } finally {
             conn.disconnect()
         }
-    }
-
-    companion object {
-        private const val MAX_BYTES = 25 * 1024 * 1024
     }
 }

@@ -1,12 +1,16 @@
 package com.vapk.desktop
 
+import com.vapk.core.config.AppDefaults
+import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyGroup
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.RoutingRule
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.model.UserAgentMode
+import com.vapk.core.subscription.NodePoolMaintenance
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -26,31 +30,15 @@ data class DesktopPrefs(
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
     val minimizeToTray: Boolean = true,
-    val refreshIntervalMinutes: Int = 60,
+    val refreshIntervalMinutes: Int = AppDefaults.REFRESH_INTERVAL_MINUTES,
     /** Sustained-probe concurrency (1..3); quick screening is fixed at 4-way parallel. */
-    val testConcurrency: Int = 3,
-    val speedTestBytes: Int = 1_048_576,
-    val latencyTestUrl: String = "https://cp.cloudflare.com/generate_204",
-    val speedTestUrl: String = "https://proof.ovh.net/files/1Mb.dat",
-    val gfwlistUrl: String = "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
-    val geositeUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat",
-    val geoipUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/geoip@release/geoip.dat",
-)
-
-data class NodeScoreRecord(
-    val nodeKey: String,
-    val nodeName: String,
-    val speedMbps: Double,
-    val latencyMs: Long,
-    val successRate: Double,
-    val score: Double,
-    val label: String,
-    val speedGrade: String,
-    val latencyGrade: String,
-    val eligible: Boolean,
-    val reason: String,
-    val timestamp: Long,
-    val stable: Boolean = false,
+    val testConcurrency: Int = AppDefaults.TEST_CONCURRENCY,
+    val speedTestBytes: Int = AppDefaults.SPEED_TEST_BYTES,
+    val latencyTestUrl: String = AppDefaults.LATENCY_TEST_URL,
+    val speedTestUrl: String = AppDefaults.SPEED_TEST_URL,
+    val gfwlistUrl: String = AppDefaults.GFWLIST_URL,
+    val geositeUrl: String = AppDefaults.GEOSITE_URL,
+    val geoipUrl: String = AppDefaults.GEOIP_URL,
 )
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
@@ -131,12 +119,14 @@ object DesktopStore {
     fun loadPrefs(): DesktopPrefs {
         val p = loadProps(prefsFile)
         val d = DesktopPrefs()
-        val storedLatency = p.getProperty("latencyTestUrl")
-        val latencyUrl = when (storedLatency) {
-            null, "", "http://cp.cloudflare.com/generate_204", "https://www.gstatic.com/generate_204" -> d.latencyTestUrl
-            else -> storedLatency
-        }
-        var storedInterval = p.getProperty("refreshIntervalMinutes")?.toIntOrNull()?.coerceIn(30, 1440) ?: d.refreshIntervalMinutes
+        val latencyUrl = PreferenceMigrations.normalizeLatencyUrl(p.getProperty("latencyTestUrl"))
+        val (speedUrl, speedBytes) = PreferenceMigrations.normalizeSpeedTest(
+            p.getProperty("speedTestUrl"),
+            p.getProperty("speedTestBytes")?.toIntOrNull(),
+        )
+        var storedInterval = PreferenceMigrations.clampRefreshInterval(
+            p.getProperty("refreshIntervalMinutes")?.toIntOrNull() ?: d.refreshIntervalMinutes,
+        )
         if (p.getProperty("refreshIntervalV2Migrated") != "true") {
             // Old default was 120 minutes; migrate once to the hourly schedule.
             if (storedInterval == 120) storedInterval = d.refreshIntervalMinutes
@@ -151,12 +141,14 @@ object DesktopStore {
             autoSelect = p.getProperty("autoSelect")?.toBooleanStrictOrNull() ?: d.autoSelect,
             minimizeToTray = p.getProperty("minimizeToTray")?.toBooleanStrictOrNull() ?: d.minimizeToTray,
             refreshIntervalMinutes = storedInterval,
-            testConcurrency = p.getProperty("testConcurrency")?.toIntOrNull()?.coerceIn(1, 3) ?: d.testConcurrency,
-            speedTestBytes = p.getProperty("speedTestBytes")?.toIntOrNull()?.coerceIn(20_000, 20_000_000) ?: d.speedTestBytes,
+            testConcurrency = PreferenceMigrations.clampConcurrency(
+                p.getProperty("testConcurrency")?.toIntOrNull() ?: d.testConcurrency,
+            ),
+            speedTestBytes = PreferenceMigrations.clampSpeedTestBytes(speedBytes),
             latencyTestUrl = latencyUrl,
-            speedTestUrl = p.getProperty("speedTestUrl")?.takeIf { it.isNotBlank() } ?: d.speedTestUrl,
-            gfwlistUrl = p.getProperty("gfwlistUrl")?.takeIf { it.isNotBlank() } ?: d.gfwlistUrl,
-            geositeUrl = p.getProperty("geositeUrl")?.takeIf { it.isNotBlank() } ?: d.geositeUrl,
+            speedTestUrl = speedUrl,
+            gfwlistUrl = PreferenceMigrations.normalizeGfwlistUrl(p.getProperty("gfwlistUrl")),
+            geositeUrl = PreferenceMigrations.normalizeGeositeUrl(p.getProperty("geositeUrl")),
             geoipUrl = p.getProperty("geoipUrl")?.takeIf { it.isNotBlank() } ?: d.geoipUrl,
         )
     }
@@ -290,6 +282,26 @@ object DesktopStore {
     fun setLastGoodNodeKey(subId: String, key: String?) = stateSet("lastGood_$subId", key)
     fun getLastUpdate(subId: String): Long? = stateGet("lastUpdate_$subId")?.toLongOrNull()?.takeIf { it > 0L }
     fun setLastUpdate(subId: String, ts: Long) = stateSet("lastUpdate_$subId", ts.toString())
+    fun getRuleUpdatedAt(): Long = stateGet("ruleUpdatedAt")?.toLongOrNull() ?: 0L
+    fun setRuleUpdatedAt(ts: Long) = stateSet("ruleUpdatedAt", ts.toString())
+
+    /** Remove nodes that failed a live health check and mark their scores ineligible. */
+    @Synchronized
+    fun demoteNodes(
+        subscriptionId: String,
+        failedKeys: Set<String>,
+        reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON,
+    ) {
+        if (failedKeys.isEmpty()) return
+        val scores = loadScores(subscriptionId)
+        val pool = loadPool(subscriptionId)
+        val result = NodePoolMaintenance.demoteNodes(pool, scores, failedKeys, System.currentTimeMillis(), reason)
+        if (scores.isNotEmpty()) saveScores(subscriptionId, result.scores)
+        val updatedPool = result.pool
+        if (pool != null && updatedPool != null && updatedPool.nodes.size != pool.nodes.size) {
+            savePool(subscriptionId, updatedPool)
+        }
+    }
 
     private fun todayKey(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
 

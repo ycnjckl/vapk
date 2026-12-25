@@ -1,7 +1,8 @@
-package com.vapk.desktop
+package com.vapk.core.net
 
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -14,9 +15,13 @@ data class HttpProbeResult(
     val status: Int,
     val bytesRead: Long,
     val totalMs: Long,
+    val body: String? = null,
 )
 
-/** Minimal HTTP/1.1 client over a local SOCKS5 proxy, used for node probing on desktop. */
+/**
+ * Minimal HTTP/1.1 client over a local SOCKS5 proxy. Shared by desktop probing and exit-region
+ * detection on both platforms.
+ */
 object SocksHttpClient {
     private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Vapk/1.0"
 
@@ -26,16 +31,17 @@ object SocksHttpClient {
         readBody: Boolean,
         maxBodyBytes: Long,
         timeoutMs: Int,
+        captureBody: Boolean = false,
     ): HttpProbeResult {
         var current = URI(url)
         repeat(4) { hop ->
-            val r = requestOnce(socksPort, current, readBody, maxBodyBytes, timeoutMs)
+            val r = requestOnce(socksPort, current, readBody, maxBodyBytes, timeoutMs, captureBody)
             if (!readBody && r.status in setOf(301, 302, 303, 307, 308)) {
-                val location = r.location ?: return HttpProbeResult(r.status, r.bytesRead, r.totalMs)
+                val location = r.location ?: return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
                 current = current.resolve(location.replace(" ", "%20"))
-                if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs)
+                if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
             } else {
-                return HttpProbeResult(r.status, r.bytesRead, r.totalMs)
+                return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
             }
         }
         throw IOException("too many redirects")
@@ -46,6 +52,7 @@ object SocksHttpClient {
         val bytesRead: Long,
         val totalMs: Long,
         val location: String?,
+        val body: String? = null,
     )
 
     private fun requestOnce(
@@ -54,6 +61,7 @@ object SocksHttpClient {
         readBody: Boolean,
         maxBodyBytes: Long,
         timeoutMs: Int,
+        captureBody: Boolean,
     ): RawResult {
         val host = uri.host ?: throw IOException("invalid URL host: $uri")
         val https = uri.scheme.equals("https", ignoreCase = true)
@@ -77,7 +85,7 @@ object SocksHttpClient {
             out.flush()
             val greeting = readExact(inp, 2)
             if (greeting[0].toInt() != 5 || greeting[1].toInt() != 0) throw IOException("SOCKS auth rejected")
-
+            // CONNECT target domain.
             val hostBytes = host.toByteArray(StandardCharsets.US_ASCII)
             val connect = ByteArray(4 + 1 + hostBytes.size + 2)
             connect[0] = 5
@@ -154,16 +162,19 @@ object SocksHttpClient {
                 maxBodyBytes > 0 -> maxBodyBytes
                 else -> Long.MAX_VALUE
             }
+            val bodyOut = if (captureBody) ByteArrayOutputStream() else null
             val buf = ByteArray(16 * 1024)
             var total = 0L
             while (total < limit) {
                 val want = minOf(buf.size.toLong(), limit - total).toInt()
                 val n = dataIn.read(buf, 0, want)
                 if (n < 0) break
+                if (bodyOut != null) bodyOut.write(buf, 0, n)
                 total += n
             }
             val elapsed = (System.nanoTime() - started) / 1_000_000L
-            return RawResult(status, total, elapsed, location)
+            val body = bodyOut?.toByteArray()?.toString(StandardCharsets.UTF_8)
+            return RawResult(status, total, elapsed, location, body)
         } finally {
             runCatching { socket?.close() }
             if (socket !== raw) runCatching { raw?.close() }

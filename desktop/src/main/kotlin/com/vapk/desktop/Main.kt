@@ -1,6 +1,10 @@
 package com.vapk.desktop
 
+import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.RuleMode
+import com.vapk.core.net.SocksHttpClient
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
@@ -61,6 +65,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private lateinit var subLabel: JLabel
     private lateinit var nodeLabel: JLabel
     private lateinit var scoreLabel: JLabel
+    private lateinit var exitLabel: JLabel
     private lateinit var updateLabel: JLabel
     private lateinit var errorLabel: JLabel
     private lateinit var proxyHint: JLabel
@@ -89,6 +94,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private lateinit var setGfwUrl: JTextField
     private lateinit var setGeositeUrl: JTextField
     private lateinit var setGeoipUrl: JTextField
+    private lateinit var ruleUpdatedLabel: JLabel
     private lateinit var settingsMessage: JLabel
     private lateinit var advancedPanel: JPanel
     private lateinit var advancedToggle: JCheckBox
@@ -191,10 +197,11 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         subLabel = Ui.label("当前订阅：无", 15, Ui.TEXT)
         nodeLabel = Ui.label("当前节点：未选择", 15, Ui.TEXT)
         scoreLabel = Ui.label("综合等级：--   下载：--   延迟：--", 15, Ui.TEXT)
+        exitLabel = Ui.label("出口IP/地区：--", 15, Ui.TEXT)
         updateLabel = Ui.label("后台任务：空闲", 13, Ui.MUTED)
         errorLabel = Ui.label("", 13, Ui.DANGER)
         localProxyLabel = Ui.label("", 13, Ui.TEXT)
-        listOf(statusLabel, subLabel, nodeLabel, scoreLabel, updateLabel, errorLabel, localProxyLabel).forEach {
+        listOf(statusLabel, subLabel, nodeLabel, scoreLabel, exitLabel, updateLabel, errorLabel, localProxyLabel).forEach {
             it.alignmentX = Component.LEFT_ALIGNMENT
             statusCard.add(it)
         }
@@ -275,8 +282,24 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val refreshNodes = Ui.button("重新测速") {
             DesktopController.refreshActive()
         }.apply { preferredSize = Dimension(120, 40) }
+        val detectExit = Ui.button("检测出口IP/地区") {
+            val sub = DesktopStore.activeSubscription()
+            val nodes = sub?.let { DesktopStore.loadPool(it.id) }?.nodes.orEmpty()
+            if (nodes.isEmpty()) {
+                JOptionPane.showMessageDialog(this, "暂无节点")
+            } else {
+                val started = DesktopLocationServices.exitRegion.detectAsync(nodes, forceRefresh = true) {
+                    SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
+                }
+                JOptionPane.showMessageDialog(
+                    this,
+                    if (started) "后台检测节点出口IP/地区中..." else "检测已在进行或暂不可用",
+                )
+            }
+        }.apply { preferredSize = Dimension(170, 40) }
         row.add(autoButton)
         row.add(refreshNodes)
+        row.add(detectExit)
         root.add(row)
         root.add(Ui.label("点击任意节点会切换为手动锁定并立即生效。", 12, Ui.MUTED))
         root.add(Ui.spacer(8))
@@ -312,6 +335,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGfwUrl = Ui.field()
         setGeositeUrl = Ui.field()
         setGeoipUrl = Ui.field()
+        ruleUpdatedLabel = Ui.label("", 12, Ui.MUTED)
         advancedPanel.add(Ui.fieldBlock("SOCKS5 端口", setSocksPort, "本地 SOCKS5 监听端口，默认 12808。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("HTTP 代理端口", setHttpPort, "本地 HTTP 代理监听端口，默认 12809。"))
@@ -331,6 +355,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.fieldBlock("geosite 规则地址", setGeositeUrl, "用于识别国内/国外网站，默认即可。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("geoip 规则地址", setGeoipUrl, "用于识别 IP 归属地，默认即可。"))
+        advancedPanel.add(Ui.spacer(4))
+        advancedPanel.add(ruleUpdatedLabel)
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("更新分流规则") { DesktopController.updateRules() })
         root.add(advancedPanel)
@@ -382,6 +408,12 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGfwUrl.text = p.gfwlistUrl
         setGeositeUrl.text = p.geositeUrl
         setGeoipUrl.text = p.geoipUrl
+        val updated = DesktopStore.getRuleUpdatedAt()
+        ruleUpdatedLabel.text = if (updated > 0L) {
+            "分流规则更新时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(updated))}"
+        } else {
+            "分流规则更新时间：尚未更新（使用内置/安装包规则）"
+        }
         settingsMessage.text = ""
     }
 
@@ -401,9 +433,15 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             autoConnect = setAutoConnect.isSelected,
             autoSelect = setAutoSelect.isSelected,
             minimizeToTray = setMinimizeTray.isSelected,
-            refreshIntervalMinutes = intOr(setRefreshInterval, old.refreshIntervalMinutes).coerceIn(30, 1440),
-            testConcurrency = intOr(setConcurrency, old.testConcurrency).coerceIn(1, 3),
-            speedTestBytes = intOr(setSpeedBytes, old.speedTestBytes).coerceIn(20_000, 20_000_000),
+            refreshIntervalMinutes = PreferenceMigrations.clampRefreshInterval(
+                intOr(setRefreshInterval, old.refreshIntervalMinutes),
+            ),
+            testConcurrency = PreferenceMigrations.clampConcurrency(
+                intOr(setConcurrency, old.testConcurrency),
+            ),
+            speedTestBytes = PreferenceMigrations.clampSpeedTestBytes(
+                intOr(setSpeedBytes, old.speedTestBytes),
+            ),
             latencyTestUrl = setLatencyUrl.text.trim().ifBlank { old.latencyTestUrl },
             speedTestUrl = setSpeedUrl.text.trim().ifBlank { old.speedTestUrl },
             gfwlistUrl = setGfwUrl.text.trim().ifBlank { old.gfwlistUrl },
@@ -620,14 +658,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         if (nodes.isEmpty()) {
             nodesListPanel.add(Ui.hint("暂无节点，请先刷新订阅。"))
         } else {
+            val pendingGeoIps = LinkedHashSet<String>()
             val items = nodes.map { it to scoreByKey[it.uniqueKey()] }
-                .sortedWith(
-                    compareBy<Pair<com.vapk.core.model.ProxyNode, NodeScoreRecord?>> { if (it.second?.eligible == true) 0 else 1 }
-                        .thenByDescending { it.second?.score ?: -1.0 }
-                        .thenByDescending { it.second?.speedMbps ?: 0.0 }
-                        .thenBy { it.second?.latencyMs ?: Long.MAX_VALUE }
-                        .thenBy { it.first.name }
-                )
             items.forEach { (node, score) ->
                 val key = node.uniqueKey()
                 val speed = if (score != null) String.format(Locale.US, "%.1f Mbps", score.speedMbps) else "--"
@@ -635,9 +667,16 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                 val grade = if (score != null) "[${score.label}]" else "[未测]"
                 val mark = if (key == currentKey) "● " else "  "
                 val manual = if (!prefs.autoSelect && key == currentKey) " [手动]" else ""
+                val stableTag = if (score?.stable == true) " [稳定]" else ""
                 val reason = if (score != null && !score.eligible) "  (${score.reason})" else ""
-                val line1 = escapeHtml("$mark$manual$grade  $speed  $latency  ${node.name}$reason")
-                val line2 = escapeHtml("${node.server}:${node.port}")
+                val cachedRegion = DesktopLocationServices.ipLocation.cached(node.server)
+                if (cachedRegion == null) pendingGeoIps.add(node.server)
+                val region = cachedRegion ?: "查询中..."
+                val exitCached = DesktopLocationServices.exitRegion.cached(node)
+                val regionExit = exitCached?.label
+                    ?: if (DesktopLocationServices.exitRegion.isRunning()) "检测中..." else "未检测"
+                val line1 = escapeHtml("$mark$manual$stableTag$grade  $speed  $latency  ${node.name}$reason")
+                val line2 = escapeHtml("出口：$regionExit | 节点IP：$region · ${node.server}:${node.port}")
                 val b = Ui.button(
                     "<html><b>$line1</b><br><span style='font-size:9px;color:#AAB6C3;'>$line2</span></html>",
                     alignLeft = true,
@@ -645,12 +684,20 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                     DesktopController.selectNode(key)
                     reloadNodes()
                 }.apply {
-                    maximumSize = Dimension(Int.MAX_VALUE, 58)
-                    preferredSize = Dimension(0, 58)
+                    maximumSize = Dimension(Int.MAX_VALUE, 68)
+                    preferredSize = Dimension(0, 68)
                     font = Ui.font(13)
                 }
                 nodesListPanel.add(b)
                 nodesListPanel.add(Ui.spacer(4))
+            }
+            if (pendingGeoIps.isNotEmpty()) {
+                DesktopLocationServices.ipLocation.resolveAsync(pendingGeoIps) {
+                    SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
+                }
+            }
+            DesktopLocationServices.exitRegion.detectAsync(nodes, forceRefresh = false) {
+                SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
             }
         }
         nodesListPanel.revalidate()
@@ -687,6 +734,20 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val speed = if (state.activeSpeedMbps > 0) String.format(Locale.US, "%.1f Mbps", state.activeSpeedMbps) else "--"
         val latency = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
         scoreLabel.text = "综合等级：${state.activeLabel}   下载：$speed   延迟：$latency"
+        val activeSub = DesktopStore.activeSubscription()
+        val activePool = activeSub?.let { DesktopStore.loadPool(it.id) }
+        val activeNode = activePool?.nodes?.firstOrNull { it.uniqueKey() == state.activeNodeKey }
+        val exitCached = activeNode?.let { DesktopLocationServices.exitRegion.cached(it) }
+        exitLabel.text = when {
+            !state.running -> "出口IP/地区：--"
+            exitCached != null -> "出口IP/地区：${exitCached.label}"
+            else -> "出口IP/地区：检测中..."
+        }
+        if (state.running && activeSub != null && !activePool?.nodes.isNullOrEmpty()) {
+            DesktopLocationServices.exitRegion.detectAsync(activePool!!.nodes, forceRefresh = false) {
+                SwingUtilities.invokeLater { if (isDisplayable) renderState(DesktopRuntime.state()) }
+            }
+        }
         updateLabel.text = "后台任务：${state.updateStatus}"
         errorLabel.text = state.lastError?.let { "提示：$it" } ?: ""
         val prefs = DesktopStore.loadPrefs()

@@ -1,13 +1,17 @@
 package com.vapk.tv.data
 
 import android.content.Context
+import com.vapk.core.config.AppDefaults
+import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyGroup
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.RoutingRule
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.model.UserAgentMode
+import com.vapk.core.subscription.NodePoolMaintenance
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -18,52 +22,25 @@ data class AppPreferences(
     val autoConnect: Boolean = true,
     val autoSelect: Boolean = true,
     /** Full refresh/speed-test interval while connected (and stale threshold on reconnect/foreground). */
-    val refreshIntervalMinutes: Int = 60,
+    val refreshIntervalMinutes: Int = AppDefaults.REFRESH_INTERVAL_MINUTES,
     /** Sustained-probe concurrency (1..3). Quick screening is always fixed at 4-way parallel. */
-    val testConcurrency: Int = 3,
-    val speedTestBytes: Int = 1_048_576,
-    // edgetunnel Worker intercepts cp.cloudflare.com / speed.cloudflare.com with a synthetic 204.
-    // The Worker's local shortcut only understands plaintext HTTP; using HTTPS here makes Xray
-    // send a TLS ClientHello that the shortcut cannot parse, so every edgetunnel latency probe
-    // stalls until timeout. Plain HTTP works for both edgetunnel and normal proxies (JMS).
-    val latencyTestUrl: String = "http://cp.cloudflare.com/generate_204",
+    val testConcurrency: Int = AppDefaults.TEST_CONCURRENCY,
+    val speedTestBytes: Int = AppDefaults.SPEED_TEST_BYTES,
+    val latencyTestUrl: String = AppDefaults.LATENCY_TEST_URL,
     // Never use speed.cloudflare.com here: edgetunnel's local speed-test shortcut returns no body.
     // Small 65KB samples overestimate burst bandwidth and selected nodes that stalled video; use a
     // 1MB real file so the score reflects sustained throughput. (gstatic gallery/4.jpg failed on phone.)
-    val speedTestUrl: String = "https://proof.ovh.net/files/1Mb.dat",
+    val speedTestUrl: String = AppDefaults.SPEED_TEST_URL,
     // jsDelivr mirror avoids raw.githubusercontent.com timeouts observed on phone networks.
-    val gfwlistUrl: String = "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+    val gfwlistUrl: String = AppDefaults.GFWLIST_URL,
     // GitHub Releases redirect and raw.githubusercontent.com both timed out on phone tests;
     // jsDelivr serves the same release-branch dlc.dat quickly.
-    val geositeUrl: String = "https://cdn.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat",
+    val geositeUrl: String = AppDefaults.GEOSITE_URL,
 )
 
-data class StoredScore(
-    val nodeKey: String,
-    val nodeName: String,
-    val speedMbps: Double,
-    val latencyMs: Long,
-    val successRate: Double,
-    val score: Double,
-    val label: String,
-    val speedGrade: String,
-    val latencyGrade: String,
-    val eligible: Boolean,
-    val reason: String,
-    val timestamp: Long,
-    val stable: Boolean = false,
-)
+typealias StoredScore = NodeScoreRecord
 
 object AppRepository {
-    private const val LEGACY_LATENCY_TEST_URL_2 = "https://www.gstatic.com/generate_204"
-    private const val LEGACY_LATENCY_TEST_URL_3 = "https://cp.cloudflare.com/generate_204"
-    private const val LEGACY_SPEED_TEST_URL = "https://www.gstatic.com/webp/gallery/4.jpg"
-    private const val LEGACY_SPEED_TEST_BYTES = 257_056
-    private const val INTERIM_SPEED_TEST_URL = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
-    private const val INTERIM_SPEED_TEST_BYTES = 65_324
-    private const val LEGACY_GEOSITE_URL = "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat"
-    private const val LEGACY_GEOSITE_RAW_URL = "https://raw.githubusercontent.com/v2fly/domain-list-community/release/dlc.dat"
-    private const val LEGACY_GFWLIST_URL = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt"
     private const val PREFS = "vapk_prefs"
     private const val KEY_SUBS = "subscriptions"
     private const val KEY_ACTIVE_SUB = "active_subscription"
@@ -99,21 +76,14 @@ object AppRepository {
             val defaults = AppPreferences()
             val storedSpeedUrl = o.optString("speedTestUrl", defaults.speedTestUrl)
             val storedBytes = o.optInt("speedTestBytes", defaults.speedTestBytes)
-            // Migrate the old defaults that failed through edgetunnel on real phone tests.
-            val legacySpeed = storedSpeedUrl == LEGACY_SPEED_TEST_URL ||
-                storedSpeedUrl == INTERIM_SPEED_TEST_URL
-            val legacyBytes = storedBytes == LEGACY_SPEED_TEST_BYTES ||
-                storedBytes == INTERIM_SPEED_TEST_BYTES
-            val speedUrl = if (legacySpeed) defaults.speedTestUrl else storedSpeedUrl
-            val speedBytes = if (legacySpeed && legacyBytes) defaults.speedTestBytes else storedBytes
+            // Migrate old defaults that failed through edgetunnel on real phone tests.
+            val (speedUrl, speedBytes) = PreferenceMigrations.normalizeSpeedTest(storedSpeedUrl, storedBytes)
             val storedLatency = o.optString("latencyTestUrl", defaults.latencyTestUrl)
-            val latencyUrl = if (storedLatency == LEGACY_LATENCY_TEST_URL_2 || storedLatency == LEGACY_LATENCY_TEST_URL_3) {
-                defaults.latencyTestUrl
-            } else storedLatency
+            val latencyUrl = PreferenceMigrations.normalizeLatencyUrl(storedLatency)
             val storedGfw = o.optString("gfwlistUrl", defaults.gfwlistUrl)
-            val gfwlistUrl = if (storedGfw == LEGACY_GFWLIST_URL) defaults.gfwlistUrl else storedGfw
+            val gfwlistUrl = PreferenceMigrations.normalizeGfwlistUrl(storedGfw)
             val storedGeosite = o.optString("geositeUrl", defaults.geositeUrl)
-            val geositeUrl = if (storedGeosite == LEGACY_GEOSITE_URL || storedGeosite == LEGACY_GEOSITE_RAW_URL) defaults.geositeUrl else storedGeosite
+            val geositeUrl = PreferenceMigrations.normalizeGeositeUrl(storedGeosite)
             var storedInterval = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes)
             var storedConcurrency = o.optInt("testConcurrency", defaults.testConcurrency)
             var storedAutoStart = o.optBoolean("autoStart", defaults.autoStart)
@@ -139,9 +109,9 @@ object AppRepository {
                 autoStart = storedAutoStart,
                 autoConnect = o.optBoolean("autoConnect", true),
                 autoSelect = o.optBoolean("autoSelect", true),
-                refreshIntervalMinutes = storedInterval.coerceIn(30, 1440),
-                testConcurrency = storedConcurrency.coerceIn(1, 3),
-                speedTestBytes = speedBytes.coerceIn(20_000, 20_000_000),
+                refreshIntervalMinutes = PreferenceMigrations.clampRefreshInterval(storedInterval),
+                testConcurrency = PreferenceMigrations.clampConcurrency(storedConcurrency),
+                speedTestBytes = PreferenceMigrations.clampSpeedTestBytes(speedBytes),
                 latencyTestUrl = latencyUrl,
                 speedTestUrl = speedUrl,
                 gfwlistUrl = gfwlistUrl,
@@ -288,21 +258,15 @@ object AppRepository {
      * remains first in the next startup/fallback order.
      */
     @Synchronized
-    fun demoteNodes(subscriptionId: String, failedKeys: Set<String>, reason: String = "健康检查失败，已移出优选池") {
+    fun demoteNodes(subscriptionId: String, failedKeys: Set<String>, reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON) {
         if (failedKeys.isEmpty()) return
-        val now = System.currentTimeMillis()
         val scores = loadScores(subscriptionId)
-        if (scores.isNotEmpty()) {
-            saveScores(subscriptionId, scores.map { s ->
-                if (s.nodeKey in failedKeys) {
-                    s.copy(eligible = false, score = 0.0, stable = false, reason = reason, timestamp = now)
-                } else s
-            })
-        }
-        val pool = loadPool(subscriptionId) ?: return
-        val remaining = pool.nodes.filterNot { it.uniqueKey() in failedKeys }
-        if (remaining.isNotEmpty() && remaining.size != pool.nodes.size) {
-            savePool(subscriptionId, pool.copy(nodes = remaining))
+        val pool = loadPool(subscriptionId)
+        val result = NodePoolMaintenance.demoteNodes(pool, scores, failedKeys, System.currentTimeMillis(), reason)
+        if (scores.isNotEmpty()) saveScores(subscriptionId, result.scores)
+        val updatedPool = result.pool
+        if (pool != null && updatedPool != null && updatedPool.nodes.size != pool.nodes.size) {
+            savePool(subscriptionId, updatedPool)
         }
     }
 

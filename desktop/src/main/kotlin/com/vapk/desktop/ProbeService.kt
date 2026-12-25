@@ -29,6 +29,7 @@ class DesktopProbeSession(
     val portsByKey: Map<String, Int>
     private val configFile: File
     private val logFile: File
+    private val resultLogFile: File
 
     init {
         require(nodes.isNotEmpty()) { "没有可测试的节点" }
@@ -39,6 +40,8 @@ class DesktopProbeSession(
         configFile = File(DesktopStore.dataDir(), "probe-$id.json")
         logFile = File(DesktopStore.dataDir(), "probe-xray.log")
         logFile.writeText("")
+        resultLogFile = File(DesktopStore.dataDir(), "probe-results.log")
+        resultLogFile.appendText("--- probe session ${System.currentTimeMillis()} (${nodes.size} nodes) ---\n")
         process = try {
             XrayProcess.start(config.json, configFile, logFile)
         } catch (e: Throwable) {
@@ -60,14 +63,14 @@ class DesktopProbeSession(
         node = node,
         speedUrl = AppDefaults.QUICK_SPEED_URL,
         downloadBytes = AppDefaults.QUICK_SPEED_BYTES,
-        timeoutMs = 25_000,
+        timeoutMs = 30_000,
     )
 
     override fun probeSustained(node: ProxyNode): ProbeResult = probeWith(
         node = node,
         speedUrl = preferences.speedTestUrl,
         downloadBytes = preferences.speedTestBytes.toLong(),
-        timeoutMs = 35_000,
+        timeoutMs = 60_000,
     )
 
     private fun probeWith(
@@ -78,27 +81,51 @@ class DesktopProbeSession(
     ): ProbeResult {
         val port = portsByKey[node.uniqueKey()] ?: error("节点未在测速池中")
         val latencyMs = probeLatency(port)
+        var status = -1
+        var bytesRead = 0L
+        var totalMs = 0L
+        var error: String? = null
         val metrics = if (latencyMs < 0) {
+            error = "latency timeout"
             ProbeCalculator.fromProbeResults(-1, -1, false, 0)
         } else {
-            try {
-                val res = SocksHttpClient.request(
-                    socksPort = port,
-                    url = speedUrl,
-                    readBody = true,
-                    maxBodyBytes = downloadBytes,
-                    timeoutMs = timeoutMs,
-                )
-                if (res.status in 200..299 && res.bytesRead > 0) {
-                    ProbeCalculator.fromProbeResults(latencyMs, res.totalMs, true, res.bytesRead)
-                } else {
-                    ProbeCalculator.fromProbeResults(latencyMs, -1, false, 0)
+            var speedOk = false
+            for (attempt in 0..1) {
+                try {
+                    val res = SocksHttpClient.request(
+                        socksPort = port,
+                        url = speedUrl,
+                        readBody = true,
+                        maxBodyBytes = downloadBytes,
+                        timeoutMs = if (attempt == 0) timeoutMs else timeoutMs.coerceAtMost(15_000),
+                    )
+                    status = res.status
+                    bytesRead = res.bytesRead
+                    totalMs = res.totalMs
+                    if (res.status in 200..299 && res.bytesRead > 0) {
+                        speedOk = true
+                        error = null
+                        break
+                    }
+                    error = "speed status=$status bytes=$bytesRead"
+                } catch (t: Throwable) {
+                    status = -1
+                    bytesRead = 0
+                    totalMs = 0
+                    error = "${t.javaClass.simpleName}: ${t.message ?: ""}"
+                    // A true socket timeout will usually repeat; avoid doubling the wait.
+                    if (t is java.net.SocketTimeoutException) break
                 }
-            } catch (_: Throwable) {
+            }
+            if (speedOk) {
+                ProbeCalculator.fromProbeResults(latencyMs, totalMs, true, bytesRead)
+            } else {
                 ProbeCalculator.fromProbeResults(latencyMs, -1, false, 0)
             }
         }
-        return ProbeResult(node, metrics, ScoringEngine.score(metrics))
+        val score = ScoringEngine.score(metrics)
+        logProbeResult(node, latencyMs, status, bytesRead, totalMs, error, score.label, score.eligible, score.speedMbps)
+        return ProbeResult(node, metrics, score)
     }
 
     private fun probeLatency(port: Int): Long {
@@ -108,11 +135,33 @@ class DesktopProbeSession(
                 url = preferences.latencyTestUrl,
                 readBody = false,
                 maxBodyBytes = 0,
-                timeoutMs = 10_000,
+                timeoutMs = 15_000,
             )
             if (res.status in 200..399) res.totalMs else -1L
         } catch (_: Throwable) {
             -1L
+        }
+    }
+
+    private fun logProbeResult(
+        node: ProxyNode,
+        latencyMs: Long,
+        status: Int,
+        bytesRead: Long,
+        totalMs: Long,
+        error: String?,
+        label: String,
+        eligible: Boolean,
+        speedMbps: Double,
+    ) {
+        val line = "${System.currentTimeMillis()} node=${node.name} server=${node.server}:${node.port} " +
+            "latencyMs=$latencyMs status=$status bytes=$bytesRead totalMs=$totalMs " +
+            "label=$label eligible=$eligible speedMbps=${"%.2f".format(java.util.Locale.US, speedMbps)}" +
+            (error?.let { " error=$it" } ?: "") + "\n"
+        runCatching {
+            synchronized(DesktopProbeSession::class.java) {
+                resultLogFile.appendText(line)
+            }
         }
     }
 

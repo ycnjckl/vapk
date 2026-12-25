@@ -36,8 +36,8 @@ object SocksHttpClient {
         var current = URI(url)
         repeat(4) { hop ->
             val r = requestOnce(socksPort, current, readBody, maxBodyBytes, timeoutMs, captureBody)
-            if (!readBody && r.status in setOf(301, 302, 303, 307, 308)) {
-                val location = r.location ?: return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
+            val location = r.location
+            if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
                 current = current.resolve(location.replace(" ", "%20"))
                 if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
             } else {
@@ -76,6 +76,7 @@ object SocksHttpClient {
         try {
             raw = Socket()
             raw.soTimeout = timeoutMs
+            raw.tcpNoDelay = true
             raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs.coerceAtMost(5000))
             val out = BufferedOutputStream(raw.getOutputStream())
             val inp = BufferedInputStream(raw.getInputStream())

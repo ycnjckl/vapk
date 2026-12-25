@@ -881,12 +881,15 @@ object DesktopController {
             DesktopRuntime.setError("请先添加订阅")
             return
         }
+        if (!DesktopRuntime.state().running) pendingConnect = true
+        DesktopRuntime.update { it.copy(lastError = null) }
         refreshSubscription(sub.id, notifyIfRunning = true)
     }
 
     @Suppress("UNUSED_PARAMETER")
     fun refreshSubscription(subscriptionId: String, notifyIfRunning: Boolean = false): Boolean {
         if (!refreshQueued.compareAndSet(false, true)) return false
+        DesktopRuntime.update { it.copy(lastError = null) }
         refreshExecutor.execute {
             val profileId = DesktopStore.currentProfileId()
             val outcome = try {
@@ -901,10 +904,19 @@ object DesktopController {
             }
             DesktopRuntime.setUpdateState(false, outcomeMessage)
             if (outcome.error != null) {
-                DesktopRuntime.setError(outcomeMessage)
-                if (pendingConnect) pendingConnect = false
+                val wasWaiting = pendingConnect
+                pendingConnect = false
+                DesktopRuntime.update { state ->
+                    state.copy(
+                        lastError = outcomeMessage,
+                        statusText = if (!state.running &&
+                            (wasWaiting || state.statusText == "等待可用节点...")
+                        ) "未连接" else state.statusText,
+                    )
+                }
                 return@execute
             }
+            DesktopRuntime.update { it.copy(lastError = null) }
             val activeId = DesktopStore.getActiveSubscriptionId()
             if (activeId != null && activeId != subscriptionId) return@execute
             if (outcome.cancelled) {
@@ -953,6 +965,11 @@ object DesktopController {
                     // Refresh succeeded but current profile has no usable nodes; don't remain
                     // stuck with pendingConnect waiting indefinitely.
                     pendingConnect = false
+                    DesktopRuntime.update { state ->
+                        if (!state.running && state.statusText == "等待可用节点...") {
+                            state.copy(statusText = "未连接")
+                        } else state
+                    }
                 }
             }
         }

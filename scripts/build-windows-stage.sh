@@ -4,7 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE="${VAPK_WIN_STAGE:-$ROOT/build/win-stage}"
 JRE_CACHE="${VAPK_JRE_CACHE:-$ROOT/build/jre-cache}"
-JRE_URL="https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jre/hotspot/normal/eclipse"
+# Pin a GitHub Release asset instead of the Adoptium API endpoint: GitHub Actions
+# runners occasionally receive HTTP 403 from api.adoptium.net.
+JRE_URL="${VAPK_JRE_URL:-https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jre_x64_windows_hotspot_17.0.21.1_2.zip}"
 
 if [ ! -f "$ROOT/desktop/runtime/xray.exe" ] || [ ! -f "$ROOT/desktop/runtime/geosite.dat" ] || [ ! -f "$ROOT/desktop/runtime/geoip.dat" ]; then
   bash "$ROOT/scripts/fetch-xray-windows.sh"
@@ -27,7 +29,8 @@ cp "$ROOT/desktop/installer/Vapk.ico" "$STAGE/Vapk.ico"
 JRE_ZIP="$JRE_CACHE/temurin-17-jre-windows-x64.zip"
 if [ ! -s "$JRE_ZIP" ]; then
   echo "Downloading Temurin 17 JRE for Windows x64..."
-  curl -fL --retry 4 --retry-delay 2 --connect-timeout 20 -o "$JRE_ZIP.part" "$JRE_URL"
+  curl -fL --retry 4 --retry-all-errors --retry-delay 2 --connect-timeout 20 \
+    -H "User-Agent: Vapk-Build" -o "$JRE_ZIP.part" "$JRE_URL"
   mv "$JRE_ZIP.part" "$JRE_ZIP"
 fi
 

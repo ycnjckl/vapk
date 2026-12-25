@@ -13,8 +13,15 @@ captures/
 # Reference / temporary assets
 /ref/
 /tmp/
+/dist/
+
+# Local agent / code intelligence state
+.codegraph/
+.workbuddy/
+
 # OS
 .DS_Store
+Thumbs.db
 
 # Local prebuilt native dependency (download via scripts/fetch-libv2ray.sh)
 /app/libs/*.aar

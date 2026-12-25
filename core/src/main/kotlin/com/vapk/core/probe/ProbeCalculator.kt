@@ -40,4 +40,37 @@ object ProbeCalculator {
             failures = 0,
         )
     }
+
+    /**
+     * Builds metrics from a measured body-transfer duration (connect/SOCKS/TLS/TTFB already
+     * excluded), avoiding noisy subtraction of a separately measured latency request.
+     */
+    fun fromTransferResult(
+        latencyMs: Long,
+        downloadDurationMs: Long,
+        downloadSuccess: Boolean,
+        downloadBytes: Long,
+    ): NodeTestMetrics {
+        if (latencyMs < 0) {
+            return NodeTestMetrics(0, 0, 0, 0, successes = 0, failures = 1)
+        }
+        if (!downloadSuccess || downloadDurationMs <= 0 || downloadBytes <= 0) {
+            return NodeTestMetrics(
+                handshakeMs = latencyMs,
+                ttfbMs = latencyMs,
+                downloadBytes = 0,
+                downloadDurationMs = 0,
+                successes = 1,
+                failures = 1,
+            )
+        }
+        return NodeTestMetrics(
+            handshakeMs = latencyMs,
+            ttfbMs = latencyMs,
+            downloadBytes = downloadBytes,
+            downloadDurationMs = downloadDurationMs,
+            successes = 2,
+            failures = 0,
+        )
+    }
 }

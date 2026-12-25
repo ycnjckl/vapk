@@ -583,6 +583,27 @@ class RefreshEngineTest {
     }
 
     @Test
+    fun slowButReachableNodesAreKeptAsLowSpeedFallback() {
+        val store = FakeStore(config()).apply { currentProfile = profileB }
+        val runtime = FakeRuntime()
+        // 1 Mbps sustained (below the strict 2 Mbps eligibility threshold), 100 ms latency.
+        val engine = engine(store, runtime) { node, _ -> probe(node, 1.0) }
+
+        val outcome = engine.refresh("s1", RefreshPreferences(autoSelect = true), profileB)
+
+        assertFalse(outcome.cancelled)
+        assertEquals(2, outcome.eligible)
+        assertTrue(outcome.message.contains("低速可达"))
+        val savedPool = store.pools["s1" to profileB]!!
+        assertEquals(2, savedPool.nodes.size)
+        val savedScores = store.scores["s1" to profileB]!!
+        assertEquals(2, savedScores.size)
+        assertTrue(savedScores.all { it.eligible && it.reason.contains("低速可达") })
+        assertEquals(savedPool.nodes.first().uniqueKey(), store.manualKey)
+        assertTrue(runtime.earlyKeys.isNotEmpty())
+    }
+
+    @Test
     fun seedWithoutScoresStillContributesCandidatesForProbing() {
         val store = FakeStore(config()).apply {
             currentProfile = profileB

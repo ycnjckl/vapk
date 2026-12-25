@@ -16,6 +16,8 @@ data class HttpProbeResult(
     val bytesRead: Long,
     val totalMs: Long,
     val body: String? = null,
+    /** Time spent reading the response body only (excludes connect/SOCKS/TLS/TTFB). */
+    val bodyDurationMs: Long = 0L,
 )
 
 /**
@@ -39,9 +41,9 @@ object SocksHttpClient {
             val location = r.location
             if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
                 current = current.resolve(location.replace(" ", "%20"))
-                if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
+                if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs)
             } else {
-                return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body)
+                return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs)
             }
         }
         throw IOException("too many redirects")
@@ -53,6 +55,7 @@ object SocksHttpClient {
         val totalMs: Long,
         val location: String?,
         val body: String? = null,
+        val bodyDurationMs: Long = 0L,
     )
 
     private fun requestOnce(
@@ -164,6 +167,7 @@ object SocksHttpClient {
                 else -> Long.MAX_VALUE
             }
             val bodyOut = if (captureBody) ByteArrayOutputStream() else null
+            val bodyStarted = System.nanoTime()
             val buf = ByteArray(16 * 1024)
             var total = 0L
             while (total < limit) {
@@ -173,9 +177,11 @@ object SocksHttpClient {
                 if (bodyOut != null) bodyOut.write(buf, 0, n)
                 total += n
             }
-            val elapsed = (System.nanoTime() - started) / 1_000_000L
+            val ended = System.nanoTime()
+            val elapsed = (ended - started) / 1_000_000L
+            val bodyMs = if (total > 0L) ((ended - bodyStarted) / 1_000_000L).coerceAtLeast(1L) else 0L
             val body = bodyOut?.toByteArray()?.toString(StandardCharsets.UTF_8)
-            return RawResult(status, total, elapsed, location, body)
+            return RawResult(status, total, elapsed, location, body, bodyMs)
         } finally {
             runCatching { socket?.close() }
             if (socket !== raw) runCatching { raw?.close() }

@@ -84,12 +84,14 @@ class DesktopProbeSession(
         var status = -1
         var bytesRead = 0L
         var totalMs = 0L
+        var bodyMs = 0L
         var error: String? = null
         val metrics = if (latencyMs < 0) {
             error = "latency timeout"
             ProbeCalculator.fromProbeResults(-1, -1, false, 0)
         } else {
             var speedOk = false
+            var measuredBodyMs = 0L
             for (attempt in 0..1) {
                 try {
                     val res = SocksHttpClient.request(
@@ -102,29 +104,32 @@ class DesktopProbeSession(
                     status = res.status
                     bytesRead = res.bytesRead
                     totalMs = res.totalMs
-                    if (res.status in 200..299 && res.bytesRead > 0) {
+                    bodyMs = res.bodyDurationMs
+                    if (res.status in 200..299 && res.bytesRead > 0 && res.bodyDurationMs > 0) {
+                        measuredBodyMs = res.bodyDurationMs
                         speedOk = true
                         error = null
                         break
                     }
-                    error = "speed status=$status bytes=$bytesRead"
+                    error = "speed status=$status bytes=$bytesRead bodyMs=$bodyMs"
                 } catch (t: Throwable) {
                     status = -1
                     bytesRead = 0
                     totalMs = 0
+                    bodyMs = 0
                     error = "${t.javaClass.simpleName}: ${t.message ?: ""}"
                     // A true socket timeout will usually repeat; avoid doubling the wait.
                     if (t is java.net.SocketTimeoutException) break
                 }
             }
             if (speedOk) {
-                ProbeCalculator.fromProbeResults(latencyMs, totalMs, true, bytesRead)
+                ProbeCalculator.fromTransferResult(latencyMs, measuredBodyMs, true, bytesRead)
             } else {
                 ProbeCalculator.fromProbeResults(latencyMs, -1, false, 0)
             }
         }
         val score = ScoringEngine.score(metrics)
-        logProbeResult(node, latencyMs, status, bytesRead, totalMs, error, score.label, score.eligible, score.speedMbps)
+        logProbeResult(node, latencyMs, status, bytesRead, totalMs, bodyMs, error, score.label, score.eligible, score.speedMbps)
         return ProbeResult(node, metrics, score)
     }
 
@@ -149,13 +154,14 @@ class DesktopProbeSession(
         status: Int,
         bytesRead: Long,
         totalMs: Long,
+        bodyMs: Long,
         error: String?,
         label: String,
         eligible: Boolean,
         speedMbps: Double,
     ) {
         val line = "${System.currentTimeMillis()} node=${node.name} server=${node.server}:${node.port} " +
-            "latencyMs=$latencyMs status=$status bytes=$bytesRead totalMs=$totalMs " +
+            "latencyMs=$latencyMs status=$status bytes=$bytesRead totalMs=$totalMs bodyMs=$bodyMs " +
             "label=$label eligible=$eligible speedMbps=${"%.2f".format(java.util.Locale.US, speedMbps)}" +
             (error?.let { " error=$it" } ?: "") + "\n"
         runCatching {

@@ -407,7 +407,9 @@ class RefreshEngine(
                         if (r != null) {
                             quickResults.add(r)
                             resultByKey[r.node.uniqueKey()] = r
-                            if (bootstrapFastPath && !earlyPublished && r.score.eligible) {
+                            if (bootstrapFastPath && !earlyPublished &&
+                                (r.score.eligible || isReachableProbe(r))
+                            ) {
                                 val publishedKey = synchronized(commitLock) {
                                     ensureCurrent(profileId)
                                     snapshotDirty = true
@@ -557,7 +559,24 @@ class RefreshEngine(
                         .thenBy { it.score.latencyMs }
                 )
                 val eligibleResults = sortedResults.filter { it.score.eligible }
-                if (eligibleResults.isEmpty()) {
+                // On slow networks every reachable node can fall below the strict speed C
+                // threshold (2 Mbps). Keep the fastest verified downloads as a low-speed
+                // fallback instead of reporting "no usable nodes" and refusing to connect.
+                val fallbackResults = if (eligibleResults.isEmpty()) {
+                    sortedResults.filter(::isReachableProbe).map { r ->
+                        r.copy(
+                            score = r.score.copy(
+                                eligible = true,
+                                reason = "低速可达兜底（原：${r.score.reason}）",
+                            ),
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+                val fallbackUsed = eligibleResults.isEmpty() && fallbackResults.isNotEmpty()
+                val usableResults = if (eligibleResults.isNotEmpty()) eligibleResults else fallbackResults
+                if (usableResults.isEmpty()) {
                     restorePublishedSnapshot()
                     ensureCurrent(profileId)
                     val manualKey = store.getManualNodeKey(subscriptionId)
@@ -611,16 +630,20 @@ class RefreshEngine(
                     )
                 }
 
+                val usableByKey = usableResults.associateBy { it.node.uniqueKey() }
                 val curated = NodePoolCurator.curate(
                     pool = pool,
-                    rankedEligibleKeys = eligibleResults.map { it.node.uniqueKey() },
+                    rankedEligibleKeys = usableResults.map { it.node.uniqueKey() },
                     pinnedEligibleKeys = setOfNotNull(runtimeActiveKey, initialSelectedKey),
                 )
                 val finalPool = curated.pool
                 val finalKeys = finalPool.nodes.map { it.uniqueKey() }.toSet()
                 val now = clock()
                 val stored = sortedResults
-                    .map { r -> toScoreRecord(r, stabilityResults[r.node.uniqueKey()]?.stable == true, now) }
+                    .map { r ->
+                        val adjusted = usableByKey[r.node.uniqueKey()] ?: r
+                        toScoreRecord(adjusted, stabilityResults[r.node.uniqueKey()]?.stable == true, now)
+                    }
                     .filter { it.nodeKey in finalKeys }
                 ensureCurrent(profileId)
                 synchronized(commitLock) {
@@ -642,7 +665,7 @@ class RefreshEngine(
                 }
 
                 // Curated pool is ordered by score; in auto mode active node must be rank #1.
-                val bestOverall = eligibleResults.firstOrNull()
+                val bestOverall = usableResults.firstOrNull()
                 var best = bestOverall
                 var selectedKey = initialSelectedKey
                 var switchedMessage = ""
@@ -658,7 +681,7 @@ class RefreshEngine(
                     }
                 } else if (!autoSelect && latestManualKey != null && latestManualKey in finalKeys) {
                     selectedKey = latestManualKey
-                    best = eligibleResults.firstOrNull { it.node.uniqueKey() == selectedKey } ?: bestOverall
+                    best = usableResults.firstOrNull { it.node.uniqueKey() == selectedKey } ?: bestOverall
                 } else if (!autoSelect && latestManualKey == null && bestOverall != null) {
                     selectedKey = bestOverall.node.uniqueKey()
                     best = bestOverall
@@ -700,13 +723,16 @@ class RefreshEngine(
 
                 val bestName = best?.node?.name ?: selectedStored?.nodeName
                 val bestLabel = best?.score?.label ?: selectedStored?.label
+                val fallbackNote = if (fallbackUsed) {
+                    "（网络较慢，按低速可达节点兜底 ${fallbackResults.size} 个）"
+                } else ""
                 return RefreshOutcome(
                     subscriptionId = subscriptionId,
                     profileId = profileId,
                     nodeCount = finalPool.nodes.size,
                     duplicatesRemoved = fetchedPool.duplicatesRemoved,
                     tested = sortedResults.size,
-                    eligible = eligibleResults.size,
+                    eligible = usableResults.size,
                     bestNodeKey = selectedKey ?: best?.node?.uniqueKey(),
                     bestNodeName = bestName,
                     bestLabel = bestLabel,
@@ -714,7 +740,7 @@ class RefreshEngine(
                     bestLatencyMs = best?.score?.latencyMs ?: selectedStored?.latencyMs ?: -1,
                     message = "刷新完成：${fetchedPool.nodes.size} 个新节点（去重 ${fetchedPool.duplicatesRemoved}）" +
                         (if (retainedCount > 0) " + 复测 $retainedCount 个历史优选" else "") +
-                        "，可用 ${eligibleResults.size}；保留最优 ${finalPool.nodes.size} 个（逐出 ${curated.droppedCount} 个）；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage",
+                        "，可用 ${usableResults.size}$fallbackNote；保留最优 ${finalPool.nodes.size} 个（逐出 ${curated.droppedCount} 个）；最佳 ${bestName ?: "-"} ${bestLabel ?: ""}$switchedMessage",
                 )
             }
         } catch (t: Throwable) {
@@ -751,6 +777,15 @@ class RefreshEngine(
         } else {
             locked ?: chosenKey
         }
+    }
+
+    private fun isReachableProbe(r: ProbeResult): Boolean {
+        val metrics = r.metrics
+        return metrics.downloadBytes > 0L &&
+            metrics.downloadDurationMs > 0L &&
+            metrics.speedMbps > 0.0 &&
+            metrics.latencyMs in 1..5000 &&
+            metrics.successRate >= 0.8
     }
 
     private fun toScoreRecord(r: ProbeResult, stable: Boolean, timestamp: Long): NodeScoreRecord = NodeScoreRecord(

@@ -45,6 +45,20 @@ class ProbeCalculatorTest {
     }
 
     @Test
+    fun transferResultUsesMeasuredBodyDurationWithoutLatencySubtraction() {
+        // 125000 bytes in 500 ms = 2 Mbps? 125000*8/0.5s = 2,000,000 bps = 2 Mbps.
+        val metrics = ProbeCalculator.fromTransferResult(
+            latencyMs = 1500,
+            downloadDurationMs = 500,
+            downloadSuccess = true,
+            downloadBytes = 125_000,
+        )
+        assertEquals(1500, metrics.latencyMs)
+        assertEquals(500, metrics.downloadDurationMs)
+        assertEquals(2.0, metrics.speedMbps, 0.001)
+    }
+
+    @Test
     fun latencyFailureShortCircuitsSpeedProbe() {
         val metrics = ProbeCalculator.fromProbeResults(-1, -1, false, 2_000_000)
         assertEquals(0, metrics.successes)

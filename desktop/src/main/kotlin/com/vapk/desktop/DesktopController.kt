@@ -324,6 +324,9 @@ object DesktopController {
                 stopCore()
                 activeProfileId = null
                 activePoolProfileId = null
+                if (refreshQueued.get() || DesktopRuntime.state().updateRunning) {
+                    pendingConnect = true
+                }
                 DesktopRuntime.update {
                     it.copy(running = false, statusText = "连接失败", lastError = msg, connecting = false)
                 }
@@ -460,6 +463,20 @@ object DesktopController {
         }
         activeProfileId = null
         activePoolProfileId = null
+        if (refreshQueued.get() || DesktopRuntime.state().updateRunning) {
+            // An early-publish connect attempt failed while probing is still running: wait for
+            // the final curated pool and retry automatically.
+            pendingConnect = true
+            DesktopRuntime.update {
+                it.copy(
+                    running = false,
+                    statusText = "等待可用节点...",
+                    lastError = lastError,
+                    connecting = false,
+                )
+            }
+            return
+        }
         DesktopRuntime.update {
             it.copy(
                 running = false,

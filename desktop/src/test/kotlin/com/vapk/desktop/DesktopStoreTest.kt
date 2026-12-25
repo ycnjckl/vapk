@@ -262,6 +262,27 @@ class DesktopStoreTest {
     }
 
     @Test
+    fun largeProviderRuleSetRoundTrips() {
+        val bigRules = List(12_380) { RoutingRule.parse("DOMAIN-SUFFIX,example$it.com,PROXY")!! }
+        val pool = CandidatePool(
+            nodes = listOf(node("a.example.com")),
+            groups = listOf(ProxyGroup(name = "G", type = "select", proxies = listOf("a.example.com"))),
+            rules = bigRules,
+        )
+        DesktopStore.saveProfilePool(sub, pidA, pool)
+        val loaded = DesktopStore.loadProfilePool(sub, pidA)
+        assertNotNull(loaded)
+        assertEquals(1, loaded!!.nodes.size)
+        assertEquals(12_380, loaded.rules.size)
+        DesktopStore.saveNodeCatalog(sub, com.vapk.core.subscription.NodeCatalogSnapshot(
+            nodes = pool.nodes,
+            groups = pool.groups,
+            rules = pool.rules,
+        ))
+        assertEquals(12_380, DesktopStore.loadNodeCatalog(sub).rules.size)
+    }
+
+    @Test
     fun demoteOnlyAffectsRequestedProfile() {
         val nodeA = node("a.example.com")
         val nodeB = node("b.example.com")

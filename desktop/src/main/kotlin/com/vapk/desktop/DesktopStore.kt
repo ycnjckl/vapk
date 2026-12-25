@@ -48,7 +48,7 @@ data class DesktopPrefs(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.22"
+    const val APP_VERSION = "1.0.23"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -476,7 +476,7 @@ object DesktopStore {
                 val version = inp.readInt()
                 if (version != 1) return@use null
                 val nodes = ArrayList<ProxyNode>()
-                repeat(readBoundedCount(inp, 5000)) {
+                repeat(readBoundedCount(inp, 10_000)) {
                     val name = inp.readUTF()
                     val type = inp.readUTF()
                     val server = inp.readUTF()
@@ -490,14 +490,14 @@ object DesktopStore {
                     val network = readNullable(inp)
                     val wsPath = readNullable(inp)
                     val headers = LinkedHashMap<String, String>()
-                    repeat(readBoundedCount(inp, 128)) { headers[inp.readUTF()] = inp.readUTF() }
+                    repeat(readBoundedCount(inp, 256)) { headers[inp.readUTF()] = inp.readUTF() }
                     val flow = readNullable(inp)
                     val realityPublicKey = readNullable(inp)
                     val realityShortId = readNullable(inp)
                     val clientFingerprint = readNullable(inp)
                     val udp = inp.readBoolean()
                     val raw = LinkedHashMap<String, Any?>()
-                    repeat(readBoundedCount(inp, 256)) { raw[inp.readUTF()] = readNullable(inp) }
+                    repeat(readBoundedCount(inp, 4096)) { raw[inp.readUTF()] = readNullable(inp) }
                     nodes.add(ProxyNode(
                         name = name, type = type, server = server, port = port,
                         uuid = uuid, password = password, cipher = cipher, tls = tls,
@@ -509,20 +509,21 @@ object DesktopStore {
                     ))
                 }
                 val groups = ArrayList<ProxyGroup>()
-                repeat(readBoundedCount(inp, 500)) {
+                repeat(readBoundedCount(inp, 2_000)) {
                     val name = inp.readUTF()
                     val type = inp.readUTF()
-                    val proxies = List(readBoundedCount(inp, 2000)) { inp.readUTF() }
-                    val use = List(readBoundedCount(inp, 2000)) { inp.readUTF() }
+                    val proxies = List(readBoundedCount(inp, 10_000)) { inp.readUTF() }
+                    val use = List(readBoundedCount(inp, 10_000)) { inp.readUTF() }
                     val url = readNullable(inp)
                     val interval = if (inp.readBoolean()) inp.readInt() else null
                     val tolerance = if (inp.readBoolean()) inp.readInt() else null
                     groups.add(ProxyGroup(name, type, proxies, use, url, interval, tolerance))
                 }
                 val rules = ArrayList<RoutingRule>()
-                repeat(readBoundedCount(inp, 10000)) { RoutingRule.parse(inp.readUTF())?.let { r -> rules.add(r) } }
+                // Large provider rule sets (10k+ rules) are valid; still guard against absurd counts.
+                repeat(readBoundedCount(inp, 250_000)) { RoutingRule.parse(inp.readUTF())?.let { r -> rules.add(r) } }
                 val duplicates = inp.readInt()
-                val warnings = List(readBoundedCount(inp, 2000)) { inp.readUTF() }
+                val warnings = List(readBoundedCount(inp, 10_000)) { inp.readUTF() }
                 CandidatePool(nodes, groups, rules, duplicates, warnings)
             }
         }.getOrNull()
@@ -564,7 +565,7 @@ object DesktopStore {
                     if (inp.readInt() != 0x56534B31) return@use emptyList()
                     if (inp.readInt() != 1) return@use emptyList()
                 }
-                List(readBoundedCount(inp, 20000)) {
+                List(readBoundedCount(inp, 200_000)) {
                     NodeScoreRecord(
                         nodeKey = inp.readUTF(),
                         nodeName = inp.readUTF(),

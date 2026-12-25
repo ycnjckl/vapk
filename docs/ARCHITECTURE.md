@@ -1,6 +1,6 @@
 # Vapk 架构说明
 
-版本：0.2（2026-12-25 更新：core 共享刷新引擎与平台适配层）
+版本：0.3（2026-12-25 更新：多网络画像与节点目录、profile 显式提交守卫）
 
 ## 1. 模块划分
 
@@ -8,12 +8,13 @@
 core (纯 Kotlin/JVM，Android / Windows 共用)
   model/        ProxyNode, ProxyGroup, RoutingRule, SubscriptionConfig, NodeScoreRecord, 评分模型
   parser/       ClashYamlParser
-  subscription/ 订阅拉取、多次刷新、合并去重、历史优选、节点池裁剪、限额保护、失败节点降级
+  subscription/ 订阅拉取、多次刷新、合并去重、历史优选、节点池裁剪、限额保护、失败节点降级、NodeCatalog
+  profile/      网络画像 id 哈希、ProfileRetention（每订阅最多 12 个 profile LRU）
   scoring/      下载速度优先评分、等级、迟滞切换、稳定性评估
   rules/        gfwlist 解析、Clash 规则到 Xray 路由转换、规则资源下载校验
   config/       Xray JSON 配置生成（TUN / SOCKS / 出站 / 路由 / API / balancer）、共享默认值与迁移
   probe/        探针结果模型与探针计算
-  refresh/      RefreshEngine + 平台适配接口（存储/运行时/探针会话）
+  refresh/      RefreshEngine + 平台适配接口（显式 profileId 的存储/运行时/探针会话）
   net/          SOCKS HTTP 客户端、节点 IP 归属地服务、出口地区检测服务
   startup/      冷启动节点规划
 
@@ -41,6 +42,8 @@ desktop (Windows)
 - 订阅刷新/测速/稳定性/裁剪/选点/热切换统一由 `core/refresh/RefreshEngine.kt` 编排，平台不再各自维护 `doRefresh`。
 - 规则下载校验统一由 `core/rules/RuleAssetUpdater.kt` 处理。
 - 失败节点降级统一由 `core/subscription/NodePoolMaintenance.kt` 处理。
+- 网络画像 ID 生成、subnet 掩码与 profile 保留策略统一由 `core/profile/` 提供；Android/Desktop 只做平台指纹采集与存储适配。
+- 节点长期目录合并（fresh-first、groups/rules 保留、pinned 节点容量保护）统一由 `core/subscription/NodeCatalog.kt` 处理。
 
 ## 2. Xray 接入
 
@@ -69,11 +72,21 @@ desktop (Windows)
   - 当前节点失效时按持久化优选池顺序回退，成功后用 `NodePoolMaintenance` 移除失败节点。
 - 详细规范见 `docs/TV_STARTUP_AND_STABILITY.md` 与 `docs/WINDOWS_CORE_ALIGNMENT_PLAN.md`。
 
+## 2.6 多网络画像与节点目录
+
+- 每个订阅维护长期 `NodeCatalog`（节点元数据 + 最近 groups/rules，默认容量 400，fresh-first 并保护 manual/active/lastGood）和每个网络画像独立的 `pool/scores/lastUpdate`；
+- 指纹只本地计算哈希，不上传网络信息；Android 使用 transport + 接口 + IPv4/IPv6 子网 + 网关（过滤 VPN/tun/ppp/wg，不使用 DNS），Windows 使用接口 + MAC + 子网 + 默认网关（过滤虚拟/回环/VPN，支持 `VAPK_NETWORK_PROFILE` 测试覆盖）；
+- 新 profile 无自有缓存时从最近更新的其他 profile / legacy 快照 seed（可带 scores），都无则允许 catalog-only 候选；空池标记视为已尝试，不再无限复用 seed；
+- `RefreshEngine.refresh(subscriptionId, preferences, profileId)` 的所有 profile 写接口显式绑定 `profileId`，提交前通过 `RefreshStore.currentProfileId()` 校验当前 profile 并在提交锁内串行化；profile 中途切换会取消本轮并回滚 early publish；
+- 失败节点只在当前 profile 内 `demoteNodes` 并保留 `NodeCatalog`，不影响其他 profile；
+- 每订阅最多 12 个 profile（LRU + 当前 profile 保护）；删除订阅精确清理 profiles 目录、legacy 文件与对应 prefs/state 键；
+- 刷新组数节流与日测速预算仍按订阅全局计算；限额组数使用订阅 `lastUpdatedAt`，不因新 profile 重置。
+
 ## 3. 后台更新与切换
 
-1. 用户在连接期间触发刷新 / 定时刷新 / 健康检查失败回退；
-2. `RefreshEngine` 并发执行订阅刷新组（默认每轮 1 组，可配置）并合并去重；
-3. 合并历史优选节点后执行：
+1. 用户在连接期间触发刷新 / 定时刷新 / 健康检查失败回退；刷新开始时捕获当前网络 profileId；
+2. `RefreshEngine` 并发执行订阅刷新组（默认每轮 1 组，可配置）并合并去重，fresh 节点合并进订阅级 `NodeCatalog`（探测失败/取消不移除目录）；
+3. 合并当前 profile 历史优选（或新 profile 的 seed/catalog 候选）后执行：
    - 阶段 A：全部节点延迟 + 65KB 快速下载（4 路并行）；
    - 阶段 B：Top 候选持续下载测速（1–3 路，默认 3）；
    - 阶段 C：当前节点和 Top 3 候选稳定性复测（最多 2 路）；

@@ -11,7 +11,13 @@ import com.vapk.core.model.RoutingRule
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.model.UserAgentMode
+import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileMeta
+import com.vapk.core.profile.ProfileRetention
+import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.subscription.NodeCatalogSnapshot
 import com.vapk.core.subscription.NodePoolMaintenance
+import com.vapk.tv.net.NetworkProfileResolver
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -192,22 +198,38 @@ object AppRepository {
     @Synchronized
     fun deleteSubscription(id: String) {
         saveSubscriptions(loadSubscriptions().filterNot { it.id == id })
-        prefs.edit()
+        val editor = prefs.edit()
             .remove(KEY_POOL_PREFIX + id)
             .remove(KEY_SCORES_PREFIX + id)
             .remove(KEY_MANUAL_NODE_PREFIX + id)
             .remove(KEY_LAST_UPDATE_PREFIX + id)
             .remove(KEY_LAST_GOOD_PREFIX + id)
-            .apply()
-        File(appContext.filesDir, "pool_$id.json").delete()
+            .remove("test_date_$id")
+            .remove("test_bytes_$id")
+        // Remove only exact per-profile keys for this subscription (suffix must be a valid
+        // 16-hex profile id); never use a broad prefix match that could hit other subscriptions.
+        val scoresPrefix = "$KEY_SCORES_PREFIX${id}_"
+        val lastUpdatePrefix = "$KEY_LAST_UPDATE_PREFIX${id}_"
+        prefs.all.keys.forEach { key ->
+            if (key.startsWith(scoresPrefix) && NetworkProfile.isValidId(key.removePrefix(scoresPrefix))) {
+                editor.remove(key)
+            } else if (key.startsWith(lastUpdatePrefix) && NetworkProfile.isValidId(key.removePrefix(lastUpdatePrefix))) {
+                editor.remove(key)
+            }
+        }
+        editor.apply()
+        runCatching { profileDir(id).deleteRecursively() }
+        poolFile(id).delete()
         if (getActiveSubscriptionId() == id) setActiveSubscriptionId(loadSubscriptions().firstOrNull { it.enabled }?.id ?: loadSubscriptions().firstOrNull()?.id)
     }
 
     @Synchronized
     fun loadSubscriptionById(id: String): SubscriptionConfig? = loadSubscriptions().firstOrNull { it.id == id }
 
+    @Synchronized
     fun getActiveSubscriptionId(): String? = prefs.getString(KEY_ACTIVE_SUB, null)
 
+    @Synchronized
     fun setActiveSubscriptionId(id: String?) {
         prefs.edit().apply {
             if (id == null) remove(KEY_ACTIVE_SUB) else putString(KEY_ACTIVE_SUB, id)
@@ -222,57 +244,266 @@ object AppRepository {
         return list.firstOrNull { it.id == id } ?: list.firstOrNull()
     }
 
+    private fun profilesRoot(): File = File(appContext.filesDir, "profiles")
+
+    private fun profileDir(subscriptionId: String): File = File(profilesRoot(), subscriptionId)
+
+    private fun profilePoolFile(subscriptionId: String, profileId: String): File =
+        File(profileDir(subscriptionId), "pool_$profileId.json")
+
+    private fun catalogFile(subscriptionId: String): File =
+        File(profileDir(subscriptionId), "catalog.json")
+
     private fun poolFile(subscriptionId: String): File = File(appContext.filesDir, "pool_$subscriptionId.json")
 
-    @Synchronized
-    fun loadPool(subscriptionId: String): CandidatePool? {
-        val file = poolFile(subscriptionId)
-        val raw = when {
-            file.exists() -> runCatching { file.readText() }.getOrNull()
-            else -> prefs.getString(KEY_POOL_PREFIX + subscriptionId, null)
-        } ?: return null
-        return try {
-            decodePool(JSONObject(raw))
-        } catch (_: Exception) {
-            null
-        }
-    }
+    private fun normalizedProfileId(profileId: String): String =
+        if (NetworkProfile.isValidId(profileId)) profileId else NetworkProfile.DEFAULT_PROFILE_ID
 
-    @Synchronized
-    fun savePool(subscriptionId: String, pool: CandidatePool) {
-        val text = encodePool(pool).toString()
-        val target = poolFile(subscriptionId)
+    private fun profileScoresKey(subscriptionId: String, profileId: String): String =
+        "$KEY_SCORES_PREFIX${subscriptionId}_$profileId"
+
+    private fun profileLastUpdateKey(subscriptionId: String, profileId: String): String =
+        "$KEY_LAST_UPDATE_PREFIX${subscriptionId}_$profileId"
+
+    private fun writeTextAtomic(target: File, text: String) {
+        target.parentFile?.mkdirs()
         val temp = File(target.parentFile, "${target.name}.tmp")
         temp.writeText(text)
         if (!temp.renameTo(target)) {
             temp.copyTo(target, overwrite = true)
             temp.delete()
         }
-        // Remove legacy oversized SharedPreferences value if present.
-        prefs.edit().remove(KEY_POOL_PREFIX + subscriptionId).apply()
+    }
+
+    fun currentProfileId(): String = NetworkProfileResolver.currentProfileId(appContext)
+
+    @Synchronized
+    fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? {
+        val id = normalizedProfileId(profileId)
+        val file = profilePoolFile(subscriptionId, id)
+        if (!file.isFile) return null
+        val raw = runCatching { file.readText() }.getOrNull() ?: return null
+        return runCatching {
+            val o = JSONObject(raw)
+            if (o.optInt("version", 1) > 1) return null
+            decodePool(o)
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+        val id = normalizedProfileId(profileId)
+        val text = encodePool(pool).put("version", 1).toString()
+        writeTextAtomic(profilePoolFile(subscriptionId, id), text)
+        // Protect both the just-written profile and the actual current profile (if resolvable),
+        // so a network/profile race can never evict the active profile.
+        val current = runCatching { currentProfileId() }.getOrDefault(id)
+        pruneProfiles(subscriptionId, current, extraProtected = setOf(id))
+    }
+
+    @Synchronized
+    fun loadProfileScores(subscriptionId: String, profileId: String): List<StoredScore> {
+        val id = normalizedProfileId(profileId)
+        return decodeScores(prefs.getString(profileScoresKey(subscriptionId, id), null))
+    }
+
+    @Synchronized
+    fun saveProfileScores(subscriptionId: String, profileId: String, scores: List<StoredScore>) {
+        val id = normalizedProfileId(profileId)
+        prefs.edit().putString(profileScoresKey(subscriptionId, id), encodeScores(scores)).apply()
+    }
+
+    @Synchronized
+    fun getProfileLastUpdate(subscriptionId: String, profileId: String): Long? {
+        val id = normalizedProfileId(profileId)
+        return prefs.getLong(profileLastUpdateKey(subscriptionId, id), 0L).takeIf { it > 0L }
+    }
+
+    @Synchronized
+    fun setProfileLastUpdate(subscriptionId: String, profileId: String, timestamp: Long?) {
+        val id = normalizedProfileId(profileId)
+        val editor = prefs.edit()
+        if (timestamp == null) editor.remove(profileLastUpdateKey(subscriptionId, id))
+        else editor.putLong(profileLastUpdateKey(subscriptionId, id), timestamp)
+        editor.apply()
+    }
+
+    @Synchronized
+    fun clearProfile(subscriptionId: String, profileId: String) {
+        val id = normalizedProfileId(profileId)
+        profilePoolFile(subscriptionId, id).delete()
+        prefs.edit()
+            .remove(profileScoresKey(subscriptionId, id))
+            .remove(profileLastUpdateKey(subscriptionId, id))
+            .apply()
+    }
+
+    /** Legacy pool snapshot (read-only fallback; never written by the profile engine). */
+    private fun loadLegacyPool(subscriptionId: String): CandidatePool? {
+        val file = poolFile(subscriptionId)
+        val raw = when {
+            file.exists() -> runCatching { file.readText() }.getOrNull()
+            else -> prefs.getString(KEY_POOL_PREFIX + subscriptionId, null)
+        } ?: return null
+        return runCatching { decodePool(JSONObject(raw)) }.getOrNull()
+    }
+
+    private fun loadLegacyScores(subscriptionId: String): List<StoredScore> =
+        decodeScores(prefs.getString(KEY_SCORES_PREFIX + subscriptionId, null))
+
+    private fun loadLegacyLastUpdate(subscriptionId: String): Long =
+        prefs.getLong(KEY_LAST_UPDATE_PREFIX + subscriptionId, 0L).takeIf { it > 0L } ?: 0L
+
+    /**
+     * Picks the most recently updated valid pool from other network profiles (or the legacy
+     * snapshot) to seed a brand-new profile. Empty/corrupt pools are skipped.
+     */
+    @Synchronized
+    fun loadSeedSnapshot(subscriptionId: String, excludeProfileId: String): SeedSnapshot? {
+        val exclude = normalizedProfileId(excludeProfileId)
+        data class Candidate(val timestamp: Long, val orderKey: String, val seed: SeedSnapshot)
+
+        val candidates = ArrayList<Candidate>()
+        val dir = profileDir(subscriptionId)
+        dir.listFiles().orEmpty().forEach { file ->
+            val name = file.name
+            if (!name.startsWith("pool_") || !name.endsWith(".json")) return@forEach
+            val pid = name.removePrefix("pool_").removeSuffix(".json")
+            if (!NetworkProfile.isValidId(pid) || pid == exclude) return@forEach
+            val pool = loadProfilePool(subscriptionId, pid) ?: return@forEach
+            if (pool.nodes.isEmpty()) return@forEach
+            val ts = getProfileLastUpdate(subscriptionId, pid) ?: 0L
+            candidates.add(
+                Candidate(
+                    timestamp = ts,
+                    orderKey = pid,
+                    seed = SeedSnapshot(
+                        pool = pool,
+                        scores = loadProfileScores(subscriptionId, pid),
+                        sourceProfileId = pid,
+                        sourceType = "other_profile",
+                        lastUpdatedAt = ts.takeIf { it > 0L },
+                    ),
+                ),
+            )
+        }
+        loadLegacyPool(subscriptionId)?.takeIf { it.nodes.isNotEmpty() }?.let { pool ->
+            val ts = loadLegacyLastUpdate(subscriptionId)
+            candidates.add(
+                Candidate(
+                    timestamp = ts,
+                    orderKey = "legacy",
+                    seed = SeedSnapshot(
+                        pool = pool,
+                        scores = loadLegacyScores(subscriptionId),
+                        sourceProfileId = null,
+                        sourceType = "legacy",
+                        lastUpdatedAt = ts.takeIf { it > 0L },
+                    ),
+                ),
+            )
+        }
+        return candidates
+            .sortedWith(compareByDescending<Candidate> { it.timestamp }.thenBy { it.orderKey })
+            .firstOrNull()
+            ?.seed
+    }
+
+    @Synchronized
+    fun loadNodeCatalog(subscriptionId: String): NodeCatalogSnapshot {
+        val file = catalogFile(subscriptionId)
+        if (!file.isFile) return NodeCatalogSnapshot()
+        return runCatching {
+            val o = JSONObject(file.readText())
+            if (o.optInt("version", 1) > 1) return NodeCatalogSnapshot()
+            val pool = decodePool(o)
+            NodeCatalogSnapshot(nodes = pool.nodes, groups = pool.groups, rules = pool.rules)
+        }.getOrDefault(NodeCatalogSnapshot())
+    }
+
+    @Synchronized
+    fun saveNodeCatalog(subscriptionId: String, snapshot: NodeCatalogSnapshot) {
+        val text = encodePool(snapshot.toCandidatePool()).put("version", 1).toString()
+        writeTextAtomic(catalogFile(subscriptionId), text)
+    }
+
+    /** Drops oldest profiles beyond [NetworkProfile.MAX_PROFILES], always keeping current. */
+    @Synchronized
+    fun pruneProfiles(
+        subscriptionId: String,
+        currentProfileId: String = currentProfileId(),
+        extraProtected: Set<String> = emptySet(),
+    ) {
+        val dir = profileDir(subscriptionId)
+        if (!dir.isDirectory) return
+        val profiles = dir.listFiles().orEmpty().mapNotNull { file ->
+            val name = file.name
+            if (!name.startsWith("pool_") || !name.endsWith(".json")) return@mapNotNull null
+            val pid = name.removePrefix("pool_").removeSuffix(".json")
+            if (!NetworkProfile.isValidId(pid)) return@mapNotNull null
+            ProfileMeta(profileId = pid, lastUpdatedAt = getProfileLastUpdate(subscriptionId, pid))
+        }
+        val protected = extraProtected.map(::normalizedProfileId).toSet()
+        val expired = ProfileRetention.selectExpired(
+            profiles,
+            normalizedProfileId(currentProfileId),
+            NetworkProfile.MAX_PROFILES,
+            protected,
+        )
+        if (expired.isEmpty()) return
+        val editor = prefs.edit()
+        expired.forEach { pid ->
+            File(dir, "pool_$pid.json").delete()
+            editor.remove(profileScoresKey(subscriptionId, pid))
+            editor.remove(profileLastUpdateKey(subscriptionId, pid))
+        }
+        editor.apply()
+    }
+
+    /** Current-profile pool, falling back to a seed only when the profile has no own snapshot. */
+    @Synchronized
+    fun loadEffectivePool(subscriptionId: String): CandidatePool? {
+        val profileId = currentProfileId()
+        return loadProfilePool(subscriptionId, profileId) ?: loadSeedSnapshot(subscriptionId, profileId)?.pool
+    }
+
+    @Synchronized
+    fun loadPool(subscriptionId: String): CandidatePool? = loadEffectivePool(subscriptionId)
+
+    @Synchronized
+    fun savePool(subscriptionId: String, pool: CandidatePool) {
+        saveProfilePool(subscriptionId, currentProfileId(), pool)
     }
 
     /**
-     * Removes nodes that failed a live health check from the persisted curated pool and marks
-     * their scores ineligible, so the successful fallback node becomes rank #1 in the UI and
-     * remains first in the next startup/fallback order.
+     * Removes nodes that failed a live health check from the specified profile's persisted pool
+     * and marks their scores ineligible. The catalog and other profiles are untouched.
      */
     @Synchronized
-    fun demoteNodes(subscriptionId: String, failedKeys: Set<String>, reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON) {
+    fun demoteNodes(
+        subscriptionId: String,
+        profileId: String,
+        failedKeys: Set<String>,
+        reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON,
+    ) {
         if (failedKeys.isEmpty()) return
-        val scores = loadScores(subscriptionId)
-        val pool = loadPool(subscriptionId)
+        val id = normalizedProfileId(profileId)
+        val scores = loadProfileScores(subscriptionId, id)
+        val pool = loadProfilePool(subscriptionId, id) ?: return
         val result = NodePoolMaintenance.demoteNodes(pool, scores, failedKeys, System.currentTimeMillis(), reason)
-        if (scores.isNotEmpty()) saveScores(subscriptionId, result.scores)
+        if (result.scores.isNotEmpty()) saveProfileScores(subscriptionId, id, result.scores)
         val updatedPool = result.pool
-        if (pool != null && updatedPool != null && updatedPool.nodes.size != pool.nodes.size) {
-            savePool(subscriptionId, updatedPool)
+        if (updatedPool != null && updatedPool.nodes.size != pool.nodes.size) {
+            saveProfilePool(subscriptionId, id, updatedPool)
         }
     }
 
     @Synchronized
-    fun loadScores(subscriptionId: String): List<StoredScore> {
-        val raw = prefs.getString(KEY_SCORES_PREFIX + subscriptionId, null) ?: return emptyList()
+    fun demoteNodes(subscriptionId: String, failedKeys: Set<String>, reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON) =
+        demoteNodes(subscriptionId, currentProfileId(), failedKeys, reason)
+
+    private fun decodeScores(raw: String?): List<StoredScore> {
+        if (raw == null) return emptyList()
         return try {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
@@ -298,8 +529,7 @@ object AppRepository {
         }
     }
 
-    @Synchronized
-    fun saveScores(subscriptionId: String, scores: List<StoredScore>) {
+    private fun encodeScores(scores: List<StoredScore>): String {
         val arr = JSONArray()
         scores.forEach { s ->
             arr.put(JSONObject()
@@ -317,7 +547,16 @@ object AppRepository {
                 .put("timestamp", s.timestamp)
                 .put("stable", s.stable))
         }
-        prefs.edit().putString(KEY_SCORES_PREFIX + subscriptionId, arr.toString()).apply()
+        return arr.toString()
+    }
+
+    @Synchronized
+    fun loadScores(subscriptionId: String): List<StoredScore> =
+        loadProfileScores(subscriptionId, currentProfileId())
+
+    @Synchronized
+    fun saveScores(subscriptionId: String, scores: List<StoredScore>) {
+        saveProfileScores(subscriptionId, currentProfileId(), scores)
     }
 
     @Synchronized
@@ -345,11 +584,12 @@ object AppRepository {
 
     @Synchronized
     fun setLastUpdate(subscriptionId: String, timestamp: Long) {
-        prefs.edit().putLong(KEY_LAST_UPDATE_PREFIX + subscriptionId, timestamp).apply()
+        setProfileLastUpdate(subscriptionId, currentProfileId(), timestamp)
     }
 
+    @Synchronized
     fun getLastUpdate(subscriptionId: String): Long? =
-        prefs.getLong(KEY_LAST_UPDATE_PREFIX + subscriptionId, 0L).takeIf { it > 0L }
+        getProfileLastUpdate(subscriptionId, currentProfileId())
 
     fun setRuleUpdatedAt(timestamp: Long) {
         prefs.edit().putLong(KEY_RULE_UPDATED, timestamp).apply()

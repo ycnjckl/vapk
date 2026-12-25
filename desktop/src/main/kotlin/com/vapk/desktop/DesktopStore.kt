@@ -10,6 +10,11 @@ import com.vapk.core.model.RoutingRule
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.model.UserAgentMode
+import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileMeta
+import com.vapk.core.profile.ProfileRetention
+import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.subscription.NodeCatalogSnapshot
 import com.vapk.core.subscription.NodePoolMaintenance
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -43,7 +48,7 @@ data class DesktopPrefs(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.20"
+    const val APP_VERSION = "1.0.21"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -106,13 +111,32 @@ object DesktopStore {
         return p
     }
 
+    private fun replaceFile(tmp: File, target: File) {
+        try {
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Throwable) {
+            runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }.onFailure {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
     private fun saveProps(file: File, p: Properties) {
         val tmp = File(file.parentFile, file.name + ".tmp")
         FileOutputStream(tmp).use { p.store(it, "Vapk desktop") }
-        if (!tmp.renameTo(file)) {
-            tmp.copyTo(file, overwrite = true)
-            tmp.delete()
-        }
+        replaceFile(tmp, file)
     }
 
     @Synchronized
@@ -238,14 +262,25 @@ object DesktopStore {
 
     @Synchronized
     fun deleteSubscription(id: String) {
+        val wasActive = getActiveSubscriptionId() == id
         saveSubscriptions(loadSubscriptions().filterNot { it.id == id })
         val st = loadProps(stateFile)
-        st.remove("activeSubscription")
+        if (wasActive) st.remove("activeSubscription")
+        val lastUpdatePrefix = "lastUpdate_${id}_"
         st.keys().toList().forEach { key ->
             val k = key.toString()
-            if (k.endsWith("_$id")) st.remove(key)
+            when {
+                k == "manual_$id" -> st.remove(key)
+                k == "lastGood_$id" -> st.remove(key)
+                k == "testDate_$id" -> st.remove(key)
+                k == "testBytes_$id" -> st.remove(key)
+                k == "lastUpdate_$id" -> st.remove(key)
+                k.startsWith(lastUpdatePrefix) &&
+                    NetworkProfile.isValidId(k.removePrefix(lastUpdatePrefix)) -> st.remove(key)
+            }
         }
         saveProps(stateFile, st)
+        runCatching { profileDir(id).deleteRecursively() }
         File(dataDir, "pool_$id.bin").delete()
         File(dataDir, "scores_$id.bin").delete()
     }
@@ -268,40 +303,59 @@ object DesktopStore {
         return list.firstOrNull { it.id == id } ?: list.firstOrNull()
     }
 
+    @Synchronized
     private fun stateGet(key: String): String? = loadProps(stateFile).getProperty(key)
 
+    @Synchronized
     private fun stateSet(key: String, value: String?) {
         val st = loadProps(stateFile)
         if (value == null) st.remove(key) else st.setProperty(key, value)
         saveProps(stateFile, st)
     }
 
+    @Synchronized
     fun getManualNodeKey(subId: String): String? = stateGet("manual_$subId")
+    @Synchronized
     fun setManualNodeKey(subId: String, key: String?) = stateSet("manual_$subId", key)
+    @Synchronized
     fun getLastGoodNodeKey(subId: String): String? = stateGet("lastGood_$subId")
+    @Synchronized
     fun setLastGoodNodeKey(subId: String, key: String?) = stateSet("lastGood_$subId", key)
-    fun getLastUpdate(subId: String): Long? = stateGet("lastUpdate_$subId")?.toLongOrNull()?.takeIf { it > 0L }
-    fun setLastUpdate(subId: String, ts: Long) = stateSet("lastUpdate_$subId", ts.toString())
+    @Synchronized
+    fun getLastUpdate(subId: String): Long? = getProfileLastUpdate(subId, currentProfileId())
+    @Synchronized
+    fun setLastUpdate(subId: String, ts: Long) = setProfileLastUpdate(subId, currentProfileId(), ts)
+    @Synchronized
     fun getRuleUpdatedAt(): Long = stateGet("ruleUpdatedAt")?.toLongOrNull() ?: 0L
+    @Synchronized
     fun setRuleUpdatedAt(ts: Long) = stateSet("ruleUpdatedAt", ts.toString())
 
-    /** Remove nodes that failed a live health check and mark their scores ineligible. */
+    /** Remove nodes that failed a live health check from one explicit profile. */
+    @Synchronized
+    fun demoteNodes(
+        subscriptionId: String,
+        profileId: String,
+        failedKeys: Set<String>,
+        reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON,
+    ) {
+        if (failedKeys.isEmpty()) return
+        val id = normalizedProfileId(profileId)
+        val scores = loadProfileScores(subscriptionId, id)
+        val pool = loadProfilePool(subscriptionId, id) ?: return
+        val result = NodePoolMaintenance.demoteNodes(pool, scores, failedKeys, System.currentTimeMillis(), reason)
+        if (result.scores.isNotEmpty()) saveProfileScores(subscriptionId, id, result.scores)
+        val updatedPool = result.pool
+        if (updatedPool != null && updatedPool.nodes.size != pool.nodes.size) {
+            saveProfilePool(subscriptionId, id, updatedPool)
+        }
+    }
+
     @Synchronized
     fun demoteNodes(
         subscriptionId: String,
         failedKeys: Set<String>,
         reason: String = NodePoolMaintenance.DEFAULT_FAILURE_REASON,
-    ) {
-        if (failedKeys.isEmpty()) return
-        val scores = loadScores(subscriptionId)
-        val pool = loadPool(subscriptionId)
-        val result = NodePoolMaintenance.demoteNodes(pool, scores, failedKeys, System.currentTimeMillis(), reason)
-        if (scores.isNotEmpty()) saveScores(subscriptionId, result.scores)
-        val updatedPool = result.pool
-        if (pool != null && updatedPool != null && updatedPool.nodes.size != pool.nodes.size) {
-            savePool(subscriptionId, updatedPool)
-        }
-    }
+    ) = demoteNodes(subscriptionId, currentProfileId(), failedKeys, reason)
 
     private fun todayKey(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
 
@@ -324,7 +378,7 @@ object DesktopStore {
         saveProps(stateFile, st)
     }
 
-    // ---------- Pool / scores binary persistence ----------
+    // ---------- Pool / scores / catalog persistence ----------
 
     private fun writeNullable(out: DataOutputStream, value: String?) {
         if (value == null) {
@@ -340,10 +394,26 @@ object DesktopStore {
 
     private fun poolFile(id: String) = File(dataDir, "pool_$id.bin")
     private fun scoresFile(id: String) = File(dataDir, "scores_$id.bin")
+    private fun profilesRoot(): File = File(dataDir, "profiles")
+    private fun profileDir(subscriptionId: String): File = File(profilesRoot(), subscriptionId)
+    private fun profilePoolFile(subscriptionId: String, profileId: String): File =
+        File(profileDir(subscriptionId), "pool_$profileId.bin")
+    private fun profileScoresFile(subscriptionId: String, profileId: String): File =
+        File(profileDir(subscriptionId), "scores_$profileId.bin")
+    private fun catalogFile(subscriptionId: String): File =
+        File(profileDir(subscriptionId), "catalog.bin")
 
-    @Synchronized
-    fun savePool(id: String, pool: CandidatePool) {
-        val tmp = File(dataDir, "pool_$id.bin.tmp")
+    private fun normalizedProfileId(profileId: String): String =
+        if (NetworkProfile.isValidId(profileId)) profileId else NetworkProfile.DEFAULT_PROFILE_ID
+
+    private fun profileLastUpdateKey(subscriptionId: String, profileId: String): String =
+        "lastUpdate_${subscriptionId}_$profileId"
+
+    fun currentProfileId(): String = DesktopNetworkProfile.currentProfileId()
+
+    private fun writePoolFile(target: File, pool: CandidatePool) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
         DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
             out.writeInt(0x56504B31)
             out.writeInt(1)
@@ -389,23 +459,24 @@ object DesktopStore {
             out.writeInt(pool.warnings.size)
             pool.warnings.forEach { out.writeUTF(it) }
         }
-        if (!tmp.renameTo(poolFile(id))) {
-            tmp.copyTo(poolFile(id), overwrite = true)
-            tmp.delete()
-        }
+        replaceFile(tmp, target)
     }
 
-    @Synchronized
-    fun loadPool(id: String): CandidatePool? {
-        val file = poolFile(id)
+    private fun readBoundedCount(inp: DataInputStream, max: Int): Int {
+        val count = inp.readInt()
+        require(count in 0..max) { "invalid count $count" }
+        return count
+    }
+
+    private fun readPoolFile(file: File): CandidatePool? {
         if (!file.isFile) return null
         return runCatching {
             DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
-                if (inp.readInt() != 0x56504B31) return null
+                if (inp.readInt() != 0x56504B31) return@use null
                 val version = inp.readInt()
-                if (version != 1) return null
+                if (version != 1) return@use null
                 val nodes = ArrayList<ProxyNode>()
-                repeat(inp.readInt()) {
+                repeat(readBoundedCount(inp, 5000)) {
                     val name = inp.readUTF()
                     val type = inp.readUTF()
                     val server = inp.readUTF()
@@ -419,14 +490,14 @@ object DesktopStore {
                     val network = readNullable(inp)
                     val wsPath = readNullable(inp)
                     val headers = LinkedHashMap<String, String>()
-                    repeat(inp.readInt()) { headers[inp.readUTF()] = inp.readUTF() }
+                    repeat(readBoundedCount(inp, 128)) { headers[inp.readUTF()] = inp.readUTF() }
                     val flow = readNullable(inp)
                     val realityPublicKey = readNullable(inp)
                     val realityShortId = readNullable(inp)
                     val clientFingerprint = readNullable(inp)
                     val udp = inp.readBoolean()
                     val raw = LinkedHashMap<String, Any?>()
-                    repeat(inp.readInt()) { raw[inp.readUTF()] = readNullable(inp) }
+                    repeat(readBoundedCount(inp, 256)) { raw[inp.readUTF()] = readNullable(inp) }
                     nodes.add(ProxyNode(
                         name = name, type = type, server = server, port = port,
                         uuid = uuid, password = password, cipher = cipher, tls = tls,
@@ -438,29 +509,33 @@ object DesktopStore {
                     ))
                 }
                 val groups = ArrayList<ProxyGroup>()
-                repeat(inp.readInt()) {
+                repeat(readBoundedCount(inp, 500)) {
                     val name = inp.readUTF()
                     val type = inp.readUTF()
-                    val proxies = List(inp.readInt()) { inp.readUTF() }
-                    val use = List(inp.readInt()) { inp.readUTF() }
+                    val proxies = List(readBoundedCount(inp, 2000)) { inp.readUTF() }
+                    val use = List(readBoundedCount(inp, 2000)) { inp.readUTF() }
                     val url = readNullable(inp)
                     val interval = if (inp.readBoolean()) inp.readInt() else null
                     val tolerance = if (inp.readBoolean()) inp.readInt() else null
                     groups.add(ProxyGroup(name, type, proxies, use, url, interval, tolerance))
                 }
                 val rules = ArrayList<RoutingRule>()
-                repeat(inp.readInt()) { RoutingRule.parse(inp.readUTF())?.let { r -> rules.add(r) } }
+                repeat(readBoundedCount(inp, 10000)) { RoutingRule.parse(inp.readUTF())?.let { r -> rules.add(r) } }
                 val duplicates = inp.readInt()
-                val warnings = List(inp.readInt()) { inp.readUTF() }
+                val warnings = List(readBoundedCount(inp, 2000)) { inp.readUTF() }
                 CandidatePool(nodes, groups, rules, duplicates, warnings)
             }
         }.getOrNull()
     }
 
-    @Synchronized
-    fun saveScores(id: String, scores: List<NodeScoreRecord>) {
-        val tmp = File(dataDir, "scores_$id.bin.tmp")
+    private fun writeScoresFile(target: File, scores: List<NodeScoreRecord>, withHeader: Boolean) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
         DataOutputStream(BufferedOutputStream(FileOutputStream(tmp))).use { out ->
+            if (withHeader) {
+                out.writeInt(0x56534B31)
+                out.writeInt(1)
+            }
             out.writeInt(scores.size)
             scores.forEach { s ->
                 out.writeUTF(s.nodeKey)
@@ -478,19 +553,18 @@ object DesktopStore {
                 out.writeBoolean(s.stable)
             }
         }
-        if (!tmp.renameTo(scoresFile(id))) {
-            tmp.copyTo(scoresFile(id), overwrite = true)
-            tmp.delete()
-        }
+        replaceFile(tmp, target)
     }
 
-    @Synchronized
-    fun loadScores(id: String): List<NodeScoreRecord> {
-        val file = scoresFile(id)
+    private fun readScoresFile(file: File, withHeader: Boolean): List<NodeScoreRecord> {
         if (!file.isFile) return emptyList()
         return runCatching {
             DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
-                List(inp.readInt()) {
+                if (withHeader) {
+                    if (inp.readInt() != 0x56534B31) return@use emptyList()
+                    if (inp.readInt() != 1) return@use emptyList()
+                }
+                List(readBoundedCount(inp, 20000)) {
                     NodeScoreRecord(
                         nodeKey = inp.readUTF(),
                         nodeName = inp.readUTF(),
@@ -509,6 +583,175 @@ object DesktopStore {
                 }
             }
         }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? =
+        readPoolFile(profilePoolFile(subscriptionId, normalizedProfileId(profileId)))
+
+    @Synchronized
+    fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+        val id = normalizedProfileId(profileId)
+        writePoolFile(profilePoolFile(subscriptionId, id), pool)
+        // Protect both the just-written profile and the actual current profile (if resolvable),
+        // so a network/profile race can never evict the active profile.
+        val current = runCatching { currentProfileId() }.getOrDefault(id)
+        pruneProfiles(subscriptionId, current, extraProtected = setOf(id))
+    }
+
+    @Synchronized
+    fun loadProfileScores(subscriptionId: String, profileId: String): List<NodeScoreRecord> =
+        readScoresFile(profileScoresFile(subscriptionId, normalizedProfileId(profileId)), withHeader = true)
+
+    @Synchronized
+    fun saveProfileScores(subscriptionId: String, profileId: String, scores: List<NodeScoreRecord>) {
+        writeScoresFile(profileScoresFile(subscriptionId, normalizedProfileId(profileId)), scores, withHeader = true)
+    }
+
+    @Synchronized
+    fun getProfileLastUpdate(subscriptionId: String, profileId: String): Long? =
+        stateGet(profileLastUpdateKey(subscriptionId, normalizedProfileId(profileId)))
+            ?.toLongOrNull()
+            ?.takeIf { it > 0L }
+
+    @Synchronized
+    fun setProfileLastUpdate(subscriptionId: String, profileId: String, timestamp: Long?) {
+        stateSet(profileLastUpdateKey(subscriptionId, normalizedProfileId(profileId)), timestamp?.toString())
+    }
+
+    @Synchronized
+    fun clearProfile(subscriptionId: String, profileId: String) {
+        val id = normalizedProfileId(profileId)
+        profilePoolFile(subscriptionId, id).delete()
+        profileScoresFile(subscriptionId, id).delete()
+        val st = loadProps(stateFile)
+        st.remove(profileLastUpdateKey(subscriptionId, id))
+        saveProps(stateFile, st)
+    }
+
+    private fun loadLegacyPool(subscriptionId: String): CandidatePool? = readPoolFile(poolFile(subscriptionId))
+
+    private fun loadLegacyScores(subscriptionId: String): List<NodeScoreRecord> =
+        readScoresFile(scoresFile(subscriptionId), withHeader = false)
+
+    private fun loadLegacyLastUpdate(subscriptionId: String): Long =
+        stateGet("lastUpdate_$subscriptionId")?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+
+    @Synchronized
+    fun loadSeedSnapshot(subscriptionId: String, excludeProfileId: String): SeedSnapshot? {
+        val exclude = normalizedProfileId(excludeProfileId)
+        data class Candidate(val timestamp: Long, val orderKey: String, val seed: SeedSnapshot)
+
+        val candidates = ArrayList<Candidate>()
+        profileDir(subscriptionId).listFiles().orEmpty().forEach { file ->
+            val name = file.name
+            if (!name.startsWith("pool_") || !name.endsWith(".bin")) return@forEach
+            val pid = name.removePrefix("pool_").removeSuffix(".bin")
+            if (!NetworkProfile.isValidId(pid) || pid == exclude) return@forEach
+            val pool = readPoolFile(file) ?: return@forEach
+            if (pool.nodes.isEmpty()) return@forEach
+            val ts = getProfileLastUpdate(subscriptionId, pid) ?: 0L
+            candidates.add(
+                Candidate(
+                    timestamp = ts,
+                    orderKey = pid,
+                    seed = SeedSnapshot(
+                        pool = pool,
+                        scores = loadProfileScores(subscriptionId, pid),
+                        sourceProfileId = pid,
+                        sourceType = "other_profile",
+                        lastUpdatedAt = ts.takeIf { it > 0L },
+                    ),
+                ),
+            )
+        }
+        loadLegacyPool(subscriptionId)?.takeIf { it.nodes.isNotEmpty() }?.let { pool ->
+            val ts = loadLegacyLastUpdate(subscriptionId)
+            candidates.add(
+                Candidate(
+                    timestamp = ts,
+                    orderKey = "legacy",
+                    seed = SeedSnapshot(
+                        pool = pool,
+                        scores = loadLegacyScores(subscriptionId),
+                        sourceProfileId = null,
+                        sourceType = "legacy",
+                        lastUpdatedAt = ts.takeIf { it > 0L },
+                    ),
+                ),
+            )
+        }
+        return candidates
+            .sortedWith(compareByDescending<Candidate> { it.timestamp }.thenBy { it.orderKey })
+            .firstOrNull()
+            ?.seed
+    }
+
+    @Synchronized
+    fun loadNodeCatalog(subscriptionId: String): NodeCatalogSnapshot {
+        val pool = readPoolFile(catalogFile(subscriptionId)) ?: return NodeCatalogSnapshot()
+        return NodeCatalogSnapshot(nodes = pool.nodes, groups = pool.groups, rules = pool.rules)
+    }
+
+    @Synchronized
+    fun saveNodeCatalog(subscriptionId: String, snapshot: NodeCatalogSnapshot) {
+        writePoolFile(catalogFile(subscriptionId), snapshot.toCandidatePool())
+    }
+
+    @Synchronized
+    fun pruneProfiles(
+        subscriptionId: String,
+        currentProfileId: String = currentProfileId(),
+        extraProtected: Set<String> = emptySet(),
+    ) {
+        val dir = profileDir(subscriptionId)
+        if (!dir.isDirectory) return
+        val profiles = dir.listFiles().orEmpty().mapNotNull { file ->
+            val name = file.name
+            if (!name.startsWith("pool_") || !name.endsWith(".bin")) return@mapNotNull null
+            val pid = name.removePrefix("pool_").removeSuffix(".bin")
+            if (!NetworkProfile.isValidId(pid)) return@mapNotNull null
+            ProfileMeta(profileId = pid, lastUpdatedAt = getProfileLastUpdate(subscriptionId, pid))
+        }
+        val protected = extraProtected.map(::normalizedProfileId).toSet()
+        val expired = ProfileRetention.selectExpired(
+            profiles,
+            normalizedProfileId(currentProfileId),
+            NetworkProfile.MAX_PROFILES,
+            protected,
+        )
+        if (expired.isEmpty()) return
+        val st = loadProps(stateFile)
+        expired.forEach { pid ->
+            File(dir, "pool_$pid.bin").delete()
+            File(dir, "scores_$pid.bin").delete()
+            st.remove(profileLastUpdateKey(subscriptionId, pid))
+        }
+        saveProps(stateFile, st)
+    }
+
+    @Synchronized
+    fun loadEffectivePool(subscriptionId: String): CandidatePool? {
+        val profileId = currentProfileId()
+        return loadProfilePool(subscriptionId, profileId)
+            ?: loadSeedSnapshot(subscriptionId, profileId)?.pool
+    }
+
+    @Synchronized
+    fun loadPool(id: String): CandidatePool? = loadEffectivePool(id)
+
+    @Synchronized
+    fun savePool(id: String, pool: CandidatePool) {
+        saveProfilePool(id, currentProfileId(), pool)
+    }
+
+    @Synchronized
+    fun loadScores(id: String): List<NodeScoreRecord> =
+        loadProfileScores(id, currentProfileId())
+
+    @Synchronized
+    fun saveScores(id: String, scores: List<NodeScoreRecord>) {
+        saveProfileScores(id, currentProfileId(), scores)
     }
 
     fun newSubscription(name: String, url: String): SubscriptionConfig = SubscriptionConfig(

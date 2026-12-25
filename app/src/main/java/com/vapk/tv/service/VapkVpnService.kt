@@ -14,13 +14,16 @@ import android.util.Log
 import com.vapk.core.config.XrayBuildRequest
 import com.vapk.core.config.XrayBuildResult
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.rules.GfwListParser
 import com.vapk.core.startup.CachedNodeEntry
+import com.vapk.core.startup.StartupPlan
 import com.vapk.core.startup.StartupPlanner
 import com.vapk.tv.R
 import com.vapk.tv.data.AppRepository
+import com.vapk.tv.net.NetworkProfileResolver
 import com.vapk.tv.ui.MainActivity
 import com.vapk.tv.update.BackgroundUpdateManager
 import com.vapk.tv.xray.ActivePathChecker
@@ -46,6 +49,8 @@ class VapkVpnService : VpnService() {
     @Volatile private var activeNodeKey: String? = null
     @Volatile private var activeTag: String? = null
     @Volatile private var activeSubscriptionId: String? = null
+    @Volatile private var activeProfileId: String? = null
+    @Volatile private var activePoolProfileId: String? = null
     @Volatile private var activePool: CandidatePool? = null
     private var activeBuildResult: XrayBuildResult? = null
     @Volatile private var stopping = false
@@ -105,9 +110,16 @@ class VapkVpnService : VpnService() {
             if (consent != null) error("VPN 授权未完成，请打开 Vapk 完成授权")
             XrayAssets.ensure(applicationContext)
             val sub = AppRepository.activeSubscription() ?: error("没有可用订阅，请先添加订阅")
-            val pool = AppRepository.loadPool(sub.id) ?: error("订阅尚未刷新，请先刷新并测试节点")
+            val profileId = NetworkProfileResolver.currentProfileId(applicationContext)
+            val ownPool = AppRepository.loadProfilePool(sub.id, profileId)
+            val seed = if (ownPool == null) AppRepository.loadSeedSnapshot(sub.id, profileId) else null
+            val pool = ownPool ?: seed?.pool ?: error("订阅尚未刷新，请先刷新并测试节点")
             if (pool.nodes.isEmpty()) error("订阅中没有可用节点")
-            val scores = AppRepository.loadScores(sub.id)
+            val scores = if (ownPool != null) {
+                AppRepository.loadProfileScores(sub.id, profileId)
+            } else {
+                seed?.scores.orEmpty()
+            }
             val scoreByKey = scores.associateBy { it.nodeKey }
             val cachedHistory = scores.map { s ->
                 CachedNodeEntry(
@@ -124,13 +136,26 @@ class VapkVpnService : VpnService() {
             val startupPrefs = AppRepository.loadPreferences()
             val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
             // In auto mode rank #1 of the curated pool is always the active node, so cold start
-            // dials that same first row shown in "节点与评分". Manual mode keeps the explicit lock.
-            val startupPlan = StartupPlanner.plan(
-                nodes = pool.nodes,
-                history = cachedHistory,
-                lastGoodKey = if (startupPrefs.autoSelect) topCachedKey else AppRepository.getLastGoodNodeKey(sub.id),
-                manualKey = if (startupPrefs.autoSelect) null else AppRepository.getManualNodeKey(sub.id),
-            )
+            // dials that same first row shown in "节点与评分". In manual mode use the explicit
+            // lock when it exists in this profile's pool; otherwise use rank #1 temporarily
+            // without overwriting the global manual lock.
+            val startupManual = if (startupPrefs.autoSelect) null else AppRepository.getManualNodeKey(sub.id)
+            val manualInPool = startupManual != null && pool.nodes.any { it.uniqueKey() == startupManual }
+            val startupPlan = if (!startupPrefs.autoSelect && !manualInPool) {
+                val firstKey = pool.nodes.first().uniqueKey()
+                StartupPlan(
+                    primaryKey = firstKey,
+                    fallbackKeys = pool.nodes.map { it.uniqueKey() }.filter { it != firstKey },
+                    reason = "temporary first node (manual lock not in this profile pool)",
+                )
+            } else {
+                StartupPlanner.plan(
+                    nodes = pool.nodes,
+                    history = cachedHistory,
+                    lastGoodKey = if (startupPrefs.autoSelect) topCachedKey else startupManual,
+                    manualKey = startupManual,
+                )
+            }
             val selectedKey = startupPlan.primaryKey ?: pool.nodes.first().uniqueKey()
 
             val build = buildConfig(sub, pool, selectedKey)
@@ -160,6 +185,8 @@ class VapkVpnService : VpnService() {
             activeNodeKey = selectedKey
             activeTag = build.tagsByNodeKey[selectedKey] ?: build.activeTag
             activeSubscriptionId = sub.id
+            activeProfileId = profileId
+            activePoolProfileId = profileId
             activePool = pool
             activeBuildResult = build
 
@@ -188,7 +215,7 @@ class VapkVpnService : VpnService() {
                 )
             }
             updateNotification("已连接 · ${activeNode?.name ?: ""}")
-            startStartupHealthTask(sub.id, pool, selectedKey, startupPlan, activeNode?.name ?: "")
+            startStartupHealthTask(sub.id, profileId, pool, selectedKey, startupPlan, activeNode?.name ?: "")
             startPeriodicTasks(sub.id)
         } catch (e: Throwable) {
             Log.e(TAG, "startVpnInternal failed: ${e.message}", e)
@@ -209,17 +236,20 @@ class VapkVpnService : VpnService() {
 
     private fun startStartupHealthTask(
         subscriptionId: String,
+        profileId: String,
         pool: CandidatePool,
         selectedKey: String,
-        plan: com.vapk.core.startup.StartupPlan,
+        plan: StartupPlan,
         selectedName: String,
     ) {
         Thread(Runnable {
             var healthy = ActivePathChecker.check(3000)
             var effectiveKey = selectedKey
+            var abortedForProfileChange = false
             if (healthy) {
-                AppRepository.setLastGoodNodeKey(subscriptionId, selectedKey)
-                AppRepository.setManualNodeKey(subscriptionId, selectedKey)
+                if (profileMatches(profileId)) {
+                    recordAutoSelection(subscriptionId, selectedKey)
+                }
             } else {
                 val tried = LinkedHashSet<String>()
                 tried.add(selectedKey)
@@ -230,26 +260,37 @@ class VapkVpnService : VpnService() {
                 // three dead endpoints; this is the ordered fallback (#2, #3, ...) the TV relies on.
                 val maxFallbackAttempts = plan.fallbackKeys.size
                 while (!healthy && attempts < maxFallbackAttempts && isConnected()) {
+                    if (!profileMatches(profileId)) {
+                        abortedForProfileChange = true
+                        break
+                    }
                     val next = StartupPlanner.nextFallback(plan, tried)
                     if (next == null) break
                     tried.add(next)
                     attempts++
                     if (activeTagsByKey[next] == null) continue
                     val fallbackNode = pool.nodes.firstOrNull { it.uniqueKey() == next }
+                    if (!profileMatches(profileId)) {
+                        abortedForProfileChange = true
+                        break
+                    }
                     VapkRuntime.setUpdateState(true, "缓存节点不可用，快速回退中...")
-                    val switched = switchToNodeKey(next)
+                    val switched = switchToNodeKey(next, profileId)
                     if (switched) {
                         Thread.sleep(300)
                         if (ActivePathChecker.check(3000)) {
+                            if (!profileMatches(profileId)) {
+                                abortedForProfileChange = true
+                                break
+                            }
                             healthy = true
                             effectiveKey = next
-                            AppRepository.setLastGoodNodeKey(subscriptionId, next)
-                            AppRepository.setManualNodeKey(subscriptionId, next)
+                            recordAutoSelection(subscriptionId, next)
                             // Failed earlier nodes leave the pool so the healthy fallback becomes
                             // rank #1 in both the active state and "节点与评分".
-                            AppRepository.demoteNodes(subscriptionId, failedKeys)
-                            AppRepository.loadPool(subscriptionId)?.let { remaining ->
-                                syncActivePool(subscriptionId, remaining)
+                            AppRepository.demoteNodes(subscriptionId, profileId, failedKeys)
+                            AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
+                                syncActivePool(subscriptionId, profileId, remaining)
                             }
                             if (fallbackNode != null) {
                                 VapkRuntime.setUpdateState(false, "已快速回退到优选池第 1 名 ${fallbackNode.name}")
@@ -258,6 +299,10 @@ class VapkVpnService : VpnService() {
                             failedKeys.add(next)
                         }
                     } else {
+                        if (!profileMatches(profileId)) {
+                            abortedForProfileChange = true
+                            break
+                        }
                         failedKeys.add(next)
                     }
                 }
@@ -265,11 +310,11 @@ class VapkVpnService : VpnService() {
                     if (effectiveKey == selectedKey) {
                         VapkRuntime.setUpdateState(false, "已快速回退到可用节点")
                     }
-                } else {
+                } else if (!abortedForProfileChange) {
                     VapkRuntime.setError("缓存节点暂不可用，正在后台重新测试")
                 }
             }
-            if (healthy) {
+            if (healthy && profileMatches(profileId)) {
                 val node = pool.nodes.firstOrNull { it.uniqueKey() == effectiveKey }
                 VapkRuntime.update {
                     it.copy(
@@ -307,22 +352,46 @@ class VapkVpnService : VpnService() {
         )
     }
 
+    private fun profileMatches(profileId: String): Boolean {
+        if (profileId.isBlank()) return false
+        val tracked = activeProfileId
+        if (tracked != null && tracked != profileId) return false
+        return NetworkProfileResolver.currentProfileId(applicationContext) == profileId
+    }
+
+    /** Only automatic selection may update the global manual lock / last-good keys. */
+    private fun recordAutoSelection(subscriptionId: String, key: String) {
+        if (!AppRepository.loadPreferences().autoSelect) return
+        AppRepository.setManualNodeKey(subscriptionId, key)
+        AppRepository.setLastGoodNodeKey(subscriptionId, key)
+    }
+
     @Synchronized
-    fun switchToNodeKey(nodeKey: String): Boolean {
+    fun switchToNodeKey(nodeKey: String, profileId: String? = null): Boolean {
+        val expectedProfile = profileId
+            ?: activeProfileId
+            ?: NetworkProfileResolver.currentProfileId(applicationContext)
+        if (!profileMatches(expectedProfile)) return false
         val tag = activeTagsByKey[nodeKey]
         if (tag == null) {
             // Newly discovered node is not in the running core. Keep it selected for a follow-up
             // controlled reload rather than pretending the active node changed.
-            activeSubscriptionId?.let { AppRepository.setManualNodeKey(it, nodeKey) }
+            activeSubscriptionId?.let { subId ->
+                if (profileMatches(expectedProfile)) recordAutoSelection(subId, nodeKey)
+            }
             return false
         }
         val ok = XrayApiClient.overrideBalancerTarget(API_PORT, BALANCER_TAG, tag)
         if (ok) {
             activeNodeKey = nodeKey
             activeTag = tag
-            activeSubscriptionId?.let { AppRepository.setManualNodeKey(it, nodeKey) }
+            activeSubscriptionId?.let { subId ->
+                if (profileMatches(expectedProfile)) recordAutoSelection(subId, nodeKey)
+            }
             val subId = activeSubscriptionId
-            val score = subId?.let { AppRepository.loadScores(it).firstOrNull { s -> s.nodeKey == nodeKey } }
+            val score = subId?.let {
+                AppRepository.loadProfileScores(it, expectedProfile).firstOrNull { s -> s.nodeKey == nodeKey }
+            }
             val node = activePool?.nodes?.firstOrNull { it.uniqueKey() == nodeKey }
             VapkRuntime.update {
                 it.copy(
@@ -340,14 +409,34 @@ class VapkVpnService : VpnService() {
         return ok
     }
 
+    @Synchronized
+    fun updateActiveScoreForProfile(profileId: String, record: NodeScoreRecord): Boolean {
+        if (!profileMatches(profileId)) return false
+        if (activeNodeKey != record.nodeKey) return false
+        VapkRuntime.update {
+            it.copy(
+                activeLabel = record.label,
+                activeSpeedMbps = record.speedMbps,
+                activeLatencyMs = record.latencyMs,
+            )
+        }
+        return true
+    }
+
     /**
      * Rebuilds the Xray config with a freshly refreshed pool while keeping the same VPN interface
      * (TUN fd) alive. Existing TCP sessions will reconnect, but VpnService itself is not torn down.
      * Used when a newly discovered node is not present in the running core's outbound list.
      */
     @Synchronized
-    fun reloadCoreWithPool(subscriptionId: String, pool: CandidatePool, selectedKey: String): Boolean {
+    fun reloadCoreWithPool(
+        subscriptionId: String,
+        profileId: String,
+        pool: CandidatePool,
+        selectedKey: String,
+    ): Boolean {
         if (!isConnected()) return false
+        if (!profileMatches(profileId)) return false
         val sub = AppRepository.loadSubscriptionById(subscriptionId) ?: return false
         val fd = vpnInterface ?: return false
         val core = controller ?: return false
@@ -367,8 +456,11 @@ class VapkVpnService : VpnService() {
             activeNodeKey = selectedKey
             activeTag = newBuild.tagsByNodeKey[selectedKey] ?: newBuild.activeTag
             activeSubscriptionId = sub.id
+            activeProfileId = profileId
+            activePoolProfileId = profileId
             activePool = pool
-            val score = AppRepository.loadScores(subscriptionId).firstOrNull { it.nodeKey == selectedKey }
+            val score = AppRepository.loadProfileScores(subscriptionId, profileId)
+                .firstOrNull { it.nodeKey == selectedKey }
             val node = pool.nodes.firstOrNull { it.uniqueKey() == selectedKey }
             activeTag?.let { XrayApiClient.overrideBalancerTarget(API_PORT, BALANCER_TAG, it) }
             VapkRuntime.update {
@@ -398,8 +490,10 @@ class VapkVpnService : VpnService() {
     }
 
     @Synchronized
-    fun syncActivePool(subscriptionId: String, pool: CandidatePool) {
+    fun syncActivePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
         if (activeSubscriptionId != subscriptionId) return
+        if (!profileMatches(profileId)) return
+        activePoolProfileId = profileId
         activePool = pool
         VapkRuntime.update { it.copy(activePool = pool) }
     }
@@ -412,6 +506,8 @@ class VapkVpnService : VpnService() {
         controller = null
         activeTagsByKey = emptyMap()
         activePool = null
+        activePoolProfileId = null
+        activeProfileId = null
         activeBuildResult = null
     }
 
@@ -436,6 +532,26 @@ class VapkVpnService : VpnService() {
         executor.scheduleWithFixedDelay({
             try {
                 if (stopping || !isConnected()) return@scheduleWithFixedDelay
+                val profileId = NetworkProfileResolver.currentProfileId(applicationContext)
+                if (profileId != activeProfileId) {
+                    activeProfileId = profileId
+                    activePool = null
+                    activePoolProfileId = null
+                    activeTagsByKey = emptyMap()
+                    VapkRuntime.update {
+                        it.copy(
+                            activePool = null,
+                            tagsByNodeKey = emptyMap(),
+                            nodeKeyByTag = emptyMap(),
+                        )
+                    }
+                    healthFailures = 0
+                    val hasOwnPool = AppRepository.loadProfilePool(subscriptionId, profileId)
+                        ?.nodes?.isNotEmpty() == true
+                    handleProfileChange(subscriptionId, profileId)
+                    if (hasOwnPool) BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
+                    return@scheduleWithFixedDelay
+                }
                 // Never run health failover while a full refresh is probing nodes: the probes use
                 // CPU/network and can make the active-path check look temporarily dead, which used
                 // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
@@ -446,14 +562,18 @@ class VapkVpnService : VpnService() {
                 } else {
                     // First try the next nodes in the persisted ordered pool immediately so a TV
                     // that is playing video recovers without waiting for the next full refresh.
-                    val fallbackKey = tryOrderedPoolFailover(subscriptionId, activeNodeKey)
+                    val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
                     if (fallbackKey != null) {
                         healthFailures = 0
                     } else {
                         healthFailures += 1
                         if (healthFailures >= 2) {
                             healthFailures = 0
-                            BackgroundUpdateManager.refresh(applicationContext, subscriptionId)
+                            BackgroundUpdateManager.refreshWithCooldown(
+                                applicationContext,
+                                subscriptionId,
+                                profileId,
+                            )
                         }
                     }
                 }
@@ -464,43 +584,95 @@ class VapkVpnService : VpnService() {
     }
 
     /**
+     * Reacts to a network-profile change while connected: reuse the new profile's own cached
+     * pool when present; otherwise use a seed for immediate connectivity and schedule a refresh
+     * (with per-profile cooldown) so the new profile builds its own pool.
+     */
+    private fun handleProfileChange(subscriptionId: String, profileId: String) {
+        val ownPool = AppRepository.loadProfilePool(subscriptionId, profileId)
+        val seed = if (ownPool == null) AppRepository.loadSeedSnapshot(subscriptionId, profileId) else null
+        val effective = when {
+            ownPool != null && ownPool.nodes.isNotEmpty() -> ownPool
+            ownPool == null -> seed?.pool?.takeIf { it.nodes.isNotEmpty() }
+            else -> null
+        }
+        if (effective == null) {
+            activePool = null
+            activePoolProfileId = null
+            VapkRuntime.update { it.copy(activePool = null, statusText = "网络已切换，等待节点池...") }
+            requestProfileRefresh(subscriptionId, profileId)
+            return
+        }
+        val prefs = AppRepository.loadPreferences()
+        val manualKey = AppRepository.getManualNodeKey(subscriptionId)
+        val targetKey = if (prefs.autoSelect) {
+            effective.nodes.first().uniqueKey()
+        } else {
+            manualKey?.takeIf { key -> effective.nodes.any { it.uniqueKey() == key } }
+                ?: effective.nodes.first().uniqueKey()
+        }
+        val reloaded = reloadCoreWithPool(subscriptionId, profileId, effective, targetKey)
+        // Seed/catalog pools are only a temporary bridge: always schedule a refresh for the new
+        // profile even when the seed reload succeeded.
+        if (ownPool == null || !reloaded) {
+            requestProfileRefresh(subscriptionId, profileId)
+        }
+    }
+
+    private fun requestProfileRefresh(subscriptionId: String, profileId: String) {
+        BackgroundUpdateManager.refreshWithCooldown(applicationContext, subscriptionId, profileId)
+    }
+
+    /**
      * Tries the persisted pool in its curated best-first order, excluding the node that just
      * failed. Restores the original selection if every fallback is also unreachable.
      */
-    private fun tryOrderedPoolFailover(subscriptionId: String, failedKey: String?): String? {
-        val pool = activePool ?: AppRepository.loadPool(subscriptionId) ?: return null
+    private fun tryOrderedPoolFailover(
+        subscriptionId: String,
+        profileId: String,
+        failedKey: String?,
+    ): String? {
+        if (!profileMatches(profileId)) return null
+        val pool = (if (activeProfileId == profileId && activePoolProfileId == profileId) activePool else null)
+            ?: AppRepository.loadProfilePool(subscriptionId, profileId)
+            ?: return null
         val originalKey = activeNodeKey ?: failedKey
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
         val failedKeys = LinkedHashSet<String>()
         originalKey?.let { failedKeys.add(it) }
         for (key in candidates) {
             if (stopping || !isConnected()) return null
+            if (!profileMatches(profileId)) return null
             // A refresh may have started between the periodic check and this failover attempt.
             if (VapkRuntime.state().updateRunning) return null
             if (activeTagsByKey[key] == null) continue
             val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
             VapkRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
-            if (!switchToNodeKey(key)) {
+            if (!switchToNodeKey(key, profileId)) {
+                if (!profileMatches(profileId)) return null
                 failedKeys.add(key)
                 continue
             }
             Thread.sleep(300)
+            if (!profileMatches(profileId)) return null
             if (ActivePathChecker.check(3000)) {
-                AppRepository.setManualNodeKey(subscriptionId, key)
-                AppRepository.setLastGoodNodeKey(subscriptionId, key)
+                if (!profileMatches(profileId)) return null
+                recordAutoSelection(subscriptionId, key)
                 // Remove failed nodes so the healthy fallback is now rank #1 of the persisted pool
                 // and the "节点与评分" first row matches the active node.
-                AppRepository.demoteNodes(subscriptionId, failedKeys)
-                AppRepository.loadPool(subscriptionId)?.let { remaining ->
-                    syncActivePool(subscriptionId, remaining)
+                AppRepository.demoteNodes(subscriptionId, profileId, failedKeys)
+                AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
+                    syncActivePool(subscriptionId, profileId, remaining)
                 }
                 VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
                 return key
             }
             failedKeys.add(key)
         }
-        if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null) {
-            switchToNodeKey(originalKey)
+        if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null &&
+            profileMatches(profileId)
+        ) {
+            switchToNodeKey(originalKey, profileId)
         }
         VapkRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
         return null
@@ -601,12 +773,19 @@ class VapkVpnService : VpnService() {
         @Volatile
         private var instance: VapkVpnService? = null
 
-        fun switchNode(nodeKey: String): Boolean = instance?.switchToNodeKey(nodeKey) ?: false
-        fun reloadWithPool(subscriptionId: String, pool: CandidatePool, selectedKey: String): Boolean =
-            instance?.reloadCoreWithPool(subscriptionId, pool, selectedKey) ?: false
-        fun syncActivePool(subscriptionId: String, pool: CandidatePool) {
-            instance?.syncActivePool(subscriptionId, pool)
+        fun switchNode(nodeKey: String, profileId: String? = null): Boolean =
+            instance?.switchToNodeKey(nodeKey, profileId) ?: false
+        fun reloadWithPool(
+            subscriptionId: String,
+            profileId: String,
+            pool: CandidatePool,
+            selectedKey: String,
+        ): Boolean = instance?.reloadCoreWithPool(subscriptionId, profileId, pool, selectedKey) ?: false
+        fun syncActivePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+            instance?.syncActivePool(subscriptionId, profileId, pool)
         }
+        fun updateActiveScore(profileId: String, record: NodeScoreRecord): Boolean =
+            instance?.updateActiveScoreForProfile(profileId, record) ?: false
         fun isRunningInstance(): Boolean = instance?.isConnected() == true
     }
 }

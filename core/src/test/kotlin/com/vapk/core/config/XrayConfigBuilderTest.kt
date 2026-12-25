@@ -52,6 +52,27 @@ class XrayConfigBuilderTest {
     )
 
     @Test
+    fun catalogOnlyEmptyGroupsRulesStillBuildsConfigFromRuleMode() {
+        val builder = XrayConfigBuilder()
+        val result = builder.build(
+            XrayBuildRequest(
+                nodes = listOf(ssNode),
+                activeNodeKey = ssNode.uniqueKey(),
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                providerRules = emptyList(),
+                gfwRules = emptyList(),
+                preserveProviderRules = true,
+                tunEnabled = true,
+            )
+        )
+        val root = JSONObject(result.json)
+        assertEquals("tun", root.getJSONArray("inbounds").getJSONObject(0).getString("protocol"))
+        assertTrue(root.getJSONArray("outbounds").length() >= 4)
+        assertTrue(root.getJSONObject("routing").getJSONArray("rules").length() > 0)
+        assertEquals(ssNode.uniqueKey(), result.tagsByNodeKey.keys.single())
+    }
+
+    @Test
     fun buildsValidXrayConfigWithTunBalancerApiAndAllProtocols() {
         val builder = XrayConfigBuilder()
         val rules = listOf(

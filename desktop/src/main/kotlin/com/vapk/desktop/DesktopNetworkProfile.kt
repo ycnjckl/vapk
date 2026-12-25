@@ -1,0 +1,259 @@
+package com.vapk.desktop
+
+import com.vapk.core.profile.NetworkProfile
+import java.io.File
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Windows/desktop network-profile fingerprinting.
+ *
+ * Uses interface name + MAC + non-link-local subnets + default gateway. Virtual/loopback/VPN
+ * adapters are ignored. Default gateways come from `route print -4` on Windows and
+ * `ip route show default` elsewhere with a hard timeout; failures degrade to interface-only data.
+ */
+object DesktopNetworkProfile {
+    private const val VERSION_TAG = "desktop-v1"
+    private const val COMMAND_TIMEOUT_MS = 1500L
+    private const val CACHE_TTL_MS = 2000L
+
+    data class Snapshot(
+        val interfaceName: String? = null,
+        val mac: String? = null,
+        val subnets: List<String> = emptyList(),
+        val gateways: List<String> = emptyList(),
+    )
+
+    data class RouteEntry(
+        val gateway: String,
+        val interfaceName: String? = null,
+        val interfaceAddress: String? = null,
+    )
+
+    private val cacheLock = Any()
+    private var cachedAt = 0L
+    private var cachedId: String? = null
+
+    fun currentProfileId(): String {
+        val override = normalizeOverride(System.getenv("VAPK_NETWORK_PROFILE"))
+        if (override != null) return override
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val cached = cachedId
+            if (cached != null && now - cachedAt in 0..CACHE_TTL_MS) return cached
+        }
+        val id = runCatching { profileIdOf(resolveSnapshot()) }.getOrDefault(NetworkProfile.DEFAULT_PROFILE_ID)
+        synchronized(cacheLock) {
+            cachedAt = System.currentTimeMillis()
+            cachedId = id
+        }
+        return id
+    }
+
+    fun normalizeOverride(value: String?): String? =
+        value?.trim()?.lowercase(Locale.ROOT)?.takeIf { NetworkProfile.isValidId(it) }
+
+    /** Pure fingerprint builder (unit-testable). */
+    fun profileIdOf(snapshot: Snapshot?): String {
+        if (snapshot == null) return NetworkProfile.DEFAULT_PROFILE_ID
+        val iface = snapshot.interfaceName?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() && !isIgnoredInterface(it) }
+        val mac = snapshot.mac?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val subnets = snapshot.subnets.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.distinct().sorted()
+        val gateways = snapshot.gateways.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.distinct().sorted()
+        if (iface == null && mac == null && subnets.isEmpty() && gateways.isEmpty()) {
+            return NetworkProfile.DEFAULT_PROFILE_ID
+        }
+        val parts = ArrayList<String>()
+        parts.add(VERSION_TAG)
+        if (iface != null) parts.add(iface)
+        if (mac != null) parts.add(mac)
+        parts.addAll(subnets)
+        parts.addAll(gateways)
+        if (parts.size <= 1) return NetworkProfile.DEFAULT_PROFILE_ID
+        return NetworkProfile.idOf(*parts.toTypedArray())
+    }
+
+    fun isIgnoredInterface(name: String, displayName: String? = null): Boolean {
+        val lower = name.trim().lowercase(Locale.ROOT)
+        if (Regex("^lo\\d*$").matches(lower)) return true
+        val ignoredPrefixes = listOf("tun", "tap", "ppp", "wg", "utun", "ipsec", "gif", "stf", "awdl", "llw")
+        if (ignoredPrefixes.any { lower.startsWith(it) }) return true
+        val display = displayName.orEmpty().trim().lowercase(Locale.ROOT)
+        val vpnKeywords = listOf(
+            "wireguard", "tailscale", "zerotier", "vpn", "wintun", "tap",
+            "loopback", "virtualbox", "vmware", "hyper-v", "vethernet",
+        )
+        return vpnKeywords.any { keyword -> display.contains(keyword) || lower.contains(keyword) }
+    }
+
+    private data class InterfaceInfo(
+        val name: String,
+        val mac: String?,
+        val subnets: List<String>,
+        val addresses: Set<String>,
+    )
+
+    private fun resolveSnapshot(): Snapshot {
+        val interfaces = enumerateInterfaces()
+        if (interfaces.isEmpty()) return Snapshot()
+        val routes = fetchDefaultRoutes()
+        val matched = interfaces.map { info ->
+            val route = routes.firstOrNull { route ->
+                (route.interfaceName != null && route.interfaceName.equals(info.name, ignoreCase = true)) ||
+                    (route.interfaceAddress != null && info.addresses.any { it.equals(route.interfaceAddress, ignoreCase = true) })
+            }
+            info to route
+        }.sortedWith(
+            compareBy<Pair<InterfaceInfo, RouteEntry?>> { it.second == null }
+                .thenBy { it.first.name.lowercase(Locale.ROOT) },
+        )
+        val (primary, route) = matched.first()
+        // Only use a default gateway when it belongs to the selected primary interface; if
+        // route parsing failed or no interface matched, fall back to interface+MAC+subnet only.
+        val gateways = route?.let { listOf(it.gateway) } ?: emptyList()
+        return Snapshot(
+            interfaceName = primary.name,
+            mac = primary.mac,
+            subnets = primary.subnets,
+            gateways = gateways,
+        )
+    }
+
+    private fun enumerateInterfaces(): List<InterfaceInfo> {
+        val out = ArrayList<InterfaceInfo>()
+        val all = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }.getOrDefault(emptyList())
+        for (ni in all) {
+            val name = runCatching { ni.name }.getOrNull() ?: continue
+            val displayName = runCatching { ni.displayName }.getOrNull()
+            if (isIgnoredInterface(name, displayName)) continue
+            if (runCatching { ni.isLoopback }.getOrDefault(true)) continue
+            if (runCatching { ni.isVirtual }.getOrDefault(true)) continue
+            if (runCatching { !ni.isUp }.getOrDefault(true)) continue
+            val mac = runCatching {
+                ni.hardwareAddress?.takeIf { it.isNotEmpty() }?.joinToString("") { b ->
+                    "%02x".format(Locale.ROOT, b.toInt() and 0xFF)
+                }
+            }.getOrNull()
+            val subnets = LinkedHashSet<String>()
+            val addresses = LinkedHashSet<String>()
+            runCatching { ni.interfaceAddresses }.getOrNull().orEmpty().forEach { ia ->
+                val address = ia.address ?: return@forEach
+                if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isMulticastAddress) return@forEach
+                addresses.add(address.hostAddress?.lowercase(Locale.ROOT) ?: return@forEach)
+                NetworkProfile.subnetKey(address.address, ia.networkPrefixLength.toInt())
+                    ?.let(subnets::add)
+            }
+            if (addresses.isEmpty()) continue
+            out.add(
+                InterfaceInfo(
+                    name = name,
+                    mac = mac,
+                    subnets = subnets.sorted(),
+                    addresses = addresses,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun fetchDefaultRoutes(): List<RouteEntry> {
+        val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+        return if (os.contains("win")) {
+            parseWindowsRoutePrint(runCommand("route", "print", "-4").orEmpty())
+        } else {
+            parseIpRouteDefault(runCommand("ip", "route", "show", "default").orEmpty())
+        }
+    }
+
+    private fun runCommand(vararg command: String): String? {
+        var process: Process? = null
+        return try {
+            val started = ProcessBuilder(*command)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+            process = started
+            val output = StringBuilder()
+            val reader = Thread {
+                runCatching {
+                    started.inputStream.bufferedReader().use { input ->
+                        val buffer = CharArray(4096)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            synchronized(output) { output.append(buffer, 0, read) }
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = started.waitFor(COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                started.destroyForcibly()
+                return null
+            }
+            runCatching { reader.join(200) }
+            synchronized(output) { output.toString() }
+        } catch (_: Throwable) {
+            runCatching { process?.destroyForcibly() }
+            null
+        }
+    }
+
+    /**
+     * Parses `route print -4` default rows:
+     * `0.0.0.0    0.0.0.0    192.168.1.1    192.168.1.23    25`
+     * The fourth column is the local interface address; rows without a numeric gateway are skipped.
+     */
+    fun parseWindowsRoutePrint(output: String): List<RouteEntry> {
+        val out = ArrayList<RouteEntry>()
+        output.lineSequence().forEach { line ->
+            val tokens = line.trim().split(Regex("\\s+"))
+            if (tokens.size < 4) return@forEach
+            if (tokens[0] != "0.0.0.0" || tokens[1] != "0.0.0.0") return@forEach
+            val gateway = tokens[2].takeIf { isIpLiteral(it) } ?: return@forEach
+            val ifaceAddress = tokens[3].takeIf { isIpLiteral(it) }
+            out.add(RouteEntry(gateway = gateway, interfaceAddress = ifaceAddress))
+        }
+        return out.distinct()
+    }
+
+    /**
+     * Parses `ip route show default` rows, e.g.
+     * `default via 192.168.1.1 dev wlan0 proto dhcp ...`
+     */
+    fun parseIpRouteDefault(output: String): List<RouteEntry> {
+        val out = ArrayList<RouteEntry>()
+        output.lineSequence().forEach { line ->
+            val tokens = line.trim().split(Regex("\\s+"))
+            if (tokens.firstOrNull() != "default") return@forEach
+            val viaIndex = tokens.indexOf("via")
+            if (viaIndex < 0 || viaIndex + 1 >= tokens.size) return@forEach
+            val gateway = tokens[viaIndex + 1].takeIf { isIpLiteral(it) } ?: return@forEach
+            val devIndex = tokens.indexOf("dev")
+            val dev = if (devIndex >= 0 && devIndex + 1 < tokens.size) tokens[devIndex + 1] else null
+            out.add(RouteEntry(gateway = gateway, interfaceName = dev))
+        }
+        return out.distinct()
+    }
+
+    fun isIpLiteral(value: String): Boolean {
+        val v = value.trim().substringBefore('%')
+        if (v.isEmpty()) return false
+        if (v.contains(':')) {
+            // Multiple colons make this an IPv6 literal; validate without DNS resolution.
+            if (v.count { it == ':' } < 2) return false
+            if (!v.matches(Regex("^[0-9a-fA-F:.]+$"))) return false
+            return runCatching { InetAddress.getByName(v).address.size == 16 }.getOrDefault(false)
+        }
+        val parts = v.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.toIntOrNull() ?: -1) in 0..255
+        }
+    }
+}

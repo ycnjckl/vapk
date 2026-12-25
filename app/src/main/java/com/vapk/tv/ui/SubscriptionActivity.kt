@@ -345,6 +345,7 @@ class SubscriptionActivity : Activity() {
             .setNegativeButton("取消", null)
             .setPositiveButton("删除") { _, _ ->
                 AppRepository.deleteSubscription(sub.id)
+                BackgroundUpdateManager.clearProfileCooldowns(sub.id)
                 VapkRuntime.refreshSubscriptionInfo()
                 reload()
             }

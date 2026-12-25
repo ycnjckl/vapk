@@ -7,7 +7,8 @@ Windows 版本用于替代原先的 Xray/Python 脚本（`update_best_nodes.py` 
 - Clash YAML 订阅管理（智能分流 / 使用订阅自带规则 / 全部走代理）；
 - 首次添加订阅自动刷新；找到第一个可用节点即先连接，后台继续完整测速并热切换到更优节点；
 - 后台定时刷新测速、节点评分/稳定性复测、手动锁定节点；
-- 当前节点健康检查失败时按优选池顺序快速回退，并移出失败节点；
+- 多网络画像：按接口/MAC/子网/默认网关本地生成 profile，每个 profile 独立保存优选池与评分，切换网络自动复用对应缓存；新网络可从其他 profile/legacy 注入候选并后台刷新，不重复全量扫描；
+- 当前节点健康检查失败时按优选池顺序快速回退，并移出失败节点（只影响当前 profile，不删除订阅级节点目录）；
 - 出口 IP/地区检测与节点 IP 属地显示（与 Android 共用 core 服务）；
 - 本地 SOCKS5（默认 `127.0.0.1:12808`）与 HTTP（默认 `127.0.0.1:12809`）代理；
 - **Windows 系统代理开关默认关闭**：平时可继续用 Chrome 代理插件指向本地端口，偶尔需要时再勾选开关；关闭软件或断开连接会自动恢复原代理设置；
@@ -24,7 +25,7 @@ Windows 版本用于替代原先的 Xray/Python 脚本（`update_best_nodes.py` 
    - HTTP：`127.0.0.1:12809`
 5. 仅当本机程序需要跟随系统代理时，在首页打开“设为 Windows 系统代理”。
 
-数据目录：`%APPDATA%\Vapk`（配置、订阅缓存、日志与规则文件）。
+数据目录：`%APPDATA%\Vapk`（配置、订阅缓存、日志与规则文件）。多网络画像数据位于 `profiles\<订阅ID>\`（每 profile 的 `pool_<profileId>.bin`/`scores_<profileId>.bin` 与订阅级 `catalog.bin`），profile 状态记录在 `state.properties` 的 `lastUpdate_<订阅ID>_<profileId>`；旧版 `pool_<订阅ID>.bin`/`scores_<订阅ID>.bin` 作为只读 legacy seed 回退。默认网关通过 `route print -4`（Windows）或 `ip route show default`（测试环境）短超时获取，失败时降级为接口+MAC+子网；测试/排障可用环境变量 `VAPK_NETWORK_PROFILE` 指定 16 位 hex profileId。
 
 ## 本地构建
 

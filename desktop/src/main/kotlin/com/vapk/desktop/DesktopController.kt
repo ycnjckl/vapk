@@ -8,15 +8,20 @@ import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.net.SocksHttpClient
+import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileRefreshCooldown
 import com.vapk.core.refresh.ProbeSessionFactory
 import com.vapk.core.refresh.RefreshEngine
 import com.vapk.core.refresh.RefreshPreferences
 import com.vapk.core.refresh.RefreshRuntime
 import com.vapk.core.refresh.RefreshStore
+import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.rules.GfwListParser
 import com.vapk.core.rules.RuleAssetUpdater
 import com.vapk.core.startup.CachedNodeEntry
+import com.vapk.core.startup.StartupPlan
 import com.vapk.core.startup.StartupPlanner
+import com.vapk.core.subscription.NodeCatalogSnapshot
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -86,30 +91,63 @@ object DesktopRuntime {
 object DesktopController {
     private val refreshExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "vapk-refresh").apply { isDaemon = true } }
     private val controlExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "vapk-control").apply { isDaemon = true } }
+    private val retryScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "vapk-retry").apply { isDaemon = true }
+    }
     private val refreshQueued = AtomicBoolean(false)
     @Volatile private var periodic: ScheduledExecutorService? = null
     @Volatile private var xrayProcess: Process? = null
     @Volatile private var activeNode: ProxyNode? = null
     @Volatile private var activePool: CandidatePool? = null
     @Volatile private var activeSubId: String? = null
+    @Volatile private var activeProfileId: String? = null
+    @Volatile private var activePoolProfileId: String? = null
     @Volatile private var pendingConnect = false
     @Volatile private var connecting = false
     @Volatile private var shuttingDown = false
     @Volatile private var healthFailures = 0
+    private val retryLock = Any()
+    private var retryGeneration = 0L
+    private var retryFuture: java.util.concurrent.ScheduledFuture<*>? = null
     private var initialized = false
+    private const val PROFILE_REFRESH_COOLDOWN_MS = 5 * 60_000L
+    private val refreshCooldown = ProfileRefreshCooldown(PROFILE_REFRESH_COOLDOWN_MS)
 
     private val refreshStore = object : RefreshStore {
         override fun loadSubscription(subscriptionId: String): SubscriptionConfig? =
             DesktopStore.loadSubscriptions().firstOrNull { it.id == subscriptionId }
 
-        override fun loadPool(subscriptionId: String): CandidatePool? =
-            DesktopStore.loadPool(subscriptionId)
+        override fun currentProfileId(): String = DesktopNetworkProfile.currentProfileId()
 
-        override fun loadScores(subscriptionId: String): List<NodeScoreRecord> =
-            DesktopStore.loadScores(subscriptionId)
+        override fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? =
+            DesktopStore.loadProfilePool(subscriptionId, profileId)
 
-        override fun getLastUpdate(subscriptionId: String): Long? =
-            DesktopStore.getLastUpdate(subscriptionId)
+        override fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool) =
+            DesktopStore.saveProfilePool(subscriptionId, profileId, pool)
+
+        override fun loadProfileScores(subscriptionId: String, profileId: String): List<NodeScoreRecord> =
+            DesktopStore.loadProfileScores(subscriptionId, profileId)
+
+        override fun saveProfileScores(subscriptionId: String, profileId: String, scores: List<NodeScoreRecord>) =
+            DesktopStore.saveProfileScores(subscriptionId, profileId, scores)
+
+        override fun getProfileLastUpdate(subscriptionId: String, profileId: String): Long? =
+            DesktopStore.getProfileLastUpdate(subscriptionId, profileId)
+
+        override fun setProfileLastUpdate(subscriptionId: String, profileId: String, timestamp: Long?) =
+            DesktopStore.setProfileLastUpdate(subscriptionId, profileId, timestamp)
+
+        override fun clearProfile(subscriptionId: String, profileId: String) =
+            DesktopStore.clearProfile(subscriptionId, profileId)
+
+        override fun loadSeedSnapshot(subscriptionId: String, excludeProfileId: String): SeedSnapshot? =
+            DesktopStore.loadSeedSnapshot(subscriptionId, excludeProfileId)
+
+        override fun loadNodeCatalog(subscriptionId: String): NodeCatalogSnapshot =
+            DesktopStore.loadNodeCatalog(subscriptionId)
+
+        override fun saveNodeCatalog(subscriptionId: String, snapshot: NodeCatalogSnapshot) =
+            DesktopStore.saveNodeCatalog(subscriptionId, snapshot)
 
         override fun getActiveSubscriptionId(): String? =
             DesktopStore.getActiveSubscriptionId()
@@ -134,15 +172,6 @@ object DesktopController {
         override fun addTestBytesUsedToday(subscriptionId: String, bytes: Long) =
             DesktopStore.addTestBytesUsedToday(subscriptionId, bytes)
 
-        override fun savePool(subscriptionId: String, pool: CandidatePool) =
-            DesktopStore.savePool(subscriptionId, pool)
-
-        override fun saveScores(subscriptionId: String, scores: List<NodeScoreRecord>) =
-            DesktopStore.saveScores(subscriptionId, scores)
-
-        override fun setLastUpdate(subscriptionId: String, timestamp: Long) =
-            DesktopStore.setLastUpdate(subscriptionId, timestamp)
-
         override fun upsertSubscription(config: SubscriptionConfig) =
             DesktopStore.upsertSubscription(config)
     }
@@ -158,10 +187,23 @@ object DesktopController {
         override fun setUpdateState(running: Boolean, status: String) =
             DesktopRuntime.setUpdateState(running, status)
 
-        override fun switchToNode(subscriptionId: String, pool: CandidatePool, nodeKey: String): Boolean =
-            switchNodeBlocking(subscriptionId, pool, nodeKey)
+        override fun switchToNode(
+            subscriptionId: String,
+            profileId: String,
+            pool: CandidatePool,
+            nodeKey: String,
+        ): Boolean {
+            if (DesktopNetworkProfile.currentProfileId() != profileId) return false
+            val current = activeProfileId
+            if (current != null && current != profileId) return false
+            return switchNodeBlocking(subscriptionId, profileId, pool, nodeKey, updateManualKey = true)
+        }
 
-        override fun updateActiveScore(record: NodeScoreRecord) {
+        override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {
+            if (DesktopNetworkProfile.currentProfileId() != profileId) return
+            val current = activeProfileId
+            if (current != null && current != profileId) return
+            if (DesktopRuntime.state().activeNodeKey != record.nodeKey) return
             DesktopRuntime.update {
                 it.copy(
                     activeLabel = record.label,
@@ -171,12 +213,23 @@ object DesktopController {
             }
         }
 
-        override fun onEarlyUsable(subscriptionId: String, nodeKey: String) {
+        override fun onEarlyUsable(subscriptionId: String, profileId: String, nodeKey: String) {
+            if (DesktopNetworkProfile.currentProfileId() != profileId) return
             if (pendingConnect && DesktopStore.getActiveSubscriptionId() == subscriptionId) connect()
         }
 
-        override fun syncActivePool(subscriptionId: String, pool: CandidatePool) {
-            if (activeSubId == subscriptionId) activePool = pool
+        override fun syncActivePool(
+            subscriptionId: String,
+            profileId: String,
+            pool: CandidatePool,
+        ) {
+            if (DesktopNetworkProfile.currentProfileId() != profileId) return
+            val current = activeProfileId
+            if (current != null && current != profileId) return
+            if (activeSubId == subscriptionId) {
+                activePoolProfileId = profileId
+                activePool = pool
+            }
         }
     }
 
@@ -227,13 +280,18 @@ object DesktopController {
         if (shuttingDown) return
         shuttingDown = true
         pendingConnect = false
+        cancelPendingRetry()
         stopPeriodic()
         runCatching { if (DesktopRuntime.state().systemProxyEnabled) WindowsProxyManager.disable() }
         xrayProcess?.let { XrayProcess.stop(it) }
         xrayProcess = null
         refreshExecutor.shutdownNow()
         controlExecutor.shutdownNow()
+        retryScheduler.shutdownNow()
     }
+
+    private fun profileMatches(profileId: String): Boolean =
+        DesktopNetworkProfile.currentProfileId() == profileId
 
     fun connect() {
         val sub = DesktopStore.activeSubscription()
@@ -243,7 +301,10 @@ object DesktopController {
         }
         refreshSubscriptionInfo()
         if (DesktopRuntime.state().running || connecting) return
-        val pool = DesktopStore.loadPool(sub.id)
+        val profileId = DesktopStore.currentProfileId()
+        val ownPool = DesktopStore.loadProfilePool(sub.id, profileId)
+        val seed = if (ownPool == null) DesktopStore.loadSeedSnapshot(sub.id, profileId) else null
+        val pool = ownPool ?: seed?.pool
         if (pool == null || pool.nodes.isEmpty()) {
             pendingConnect = true
             DesktopRuntime.update { it.copy(statusText = "等待可用节点...", lastError = null) }
@@ -253,13 +314,16 @@ object DesktopController {
         }
         pendingConnect = false
         connecting = true
+        activeProfileId = profileId
         DesktopRuntime.update { it.copy(statusText = "连接中...", lastError = null, connecting = true) }
         controlExecutor.execute {
             try {
-                connectNow(sub, pool)
+                connectNow(sub, profileId, pool)
             } catch (t: Throwable) {
                 val msg = t.message ?: t.javaClass.simpleName
                 stopCore()
+                activeProfileId = null
+                activePoolProfileId = null
                 DesktopRuntime.update {
                     it.copy(running = false, statusText = "连接失败", lastError = msg, connecting = false)
                 }
@@ -270,9 +334,9 @@ object DesktopController {
         }
     }
 
-    private fun connectNow(sub: SubscriptionConfig, pool: CandidatePool) {
+    private fun connectNow(sub: SubscriptionConfig, profileId: String, pool: CandidatePool) {
         val prefs = DesktopStore.loadPrefs()
-        val scores = DesktopStore.loadScores(sub.id)
+        val scores = DesktopStore.loadProfileScores(sub.id, profileId)
         val history = scores.map { s ->
             CachedNodeEntry(
                 nodeKey = s.nodeKey,
@@ -286,19 +350,35 @@ object DesktopController {
             )
         }
         val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
-        val plan = StartupPlanner.plan(
-            nodes = pool.nodes,
-            history = history,
-            lastGoodKey = if (prefs.autoSelect) topCachedKey else DesktopStore.getLastGoodNodeKey(sub.id),
-            manualKey = if (prefs.autoSelect) null else DesktopStore.getManualNodeKey(sub.id),
-        )
+        val manualKey = if (prefs.autoSelect) null else DesktopStore.getManualNodeKey(sub.id)
+        val manualInPool = manualKey != null && pool.nodes.any { it.uniqueKey() == manualKey }
+        val plan = if (!prefs.autoSelect && !manualInPool) {
+            val firstKey = pool.nodes.first().uniqueKey()
+            StartupPlan(
+                primaryKey = firstKey,
+                fallbackKeys = pool.nodes.map { it.uniqueKey() }.filter { it != firstKey },
+                reason = "temporary first node (manual lock not in this profile pool)",
+            )
+        } else {
+            StartupPlanner.plan(
+                nodes = pool.nodes,
+                history = history,
+                lastGoodKey = if (prefs.autoSelect) topCachedKey else manualKey,
+                manualKey = manualKey,
+            )
+        }
         val tried = LinkedHashSet<String>()
         val failedKeys = LinkedHashSet<String>()
         var key = plan.primaryKey ?: pool.nodes.firstOrNull()?.uniqueKey()
         var lastError: String? = null
         var attempts = 0
+        var profileChanged = false
         val maxAttempts = maxOf(4, pool.nodes.size)
         while (key != null && attempts < maxAttempts) {
+            if (!profileMatches(profileId)) {
+                profileChanged = true
+                break
+            }
             tried.add(key)
             attempts++
             val node = pool.nodes.firstOrNull { it.uniqueKey() == key }
@@ -310,13 +390,26 @@ object DesktopController {
             try {
                 startCore(sub, pool, node, prefs)
                 if (healthCheck(prefs, 7000)) {
-                    if (failedKeys.isNotEmpty()) DesktopStore.demoteNodes(sub.id, failedKeys)
-                    val syncedPool = if (failedKeys.isNotEmpty()) DesktopStore.loadPool(sub.id) ?: pool else pool
+                    if (!profileMatches(profileId)) {
+                        profileChanged = true
+                        stopCore()
+                        break
+                    }
+                    if (failedKeys.isNotEmpty()) DesktopStore.demoteNodes(sub.id, profileId, failedKeys)
+                    val syncedPool = if (failedKeys.isNotEmpty()) {
+                        DesktopStore.loadProfilePool(sub.id, profileId) ?: pool
+                    } else pool
                     activeNode = node
                     activePool = syncedPool
                     activeSubId = sub.id
-                    DesktopStore.setLastGoodNodeKey(sub.id, key)
-                    DesktopStore.setManualNodeKey(sub.id, key)
+                    activeProfileId = profileId
+                    activePoolProfileId = profileId
+                    if (profileMatches(profileId)) {
+                        if (prefs.autoSelect) {
+                            DesktopStore.setManualNodeKey(sub.id, key)
+                            DesktopStore.setLastGoodNodeKey(sub.id, key)
+                        }
+                    }
                     val score = scores.firstOrNull { it.nodeKey == key }
                     DesktopRuntime.update {
                         it.copy(
@@ -336,6 +429,10 @@ object DesktopController {
                         )
                     }
                     startPeriodic(sub.id)
+                    // Seed/catalog-only connection: immediately schedule building this profile's own pool.
+                    if (DesktopStore.loadProfilePool(sub.id, profileId) == null) {
+                        maybeRefreshIfStale(sub.id)
+                    }
                     return
                 }
                 lastError = "节点 ${node.name} 连接检查失败"
@@ -348,6 +445,21 @@ object DesktopController {
             }
             key = StartupPlanner.nextFallback(plan, tried)
         }
+        if (profileChanged) {
+            activeProfileId = null
+            activePoolProfileId = null
+            DesktopRuntime.update {
+                it.copy(
+                    running = false,
+                    statusText = "未连接",
+                    lastError = "网络已切换，连接已取消",
+                    connecting = false,
+                )
+            }
+            return
+        }
+        activeProfileId = null
+        activePoolProfileId = null
         DesktopRuntime.update {
             it.copy(
                 running = false,
@@ -360,6 +472,10 @@ object DesktopController {
 
     fun disconnect() {
         pendingConnect = false
+        activeProfileId = null
+        activePoolProfileId = null
+        activePool = null
+        cancelPendingRetry()
         stopPeriodic()
         val wasSystemProxy = DesktopRuntime.state().systemProxyEnabled
         if (wasSystemProxy) runCatching { WindowsProxyManager.disable() }
@@ -495,19 +611,33 @@ object DesktopController {
                 if (shuttingDown || !DesktopRuntime.state().running || DesktopRuntime.state().updateRunning) {
                     return@scheduleWithFixedDelay
                 }
+                val profileId = DesktopNetworkProfile.currentProfileId()
+                if (profileId != activeProfileId) {
+                    // Drop the old profile's pool before switching: its nodes must never be used
+                    // for failover or demotion under the new profile.
+                    activeProfileId = profileId
+                    activePool = null
+                    activePoolProfileId = null
+                    healthFailures = 0
+                    val hasOwnPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
+                        ?.nodes?.isNotEmpty() == true
+                    handleProfileChange(subscriptionId, profileId)
+                    if (hasOwnPool) maybeRefreshIfStale(subscriptionId)
+                    return@scheduleWithFixedDelay
+                }
                 val prefs = DesktopStore.loadPrefs()
                 if (healthCheck(prefs, 5000)) {
                     healthFailures = 0
                 } else {
                     val failedKey = DesktopRuntime.state().activeNodeKey
-                    val fallback = tryOrderedPoolFailover(subscriptionId, failedKey)
+                    val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey)
                     if (fallback) {
                         healthFailures = 0
                     } else {
                         healthFailures += 1
                         if (healthFailures >= 2) {
                             healthFailures = 0
-                            refreshSubscription(subscriptionId, notifyIfRunning = true)
+                            requestProfileRefresh(subscriptionId, profileId)
                         }
                     }
                 }
@@ -517,34 +647,213 @@ object DesktopController {
         }, 2, 2, TimeUnit.MINUTES)
     }
 
+    private fun handleProfileChange(subscriptionId: String, profileId: String) {
+        val ownPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
+        val seed = if (ownPool == null) DesktopStore.loadSeedSnapshot(subscriptionId, profileId) else null
+        val effective = when {
+            ownPool != null && ownPool.nodes.isNotEmpty() -> ownPool
+            ownPool == null -> seed?.pool?.takeIf { it.nodes.isNotEmpty() }
+            else -> null
+        }
+        if (effective == null) {
+            activePool = null
+            activePoolProfileId = null
+            pendingConnect = true
+            markDisconnectedAfterSwitchFailure("网络已切换，等待节点池...")
+            scheduleProfileRefreshOrRetry(subscriptionId, profileId)
+            return
+        }
+        val prefs = DesktopStore.loadPrefs()
+        val manualKey = DesktopStore.getManualNodeKey(subscriptionId)
+        val targetKey = if (prefs.autoSelect) {
+            effective.nodes.first().uniqueKey()
+        } else {
+            manualKey?.takeIf { key -> effective.nodes.any { it.uniqueKey() == key } }
+                ?: effective.nodes.first().uniqueKey()
+        }
+        val switched = switchNodeBlocking(
+            subscriptionId = subscriptionId,
+            profileId = profileId,
+            pool = effective,
+            nodeKey = targetKey,
+            updateManualKey = prefs.autoSelect,
+            restoreOnFailure = false,
+        )
+        if (!switched) {
+            activePool = null
+            activePoolProfileId = null
+            // Keep waiting for the new profile's refresh instead of retrying old-profile nodes.
+            pendingConnect = true
+            scheduleProfileRefreshOrRetry(subscriptionId, profileId)
+        } else if (ownPool == null) {
+            // Seed/catalog pools are only a temporary bridge: schedule building this profile's own pool.
+            scheduleProfileRefreshOrRetry(subscriptionId, profileId)
+        }
+    }
+
+    private fun cancelPendingRetry() {
+        synchronized(retryLock) {
+            retryGeneration++
+            retryFuture?.cancel(false)
+            retryFuture = null
+        }
+    }
+
+    private fun scheduleRetry(delayMs: Long, block: () -> Unit) {
+        if (shuttingDown) return
+        synchronized(retryLock) {
+            retryFuture?.cancel(false)
+            retryGeneration++
+            val generation = retryGeneration
+            retryFuture = runCatching {
+                retryScheduler.schedule({
+                    val run = synchronized(retryLock) {
+                        if (generation != retryGeneration) {
+                            false
+                        } else {
+                            retryFuture = null
+                            true
+                        }
+                    }
+                    if (run && !shuttingDown) block()
+                }, delayMs, TimeUnit.MILLISECONDS)
+            }.getOrNull()
+        }
+    }
+
+    private fun runProfileRetry(subscriptionId: String, profileId: String) {
+        if (DesktopStore.activeSubscription()?.id != subscriptionId) return
+        val currentProfile = DesktopNetworkProfile.currentProfileId()
+        if (currentProfile != profileId) {
+            // Network changed again before the cooldown expired: schedule for the new current
+            // profile instead of silently dropping the pending connect.
+            if (pendingConnect || DesktopRuntime.state().running) {
+                scheduleProfileRefreshOrRetry(subscriptionId, currentProfile)
+            }
+            return
+        }
+        if (pendingConnect) {
+            val effective = DesktopStore.loadEffectivePool(subscriptionId)
+            if (!effective?.nodes.isNullOrEmpty()) {
+                connect()
+                return
+            }
+        }
+        maybeRefreshIfStale(subscriptionId)
+    }
+
+    private fun scheduleProfileRefreshOrRetry(subscriptionId: String, profileId: String) {
+        if (shuttingDown) return
+        cancelPendingRetry()
+        val now = System.currentTimeMillis()
+        val remaining = refreshCooldown.remainingMs(subscriptionId, profileId, now)
+        if (remaining > 0L) {
+            scheduleRetry(remaining + 100L) { runProfileRetry(subscriptionId, profileId) }
+        } else if (!requestProfileRefresh(subscriptionId, profileId)) {
+            // Another subscription may currently occupy the single refresh executor; retry
+            // shortly instead of leaving a pendingConnect with no future scheduling.
+            if (pendingConnect || DesktopRuntime.state().running) {
+                scheduleRetry(10_000L) {
+                    if (pendingConnect || DesktopRuntime.state().running) {
+                        scheduleProfileRefreshOrRetry(
+                            subscriptionId,
+                            DesktopNetworkProfile.currentProfileId(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun recoverAfterProfileChange(subscriptionId: String, reason: String?) {
+        markDisconnectedAfterSwitchFailure(reason)
+        pendingConnect = true
+        val current = DesktopNetworkProfile.currentProfileId()
+        scheduleProfileRefreshOrRetry(subscriptionId, current)
+    }
+
+    private fun requestProfileRefresh(subscriptionId: String, profileId: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (refreshCooldown.isBlocked(subscriptionId, profileId, now)) return false
+        // Only record the cooldown once the refresh was actually queued.
+        if (!refreshSubscription(subscriptionId, notifyIfRunning = true)) return false
+        cancelPendingRetry()
+        refreshCooldown.record(subscriptionId, profileId, now)
+        return true
+    }
+
+    private fun recordAutoSelection(subscriptionId: String, key: String) {
+        if (!DesktopStore.loadPrefs().autoSelect) return
+        DesktopStore.setManualNodeKey(subscriptionId, key)
+        DesktopStore.setLastGoodNodeKey(subscriptionId, key)
+    }
+
     /**
      * Tries the persisted pool in curated best-first order, skipping the failed node, and demotes
      * failed nodes after a healthy fallback is found so the fallback becomes rank #1.
      */
-    private fun tryOrderedPoolFailover(subscriptionId: String, failedKey: String?): Boolean {
-        val pool = activePool ?: DesktopStore.loadPool(subscriptionId) ?: return false
+    private fun tryOrderedPoolFailover(
+        subscriptionId: String,
+        profileId: String,
+        failedKey: String?,
+    ): Boolean {
+        if (!profileMatches(profileId)) {
+            recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消")
+            return false
+        }
+        val pool = (if (activeProfileId == profileId && activePoolProfileId == profileId) activePool else null)
+            ?: DesktopStore.loadProfilePool(subscriptionId, profileId)
+            ?: return false
         val originalKey = DesktopRuntime.state().activeNodeKey ?: failedKey
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
         val failedKeys = LinkedHashSet<String>()
         originalKey?.let { failedKeys.add(it) }
-        for (key in candidates) {
-            if (shuttingDown || !DesktopRuntime.state().running) return false
-            if (DesktopRuntime.state().updateRunning) return false
-            val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
-            DesktopRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
-            if (!switchNodeBlocking(subscriptionId, pool, key)) {
-                failedKeys.add(key)
-                continue
+        var updateFlagged = false
+        try {
+            for (key in candidates) {
+                if (shuttingDown || !DesktopRuntime.state().running) return false
+                if (!profileMatches(profileId)) {
+                    recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消")
+                    return false
+                }
+                // Ignore our own updateRunning flag; only an external refresh should abort.
+                if (refreshQueued.get()) return false
+                if (DesktopRuntime.state().updateRunning && !updateFlagged) return false
+                val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
+                DesktopRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
+                updateFlagged = true
+                if (!switchNodeBlocking(subscriptionId, profileId, pool, key, updateManualKey = false)) {
+                    if (!profileMatches(profileId)) {
+                        recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消")
+                        return false
+                    }
+                    failedKeys.add(key)
+                    continue
+                }
+                if (!profileMatches(profileId)) {
+                    recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消")
+                    return false
+                }
+                recordAutoSelection(subscriptionId, key)
+                if (!profileMatches(profileId)) {
+                    recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消")
+                    return false
+                }
+                DesktopStore.demoteNodes(subscriptionId, profileId, failedKeys)
+                activePool = DesktopStore.loadProfilePool(subscriptionId, profileId) ?: pool
+                activePoolProfileId = profileId
+                updateFlagged = false
+                DesktopRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
+                return true
             }
-            DesktopStore.setManualNodeKey(subscriptionId, key)
-            DesktopStore.setLastGoodNodeKey(subscriptionId, key)
-            DesktopStore.demoteNodes(subscriptionId, failedKeys)
-            activePool = DesktopStore.loadPool(subscriptionId) ?: pool
-            DesktopRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
-            return true
+            updateFlagged = false
+            DesktopRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
+            return false
+        } finally {
+            if (updateFlagged && !refreshQueued.get()) {
+                DesktopRuntime.setUpdateState(false, "已取消备用节点切换")
+            }
         }
-        DesktopRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
-        return false
     }
 
     private fun stopPeriodic() {
@@ -553,13 +862,17 @@ object DesktopController {
     }
 
     fun maybeRefreshIfStale(subscriptionId: String) {
-        val prefs = DesktopStore.loadPrefs()
-        val last = DesktopStore.getLastUpdate(subscriptionId) ?: 0L
+        val profileId = DesktopStore.currentProfileId()
+        val ownPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
+        val last = DesktopStore.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
         val now = System.currentTimeMillis()
+        val prefs = DesktopStore.loadPrefs()
         val intervalMs = prefs.refreshIntervalMinutes * 60_000L
-        if (last > 0L && now - last < intervalMs) return
+        // No own pool, or an empty "attempted" marker, always needs a fresh attempt even if the
+        // marker timestamp is recent; never keep reusing a dead seed or stay empty forever.
+        if (ownPool != null && ownPool.nodes.isNotEmpty() && last > 0L && now - last < intervalMs) return
         if (refreshQueued.get() || DesktopRuntime.state().updateRunning) return
-        refreshSubscription(subscriptionId)
+        requestProfileRefresh(subscriptionId, profileId)
     }
 
     fun refreshActive() {
@@ -572,11 +885,12 @@ object DesktopController {
     }
 
     @Suppress("UNUSED_PARAMETER")
-    fun refreshSubscription(subscriptionId: String, notifyIfRunning: Boolean = false) {
-        if (!refreshQueued.compareAndSet(false, true)) return
+    fun refreshSubscription(subscriptionId: String, notifyIfRunning: Boolean = false): Boolean {
+        if (!refreshQueued.compareAndSet(false, true)) return false
         refreshExecutor.execute {
+            val profileId = DesktopStore.currentProfileId()
             val outcome = try {
-                refreshEngine.refresh(subscriptionId, refreshPreferences())
+                refreshEngine.refresh(subscriptionId, refreshPreferences(), profileId)
             } finally {
                 refreshQueued.set(false)
             }
@@ -588,42 +902,133 @@ object DesktopController {
             DesktopRuntime.setUpdateState(false, outcomeMessage)
             if (outcome.error != null) {
                 DesktopRuntime.setError(outcomeMessage)
-            } else if (pendingConnect) {
-                val activeId = DesktopStore.getActiveSubscriptionId()
-                if ((activeId == null || activeId == subscriptionId) &&
-                    !DesktopStore.loadPool(subscriptionId)?.nodes.isNullOrEmpty()
-                ) {
+                if (pendingConnect) pendingConnect = false
+                return@execute
+            }
+            val activeId = DesktopStore.getActiveSubscriptionId()
+            if (activeId != null && activeId != subscriptionId) return@execute
+            if (outcome.cancelled) {
+                // Profile changed mid-refresh. If waiting to connect, continue on the new current
+                // profile; otherwise the periodic profile-change flow will switch pools/core.
+                if (pendingConnect) {
+                    val effective = DesktopStore.loadEffectivePool(subscriptionId)
+                    if (!effective?.nodes.isNullOrEmpty()) {
+                        connect()
+                    } else {
+                        val current = DesktopStore.currentProfileId()
+                        scheduleProfileRefreshOrRetry(subscriptionId, current)
+                    }
+                }
+                return@execute
+            }
+            val running = DesktopRuntime.state().running
+            val tracked = activeProfileId
+            if (running && tracked != null && tracked != outcome.profileId) {
+                // The refresh committed a profile different from the core's active profile; go
+                // through the profile-change path instead of just changing activeProfileId.
+                controlExecutor.execute {
+                    val current = DesktopNetworkProfile.currentProfileId()
+                    if (DesktopRuntime.state().running && activeProfileId != current) {
+                        activeProfileId = current
+                        activePool = null
+                        activePoolProfileId = null
+                        healthFailures = 0
+                        val hasOwn = DesktopStore.loadProfilePool(subscriptionId, current)
+                            ?.nodes?.isNotEmpty() == true
+                        handleProfileChange(subscriptionId, current)
+                        if (hasOwn) maybeRefreshIfStale(subscriptionId)
+                    }
+                }
+            } else {
+                activeProfileId = outcome.profileId
+            }
+            if (pendingConnect) {
+                val effective = DesktopStore.loadEffectivePool(subscriptionId)
+                if (!effective?.nodes.isNullOrEmpty()) {
                     connect()
+                } else if (outcome.profileId != DesktopStore.currentProfileId()) {
+                    // Refresh finished for an old profile; retry on the current one.
+                    scheduleProfileRefreshOrRetry(subscriptionId, DesktopStore.currentProfileId())
+                } else {
+                    // Refresh succeeded but current profile has no usable nodes; don't remain
+                    // stuck with pendingConnect waiting indefinitely.
+                    pendingConnect = false
                 }
             }
+        }
+        return true
+    }
+
+    private fun markDisconnectedAfterSwitchFailure(message: String?) {
+        stopCore()
+        if (DesktopRuntime.state().systemProxyEnabled) {
+            runCatching { WindowsProxyManager.disable() }
+        }
+        activeNode = null
+        activePool = null
+        activePoolProfileId = null
+        DesktopRuntime.update {
+            it.copy(
+                running = false,
+                statusText = "未连接",
+                activeNodeKey = null,
+                activeNodeName = "",
+                activeServer = "",
+                activePort = 0,
+                activeLabel = "--",
+                activeSpeedMbps = 0.0,
+                activeLatencyMs = -1,
+                systemProxyEnabled = false,
+                lastError = message,
+            )
         }
     }
 
     /** Restart main core with another node/pool; called from refresh or user action. */
     @Synchronized
-    private fun switchNodeBlocking(subscriptionId: String, pool: CandidatePool, nodeKey: String): Boolean {
+    private fun switchNodeBlocking(
+        subscriptionId: String,
+        profileId: String,
+        pool: CandidatePool,
+        nodeKey: String,
+        updateManualKey: Boolean = true,
+        restoreOnFailure: Boolean = true,
+    ): Boolean {
+        if (!profileMatches(profileId)) return false
+        val tracked = activeProfileId
+        if (tracked != null && tracked != profileId) return false
         val sub = DesktopStore.loadSubscriptions().firstOrNull { it.id == subscriptionId } ?: return false
         val node = pool.nodes.firstOrNull { it.uniqueKey() == nodeKey } ?: return false
         val prefs = DesktopStore.loadPrefs()
         val oldNode = activeNode
         val oldPool = activePool
+        val oldPoolProfileId = activePoolProfileId
         val oldSubId = activeSubId
         val oldKey = oldNode?.uniqueKey()
         return try {
             startCore(sub, pool, node, prefs)
             if (!healthCheck(prefs, 6000)) {
                 stopCore()
-                if (oldNode != null && oldPool != null && oldSubId != null) {
+                if (restoreOnFailure && oldNode != null && oldPool != null && oldSubId != null) {
                     runCatching { startCore(sub, oldPool, oldNode, prefs) }
                     DesktopRuntime.update { it.copy(activeNodeKey = oldKey, activeNodeName = oldNode.name) }
+                } else if (!restoreOnFailure) {
+                    markDisconnectedAfterSwitchFailure("节点 ${node.name} 连接检查失败")
                 }
+                false
+            } else if (!profileMatches(profileId) || (activeProfileId != null && activeProfileId != profileId)) {
+                stopCore()
+                recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消")
                 false
             } else {
                 activeNode = node
                 activePool = pool
+                activePoolProfileId = profileId
                 activeSubId = sub.id
-                DesktopStore.setManualNodeKey(subscriptionId, nodeKey)
-                val score = DesktopStore.loadScores(subscriptionId).firstOrNull { it.nodeKey == nodeKey }
+                activeProfileId = profileId
+                if (updateManualKey) DesktopStore.setManualNodeKey(subscriptionId, nodeKey)
+                val score = DesktopStore.loadProfileScores(subscriptionId, profileId)
+                    .firstOrNull { it.nodeKey == nodeKey }
                 DesktopRuntime.update {
                     it.copy(
                         activeNodeKey = nodeKey,
@@ -640,27 +1045,34 @@ object DesktopController {
             }
         } catch (t: Throwable) {
             stopCore()
-            runCatching {
-                if (oldNode != null && oldPool != null && oldSubId != null) {
-                    startCore(sub, oldPool, oldNode, prefs)
-                    DesktopRuntime.update { it.copy(activeNodeKey = oldKey, activeNodeName = oldNode.name) }
+            val message = "切换节点失败：${t.message ?: t.javaClass.simpleName}"
+            if (restoreOnFailure) {
+                runCatching {
+                    if (oldNode != null && oldPool != null && oldSubId != null) {
+                        startCore(sub, oldPool, oldNode, prefs)
+                        activePoolProfileId = oldPoolProfileId
+                        DesktopRuntime.update { it.copy(activeNodeKey = oldKey, activeNodeName = oldNode.name) }
+                    }
                 }
+                DesktopRuntime.setError(message)
+            } else {
+                markDisconnectedAfterSwitchFailure(message)
             }
-            DesktopRuntime.setError("切换节点失败：${t.message ?: t.javaClass.simpleName}")
             false
         }
     }
 
     fun selectNode(nodeKey: String) {
         val sub = DesktopStore.activeSubscription() ?: return
-        val pool = DesktopStore.loadPool(sub.id) ?: return
+        val profileId = DesktopStore.currentProfileId()
+        val pool = DesktopStore.loadEffectivePool(sub.id) ?: return
         val node = pool.nodes.firstOrNull { it.uniqueKey() == nodeKey } ?: return
         val prefs = DesktopStore.loadPrefs()
         if (prefs.autoSelect) DesktopStore.savePrefs(prefs.copy(autoSelect = false))
         DesktopStore.setManualNodeKey(sub.id, nodeKey)
         if (DesktopRuntime.state().running) {
             controlExecutor.execute {
-                switchNodeBlocking(sub.id, pool, nodeKey)
+                switchNodeBlocking(sub.id, profileId, pool, nodeKey, updateManualKey = true)
             }
         } else {
             DesktopRuntime.update {
@@ -701,6 +1113,7 @@ object DesktopController {
             DesktopStore.setActiveSubscriptionId(null)
         }
         DesktopStore.deleteSubscription(id)
+        refreshCooldown.clearSubscription(id)
         if (DesktopStore.getActiveSubscriptionId() == null) {
             DesktopStore.setActiveSubscriptionId(DesktopStore.loadSubscriptions().firstOrNull { it.enabled }?.id)
         }
@@ -719,6 +1132,9 @@ object DesktopController {
         refreshSubscriptionInfo()
         controlExecutor.execute {
             stopCore()
+            activeProfileId = null
+            activePool = null
+            activePoolProfileId = null
             DesktopRuntime.update {
                 it.copy(
                     running = false,
@@ -765,10 +1181,17 @@ object DesktopController {
                 DesktopRuntime.update { it.copy(systemProxyEnabled = false, statusText = "应用新端口...") }
                 controlExecutor.execute {
                     val sub = DesktopStore.activeSubscription()
-                    val pool = sub?.let { DesktopStore.loadPool(it.id) }
+                    val profileId = DesktopStore.currentProfileId()
+                    val pool = sub?.let { DesktopStore.loadEffectivePool(it.id) }
                     val key = DesktopRuntime.state().activeNodeKey
                     if (sub != null && pool != null && key != null) {
-                        val ok = switchNodeBlocking(sub.id, pool, key)
+                        val ok = switchNodeBlocking(
+                            sub.id,
+                            profileId,
+                            pool,
+                            key,
+                            updateManualKey = false,
+                        )
                         if (ok && wasSystemProxy) setSystemProxyEnabled(true)
                     }
                 }
@@ -811,9 +1234,18 @@ object DesktopController {
                 if (DesktopRuntime.state().running) {
                     controlExecutor.execute {
                         val sub = DesktopStore.activeSubscription()
-                        val pool = sub?.let { DesktopStore.loadPool(it.id) }
+                        val profileId = DesktopStore.currentProfileId()
+                        val pool = sub?.let { DesktopStore.loadEffectivePool(it.id) }
                         val key = DesktopRuntime.state().activeNodeKey
-                        if (sub != null && pool != null && key != null) switchNodeBlocking(sub.id, pool, key)
+                        if (sub != null && pool != null && key != null) {
+                            switchNodeBlocking(
+                                sub.id,
+                                profileId,
+                                pool,
+                                key,
+                                updateManualKey = false,
+                            )
+                        }
                     }
                 }
                 DesktopRuntime.setUpdateState(false, "分流规则已更新：${messages.joinToString("; ")}")

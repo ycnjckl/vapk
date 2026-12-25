@@ -25,7 +25,7 @@ Windows 版本用于替代原先的 Xray/Python 脚本（`update_best_nodes.py` 
    - HTTP：`127.0.0.1:12809`
 5. 仅当本机程序需要跟随系统代理时，在首页打开“设为 Windows 系统代理”。
 
-数据目录：`%APPDATA%\Vapk`（配置、订阅缓存、日志与规则文件）。多网络画像数据位于 `profiles\<订阅ID>\`（每 profile 的 `pool_<profileId>.bin`/`scores_<profileId>.bin` 与订阅级 `catalog.bin`），profile 状态记录在 `state.properties` 的 `lastUpdate_<订阅ID>_<profileId>`；旧版 `pool_<订阅ID>.bin`/`scores_<订阅ID>.bin` 作为只读 legacy seed 回退。默认网关通过 `route print -4`（Windows）或 `ip route show default`（测试环境）短超时获取，失败时降级为接口+MAC+子网；测试/排障可用环境变量 `VAPK_NETWORK_PROFILE` 指定 16 位 hex profileId。
+数据目录：`%APPDATA%\Vapk`（配置、订阅缓存、日志与规则文件）。测速排障可查看 `%APPDATA%\Vapk\probe-results.log`（每个节点的延迟、HTTP 状态、字节数、耗时与失败原因）。多网络画像数据位于 `profiles\<订阅ID>\`（每 profile 的 `pool_<profileId>.bin`/`scores_<profileId>.bin` 与订阅级 `catalog.bin`），profile 状态记录在 `state.properties` 的 `lastUpdate_<订阅ID>_<profileId>`；旧版 `pool_<订阅ID>.bin`/`scores_<订阅ID>.bin` 作为只读 legacy seed 回退。默认网关通过 `route print -4`（Windows）或 `ip route show default`（测试环境）短超时获取，失败时降级为接口+MAC+子网；测试/排障可用环境变量 `VAPK_NETWORK_PROFILE` 指定 16 位 hex profileId。
 
 ## 本地构建
 

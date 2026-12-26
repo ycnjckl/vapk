@@ -604,6 +604,27 @@ class RefreshEngineTest {
     }
 
     @Test
+    fun slowReachableNodesAreAlsoKeptAlongsideStrictEligibleNodes() {
+        val store = FakeStore(config()).apply { currentProfile = profileB }
+        val runtime = FakeRuntime()
+        val engine = engine(store, runtime) { node, _ ->
+            if (node.server == nodeA.server) probe(node, 30.0) else probe(node, 1.0)
+        }
+
+        val outcome = engine.refresh("s1", RefreshPreferences(autoSelect = true), profileB)
+
+        assertFalse(outcome.cancelled)
+        assertEquals(2, outcome.eligible)
+        assertTrue(outcome.message.contains("另保留低速可达节点 1 个"))
+        val savedPool = store.pools["s1" to profileB]!!
+        assertEquals(2, savedPool.nodes.size)
+        assertEquals("A", outcome.bestNodeName)
+        val slow = store.scores["s1" to profileB]!!.first { it.nodeName == "B" }
+        assertTrue(slow.eligible)
+        assertTrue(slow.reason.contains("低速可达"))
+    }
+
+    @Test
     fun seedWithoutScoresStillContributesCandidatesForProbing() {
         val store = FakeStore(config()).apply {
             currentProfile = profileB

@@ -19,6 +19,8 @@ data class HttpProbeResult(
     val body: String? = null,
     /** Time spent reading the response body only (excludes connect/SOCKS/TLS/TTFB). */
     val bodyDurationMs: Long = 0L,
+    /** Time from sending the HTTP request until response body/headers complete. */
+    val responseDurationMs: Long = 0L,
 )
 
 /**
@@ -42,9 +44,11 @@ object SocksHttpClient {
             val location = r.location
             if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
                 current = current.resolve(location.replace(" ", "%20"))
-                if (hop == 3) return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs)
+                if (hop == 3) {
+                    return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs)
+                }
             } else {
-                return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs)
+                return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs)
             }
         }
         throw IOException("too many redirects")
@@ -57,6 +61,7 @@ object SocksHttpClient {
         val location: String?,
         val body: String? = null,
         val bodyDurationMs: Long = 0L,
+        val responseDurationMs: Long = 0L,
     )
 
     private fun requestOnce(
@@ -142,6 +147,7 @@ object SocksHttpClient {
                 "User-Agent: $USER_AGENT\r\n" +
                 "Accept: */*\r\n" +
                 "Connection: close\r\n\r\n"
+            val requestStarted = System.nanoTime()
             dataOut.write(req.toByteArray(StandardCharsets.US_ASCII))
             dataOut.flush()
 
@@ -162,12 +168,16 @@ object SocksHttpClient {
                 }
             }
             if (!readBody) {
-                val elapsed = (System.nanoTime() - started) / 1_000_000L
-                return RawResult(status, 0, elapsed, location)
+                val ended = System.nanoTime()
+                val elapsed = (ended - started) / 1_000_000L
+                val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
+                return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs)
             }
             if (status !in 200..299) {
-                val elapsed = (System.nanoTime() - started) / 1_000_000L
-                return RawResult(status, 0, elapsed, location)
+                val ended = System.nanoTime()
+                val elapsed = (ended - started) / 1_000_000L
+                val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
+                return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs)
             }
             val limit = when {
                 maxBodyBytes > 0 && contentLength > 0 -> minOf(maxBodyBytes, contentLength)
@@ -189,8 +199,9 @@ object SocksHttpClient {
             val ended = System.nanoTime()
             val elapsed = (ended - started) / 1_000_000L
             val bodyMs = if (total > 0L) ((ended - bodyStarted) / 1_000_000L).coerceAtLeast(1L) else 0L
+            val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
             val body = bodyOut?.toByteArray()?.toString(StandardCharsets.UTF_8)
-            return RawResult(status, total, elapsed, location, body, bodyMs)
+            return RawResult(status, total, elapsed, location, body, bodyMs, responseMs)
         } finally {
             runCatching { socket?.close() }
             if (socket !== raw) runCatching { raw?.close() }

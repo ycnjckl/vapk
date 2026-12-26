@@ -558,12 +558,14 @@ class RefreshEngine(
                         .thenByDescending { it.score.speedMbps }
                         .thenBy { it.score.latencyMs }
                 )
-                val eligibleResults = sortedResults.filter { it.score.eligible }
-                // On slow networks every reachable node can fall below the strict speed C
-                // threshold (2 Mbps). Keep the fastest verified downloads as a low-speed
-                // fallback instead of reporting "no usable nodes" and refusing to connect.
-                val fallbackResults = if (eligibleResults.isEmpty()) {
-                    sortedResults.filter(::isReachableProbe).map { r ->
+                val strictEligibleResults = sortedResults.filter { it.score.eligible }
+                // Slow networks can leave every node below the strict speed C threshold
+                // (2 Mbps). Keep strictly eligible nodes first, then append reachable downloads
+                // as low-speed fallback so a slow-but-working node is never discarded just
+                // because another node barely passed the threshold.
+                val slowFallbackResults = sortedResults
+                    .filter { !it.score.eligible && isReachableProbe(it) }
+                    .map { r ->
                         r.copy(
                             score = r.score.copy(
                                 eligible = true,
@@ -571,11 +573,8 @@ class RefreshEngine(
                             ),
                         )
                     }
-                } else {
-                    emptyList()
-                }
-                val fallbackUsed = eligibleResults.isEmpty() && fallbackResults.isNotEmpty()
-                val usableResults = if (eligibleResults.isNotEmpty()) eligibleResults else fallbackResults
+                val usableResults = strictEligibleResults + slowFallbackResults
+                val fallbackUsed = slowFallbackResults.isNotEmpty()
                 if (usableResults.isEmpty()) {
                     restorePublishedSnapshot()
                     ensureCurrent(profileId)
@@ -724,7 +723,11 @@ class RefreshEngine(
                 val bestName = best?.node?.name ?: selectedStored?.nodeName
                 val bestLabel = best?.score?.label ?: selectedStored?.label
                 val fallbackNote = if (fallbackUsed) {
-                    "（网络较慢，按低速可达节点兜底 ${fallbackResults.size} 个）"
+                    if (strictEligibleResults.isEmpty()) {
+                        "（网络较慢，按低速可达节点兜底 ${slowFallbackResults.size} 个）"
+                    } else {
+                        "（另保留低速可达节点 ${slowFallbackResults.size} 个）"
+                    }
                 } else ""
                 return RefreshOutcome(
                     subscriptionId = subscriptionId,

@@ -63,14 +63,14 @@ class DesktopProbeSession(
         node = node,
         speedUrl = AppDefaults.QUICK_SPEED_URL,
         downloadBytes = AppDefaults.QUICK_SPEED_BYTES,
-        timeoutMs = 30_000,
+        timeoutMs = 25_000,
     )
 
     override fun probeSustained(node: ProxyNode): ProbeResult = probeWith(
         node = node,
         speedUrl = preferences.speedTestUrl,
         downloadBytes = preferences.speedTestBytes.toLong(),
-        timeoutMs = 60_000,
+        timeoutMs = 35_000,
     )
 
     private fun probeWith(

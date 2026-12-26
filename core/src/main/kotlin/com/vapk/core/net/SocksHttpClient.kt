@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import javax.net.ssl.SSLSocket
@@ -74,6 +75,12 @@ object SocksHttpClient {
             uri.rawQuery?.let { append('?').append(it) }
         }
         val started = System.nanoTime()
+        val deadlineNs = started + timeoutMs.toLong() * 1_000_000L
+        fun remainingMs(): Int {
+            val remaining = (deadlineNs - System.nanoTime()) / 1_000_000L
+            if (remaining <= 0L) throw SocketTimeoutException("request deadline exceeded")
+            return remaining.coerceAtMost(timeoutMs.toLong()).toInt().coerceAtLeast(1)
+        }
         var raw: Socket? = null
         var socket: Socket? = null
         try {
@@ -118,7 +125,7 @@ object SocksHttpClient {
             val dataSocket: Socket = if (https) {
                 val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 val ssl = sslFactory.createSocket(raw, host, port, true) as SSLSocket
-                ssl.soTimeout = timeoutMs
+                ssl.soTimeout = remainingMs()
                 val params = ssl.sslParameters
                 params.endpointIdentificationAlgorithm = "HTTPS"
                 ssl.sslParameters = params
@@ -126,6 +133,7 @@ object SocksHttpClient {
                 ssl
             } else raw
             socket = dataSocket
+            dataSocket.soTimeout = remainingMs()
             val dataOut = BufferedOutputStream(socket.getOutputStream())
             val dataIn = BufferedInputStream(socket.getInputStream())
             val hostHeader = if ((https && port != 443) || (!https && port != 80)) "$host:$port" else host
@@ -171,6 +179,7 @@ object SocksHttpClient {
             val buf = ByteArray(16 * 1024)
             var total = 0L
             while (total < limit) {
+                socket.soTimeout = remainingMs()
                 val want = minOf(buf.size.toLong(), limit - total).toInt()
                 val n = dataIn.read(buf, 0, want)
                 if (n < 0) break

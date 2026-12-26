@@ -23,8 +23,8 @@ android {
         applicationId = "com.vapk.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 29
-        versionName = "1.0.28"
+        versionCode = 30
+        versionName = "1.0.29"
 
         ndk {
             // TV 使用 armeabi-v7a；手机 / 卓易通为 64 位环境，需要 arm64-v8a。
@@ -39,6 +39,11 @@ android {
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
+                // 卓易通等兼容层安装器按 META-INF/*.RSA/*.SF 查找证书；只带 v2/v3 会被报
+                // “未包含任何证书”。显式同时启用 v1 + v2/v3，兼容旧安装器和现代 Android。
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }

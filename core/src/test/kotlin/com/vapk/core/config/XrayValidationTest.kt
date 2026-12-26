@@ -159,6 +159,16 @@ class XrayValidationTest {
         assertEquals("tcp,udp", catchAll.getString("network"))
         assertEquals("proxy", catchAll.getString("outboundTag"))
         assertTrue(!result.json.contains("\"api\""))
+        assertEquals("AsIs", routing.getString("domainStrategy"))
+        val dns = root.getJSONObject("dns")
+        assertEquals("UseIPv4", dns.getString("queryStrategy"))
+        val servers = dns.getJSONArray("servers")
+        assertEquals(1, servers.length())
+        assertEquals("223.5.5.5", servers.getJSONObject(0).getString("address"))
+        assertEquals("vapk-dns-cn", servers.getJSONObject(0).getString("tag"))
+        val dnsCnRule = rules.getJSONObject(0)
+        assertEquals("vapk-dns-cn", dnsCnRule.getJSONArray("inboundTag").getString(0))
+        assertEquals("direct", dnsCnRule.getString("outboundTag"))
     }
 
     @Test

@@ -34,8 +34,8 @@ data class XrayBuildRequest(
     val fakeDnsPool: String = "198.18.0.0/15",
     val fakeDnsPoolSize: Int = 65535,
     /** Domestic DNS answered directly for geosite:cn domains; other queries return fake IPs. */
-    val domesticDns: String = "223.5.5.5",
-    val domesticDnsTag: String = "vapk-dns-cn",
+    val domesticDns: String = SharedDns.DOMESTIC_SERVER,
+    val domesticDnsTag: String = SharedDns.DOMESTIC_TAG,
 )
 
 data class XrayBuildResult(
@@ -58,7 +58,22 @@ data class DesktopXrayBuildRequest(
     val accessLogPath: String? = null,
     val errorLogPath: String? = null,
     val blockQuic: Boolean = false,
+    /**
+     * Windows has no TUN to intercept and FakeDNS-resolve app queries like Android. Give the
+     * local Xray its own DNS instead of inheriting Windows system DNS (which is commonly
+     * polluted): domestic domains resolve via AliDNS directly, everything else via DoH over
+     * the active proxy.
+     */
+    val domesticDns: String = SharedDns.DOMESTIC_SERVER,
+    val domesticDnsTag: String = SharedDns.DOMESTIC_TAG,
 )
+
+/** DNS choices shared by Android and Windows configs so the two platforms cannot drift. */
+object SharedDns {
+    const val DOMESTIC_SERVER = "223.5.5.5"
+    const val DOMESTIC_TAG = "vapk-dns-cn"
+    const val QUERY_STRATEGY = "UseIPv4"
+}
 
 /** Multi-node local-SOCKS probe config used to measure each node's real egress region. */
 data class ProbePoolConfig(
@@ -237,7 +252,7 @@ class XrayConfigBuilder {
                     num("poolSize", request.fakeDnsPoolSize)
                 }
                 obj("dns") {
-                    str("queryStrategy", "UseIPv4")
+                    str("queryStrategy", SharedDns.QUERY_STRATEGY)
                     objArray("servers", listOf(
                         { str("address", "fakedns") },
                         {
@@ -328,9 +343,29 @@ class XrayConfigBuilder {
                     }
                 },
             ))
+            obj("dns") {
+                str("queryStrategy", SharedDns.QUERY_STRATEGY)
+                objArray("servers", listOf(
+                    {
+                        // Same domestic resolver as Android. Foreign domains are not resolved
+                        // here: with AsIs routing they are forwarded as domain names to the
+                        // active proxy and resolved at the exit node, matching Android FakeDNS.
+                        str("address", request.domesticDns)
+                        str("tag", request.domesticDnsTag)
+                    },
+                ))
+            }
             obj("routing") {
-                str("domainStrategy", "IPIfNonMatch")
+                // Match Android: domain rules and sniffed domains are routed without local DNS;
+                // proxied targets keep their domain and are resolved at the exit node. Local DNS
+                // is only used by direct outbounds.
+                str("domainStrategy", "AsIs")
                 objArray("rules", buildList<JsonObj.() -> Unit> {
+                    add {
+                        str("type", "field")
+                        strArray("inboundTag", listOf(request.domesticDnsTag))
+                        str("outboundTag", RuleCompiler.TAG_DIRECT)
+                    }
                     if (request.blockQuic) {
                         add {
                             str("type", "field")

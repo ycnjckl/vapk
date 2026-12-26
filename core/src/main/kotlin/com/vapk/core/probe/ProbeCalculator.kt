@@ -3,47 +3,31 @@ package com.vapk.core.probe
 import com.vapk.core.model.NodeTestMetrics
 
 /**
- * Pure computation for converting native probe timings into scoring metrics.
- * Kept in core so handshake/throughput separation has deterministic unit tests.
+ * Pure computation for converting measured request/transfer timings into scoring metrics.
+ * Kept in core so Android and Windows use exactly the same definition:
+ *  - latency is the HTTP response duration (request sent -> headers received, excluding
+ *    connect/SOCKS/TLS setup);
+ *  - throughput is measured from the real downloaded body, never by subtracting a latency
+ *    probe measured against a different URL;
+ *  - small responses use request->complete time because buffered headers/body make body-only
+ *    timing collapse to 1-2 ms and explode the computed speed.
  */
 object ProbeCalculator {
-    fun fromProbeResults(
-        latencyMs: Long,
-        speedTotalMs: Long,
-        speedSuccess: Boolean,
-        downloadBytes: Long,
-    ): NodeTestMetrics {
-        if (latencyMs < 0) {
-            return NodeTestMetrics(0, 0, 0, 0, successes = 0, failures = 1)
+    const val SMALL_SAMPLE_THRESHOLD_BYTES = 256_000L
+    const val MIN_BODY_DURATION_MS = 50L
+
+    /** Duration used to turn downloaded bytes into sustained throughput. */
+    fun transferDurationMs(bytesRead: Long, bodyDurationMs: Long, responseDurationMs: Long): Long {
+        return when {
+            bytesRead < SMALL_SAMPLE_THRESHOLD_BYTES -> responseDurationMs.coerceAtLeast(1L)
+            bodyDurationMs >= MIN_BODY_DURATION_MS -> bodyDurationMs
+            else -> responseDurationMs.coerceAtLeast(1L)
         }
-        if (!speedSuccess || speedTotalMs <= 0 || downloadBytes <= 0) {
-            return NodeTestMetrics(
-                handshakeMs = latencyMs,
-                ttfbMs = latencyMs,
-                downloadBytes = 0,
-                downloadDurationMs = 0,
-                successes = 1,
-                failures = 1,
-            )
-        }
-        // Connection setup is included in measureOutboundDelay's total time for the speed URL.
-        // Subtract the separately measured latency so slow handshakes do not reduce throughput.
-        // If jitter makes the speed probe shorter than the latency probe, never inflate speed by
-        // subtracting below the observed total; fall back to the observed speed total.
-        val effectiveDownloadMs = if (speedTotalMs > latencyMs) speedTotalMs - latencyMs else speedTotalMs
-        return NodeTestMetrics(
-            handshakeMs = latencyMs,
-            ttfbMs = latencyMs,
-            downloadBytes = downloadBytes,
-            downloadDurationMs = effectiveDownloadMs,
-            successes = 2,
-            failures = 0,
-        )
     }
 
     /**
-     * Builds metrics from a measured body-transfer duration (connect/SOCKS/TLS/TTFB already
-     * excluded), avoiding noisy subtraction of a separately measured latency request.
+     * Builds metrics from a measured transfer duration that already excludes connect/TLS/TTFB
+     * (or uses request->complete for small samples).
      */
     fun fromTransferResult(
         latencyMs: Long,

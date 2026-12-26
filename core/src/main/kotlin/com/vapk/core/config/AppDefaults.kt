@@ -29,6 +29,12 @@ object AppDefaults {
     const val QUICK_SPEED_URL = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
     const val QUICK_SPEED_BYTES = 65_324L
 
+    // Shared probe request budgets (one total deadline per request, covering SOCKS/TLS/body).
+    const val LATENCY_PROBE_TIMEOUT_MS = 15_000
+    const val QUICK_PROBE_TIMEOUT_MS = 25_000
+    const val SUSTAINED_PROBE_TIMEOUT_MS = 35_000
+    const val PROBE_RETRY_TIMEOUT_MS = 15_000
+
     // Refresh pipeline shape and probe concurrency.
     const val STABILITY_TOP_N = 3
     const val STABILITY_EXTRA_ROUNDS = 1

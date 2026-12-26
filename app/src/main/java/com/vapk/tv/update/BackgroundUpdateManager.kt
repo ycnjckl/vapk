@@ -7,7 +7,6 @@ import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.profile.ProfileRefreshCooldown
-import com.vapk.core.refresh.ProbeSession
 import com.vapk.core.refresh.ProbeSessionFactory
 import com.vapk.core.refresh.RefreshEngine
 import com.vapk.core.refresh.RefreshOutcome
@@ -18,7 +17,7 @@ import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.subscription.NodeCatalogSnapshot
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.NetworkProfileResolver
-import com.vapk.tv.probe.NodeProbe
+import com.vapk.tv.probe.AndroidProbeSession
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.service.VapkVpnService
 import java.util.concurrent.Executors
@@ -141,11 +140,8 @@ object BackgroundUpdateManager {
 
     private fun currentProfileId(): String = NetworkProfileResolver.currentProfileId(VapkRuntime.context())
 
-    private val probeFactory = ProbeSessionFactory { _, preferences ->
-        object : ProbeSession {
-            override fun probeQuick(node: ProxyNode) = NodeProbe.probeQuick(node, preferences)
-            override fun probeSustained(node: ProxyNode) = NodeProbe.probeSustained(node, preferences)
-        }
+    private val probeFactory = ProbeSessionFactory { nodes, preferences ->
+        AndroidProbeSession(nodes, preferences)
     }
 
     private val engine = RefreshEngine(store, runtime, probeFactory)

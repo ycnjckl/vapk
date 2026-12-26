@@ -1,0 +1,181 @@
+package com.vapk.core.probe
+
+import com.vapk.core.config.AppDefaults
+import com.vapk.core.model.NodeTestMetrics
+import com.vapk.core.model.ProxyNode
+import com.vapk.core.net.HttpProbeResult
+import com.vapk.core.net.SocksHttpClient
+import com.vapk.core.refresh.ProbeSession
+import com.vapk.core.refresh.RefreshPreferences
+import com.vapk.core.scoring.ScoringEngine
+import java.net.SocketTimeoutException
+
+/**
+ * Shared probe implementation used by both Android and Windows. Platforms only start a temporary
+ * Xray core exposing one local SOCKS port per candidate node; latency/download timing, retries,
+ * throughput math and diagnostics live here so the two clients cannot drift again.
+ */
+class SharedProbeSession(
+    private val portsByKey: Map<String, Int>,
+    private val preferences: RefreshPreferences,
+    private val onDiagnostic: ((ProbeDiagnostic) -> Unit)? = null,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val request: (socksPort: Int, url: String, readBody: Boolean, maxBodyBytes: Long, timeoutMs: Int) -> HttpProbeResult =
+        { port, url, readBody, maxBodyBytes, timeoutMs ->
+            SocksHttpClient.request(
+                socksPort = port,
+                url = url,
+                readBody = readBody,
+                maxBodyBytes = maxBodyBytes,
+                timeoutMs = timeoutMs,
+            )
+        },
+) : ProbeSession {
+    override fun probeQuick(node: ProxyNode): ProbeResult = probeWith(
+        node = node,
+        speedUrl = AppDefaults.QUICK_SPEED_URL,
+        downloadBytes = AppDefaults.QUICK_SPEED_BYTES,
+        timeoutMs = AppDefaults.QUICK_PROBE_TIMEOUT_MS,
+    )
+
+    override fun probeSustained(node: ProxyNode): ProbeResult = probeWith(
+        node = node,
+        speedUrl = preferences.speedTestUrl,
+        downloadBytes = preferences.speedTestBytes.toLong(),
+        timeoutMs = AppDefaults.SUSTAINED_PROBE_TIMEOUT_MS,
+    )
+
+    private fun probeWith(
+        node: ProxyNode,
+        speedUrl: String,
+        downloadBytes: Long,
+        timeoutMs: Int,
+    ): ProbeResult {
+        val port = portsByKey[node.uniqueKey()]
+        if (port == null) {
+            val metrics = ProbeCalculator.fromTransferResult(-1L, 0L, false, 0L)
+            val score = ScoringEngine.score(metrics)
+            emitDiagnostic(
+                node, -1L, -1, 0L, 0L, 0L, 0L, "节点未在测速池中", score.label, score.eligible, score.speedMbps,
+            )
+            return ProbeResult(node, metrics, score)
+        }
+
+        val latencyMs = probeLatency(port)
+        var status = -1
+        var bytesRead = 0L
+        var totalMs = 0L
+        var bodyMs = 0L
+        var responseMs = 0L
+        var error: String? = null
+        val metrics: NodeTestMetrics
+        if (latencyMs < 0L) {
+            error = "latency timeout"
+            metrics = ProbeCalculator.fromTransferResult(-1L, 0L, false, 0L)
+        } else {
+            var speedOk = false
+            var measuredDurationMs = 0L
+            for (attempt in 0..1) {
+                try {
+                    val res = request(
+                        port,
+                        speedUrl,
+                        true,
+                        downloadBytes,
+                        if (attempt == 0) timeoutMs else timeoutMs.coerceAtMost(AppDefaults.PROBE_RETRY_TIMEOUT_MS),
+                    )
+                    status = res.status
+                    bytesRead = res.bytesRead
+                    totalMs = res.totalMs
+                    bodyMs = res.bodyDurationMs
+                    responseMs = res.responseDurationMs
+                    if (res.status in 200..299 && res.bytesRead > 0L) {
+                        measuredDurationMs = ProbeCalculator.transferDurationMs(
+                            bytesRead = res.bytesRead,
+                            bodyDurationMs = res.bodyDurationMs,
+                            responseDurationMs = res.responseDurationMs,
+                        )
+                        speedOk = true
+                        error = null
+                        break
+                    }
+                    error = "speed status=$status bytes=$bytesRead bodyMs=$bodyMs responseMs=$responseMs"
+                } catch (t: Throwable) {
+                    status = -1
+                    bytesRead = 0L
+                    totalMs = 0L
+                    bodyMs = 0L
+                    responseMs = 0L
+                    error = "${t.javaClass.simpleName}: ${t.message ?: ""}"
+                    // A real timeout usually repeats; don't double the wait.
+                    if (t is SocketTimeoutException) break
+                }
+            }
+            metrics = if (speedOk) {
+                ProbeCalculator.fromTransferResult(latencyMs, measuredDurationMs, true, bytesRead)
+            } else {
+                ProbeCalculator.fromTransferResult(latencyMs, 0L, false, 0L)
+            }
+        }
+        val score = ScoringEngine.score(metrics)
+        emitDiagnostic(
+            node, latencyMs, status, bytesRead, totalMs, bodyMs, responseMs,
+            error, score.label, score.eligible, score.speedMbps,
+        )
+        return ProbeResult(node, metrics, score)
+    }
+
+    /**
+     * Measures application-level response latency (HTTP request sent -> headers received).
+     * Excludes the temporary SOCKS/WS/TLS handshake, matching how users perceive node latency
+     * and keeping Android/Windows comparable across different handshake speeds.
+     */
+    private fun probeLatency(port: Int): Long {
+        return try {
+            val res = request(
+                port,
+                preferences.latencyTestUrl,
+                false,
+                0L,
+                AppDefaults.LATENCY_PROBE_TIMEOUT_MS,
+            )
+            if (res.status in 200..399) res.responseDurationMs.coerceAtLeast(1L) else -1L
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    private fun emitDiagnostic(
+        node: ProxyNode,
+        latencyMs: Long,
+        status: Int,
+        bytesRead: Long,
+        totalMs: Long,
+        bodyMs: Long,
+        responseMs: Long,
+        error: String?,
+        label: String,
+        eligible: Boolean,
+        speedMbps: Double,
+    ) {
+        val callback = onDiagnostic ?: return
+        runCatching {
+            callback(
+                ProbeDiagnostic(
+                    timestamp = clock(),
+                    node = node,
+                    latencyMs = latencyMs,
+                    status = status,
+                    bytesRead = bytesRead,
+                    totalMs = totalMs,
+                    bodyDurationMs = bodyMs,
+                    responseDurationMs = responseMs,
+                    error = error,
+                    label = label,
+                    eligible = eligible,
+                    speedMbps = speedMbps,
+                ),
+            )
+        }
+    }
+}

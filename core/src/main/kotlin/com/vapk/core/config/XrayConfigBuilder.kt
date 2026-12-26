@@ -443,24 +443,6 @@ class XrayConfigBuilder {
         return ProbePoolConfig(json, ports)
     }
 
-    /**
-     * Builds a minimal config for one outbound, used with AndroidLibXrayLite's
-     * `measureOutboundDelay` native probe (no inbound or TUN needed).
-     */
-    fun buildProbeConfig(node: ProxyNode): String {
-        val warnings = ArrayList<String>()
-        return buildObj {
-            obj("log") { str("loglevel", "warning") }
-            objArray("outbounds", listOf(
-                { outboundFor(node, "probe", warnings) },
-                {
-                    str("tag", RuleCompiler.TAG_DIRECT)
-                    str("protocol", "freedom")
-                },
-            ))
-        }
-    }
-
     private fun sniffOverrides(request: XrayBuildRequest): List<String> =
         if (request.fakeDnsEnabled) listOf("http", "tls", "quic", "fakedns")
         else listOf("http", "tls", "quic")

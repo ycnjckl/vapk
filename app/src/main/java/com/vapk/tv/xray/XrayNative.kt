@@ -2,13 +2,20 @@ package com.vapk.tv.xray
 
 import android.content.Context
 import android.provider.Settings
-import android.util.Log
 import go.Seq
+import libv2ray.CoreCallbackHandler
 import libv2ray.Libv2ray
 import java.util.concurrent.atomic.AtomicBoolean
 
 object XrayNative {
     private val initialized = AtomicBoolean(false)
+
+    /** No-op lifecycle callback for temporary probe cores. */
+    val noopCallback: CoreCallbackHandler = object : CoreCallbackHandler {
+        override fun startup(): Long = 0L
+        override fun shutdown(): Long = 0L
+        override fun onEmitStatus(code: Long, message: String?): Long = 0L
+    }
 
     fun ensureInitialized(context: Context) {
         if (!initialized.compareAndSet(false, true)) return
@@ -27,11 +34,4 @@ object XrayNative {
     }
 
     fun version(): String = runCatching { Libv2ray.checkVersionX() }.getOrDefault("unknown")
-
-    fun measureOutboundDelay(configJson: String, url: String): Long = try {
-        Libv2ray.measureOutboundDelay(configJson, url)
-    } catch (e: Throwable) {
-        Log.e("VapkXray", "measureOutboundDelay failed: ${e.message}", e)
-        -1L
-    }
 }

@@ -6,7 +6,6 @@ import com.vapk.core.model.RuleMode
 import com.vapk.core.rules.GfwListParser
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -197,14 +196,19 @@ class XrayConfigBuilderTest {
     }
 
     @Test
-    fun buildsProbeConfigWithNodeAsFirstOutbound() {
+    fun buildsProbePoolConfigWithOneLocalSocksPortPerNode() {
         val builder = XrayConfigBuilder()
-        val json = builder.buildProbeConfig(realityNode)
-        val root = JSONObject(json)
+        val pool = builder.buildProbePoolConfig(listOf(realityNode), 39000)
+        val root = JSONObject(pool.json)
+        val inbounds = root.getJSONArray("inbounds")
+        assertEquals(1, inbounds.length())
+        assertEquals("socks", inbounds.getJSONObject(0).getString("protocol"))
+        assertEquals(39000, inbounds.getJSONObject(0).getInt("port"))
         val outbounds = root.getJSONArray("outbounds")
-        assertEquals("probe", outbounds.getJSONObject(0).getString("tag"))
+        assertEquals("p0", outbounds.getJSONObject(0).getString("tag"))
         assertEquals("vless", outbounds.getJSONObject(0).getString("protocol"))
         assertEquals("direct", outbounds.getJSONObject(1).getString("tag"))
-        assertNotNull(root.getJSONObject("log"))
+        assertEquals(mapOf(realityNode.uniqueKey() to 39000), pool.portsByNodeKey)
+        assertEquals("AsIs", root.getJSONObject("routing").getString("domainStrategy"))
     }
 }

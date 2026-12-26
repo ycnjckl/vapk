@@ -22,7 +22,7 @@ app (Android TV / 手机)
   ui/           首页、订阅管理、节点与评分、设置（原生 View + 遥控器焦点）
   data/         订阅、偏好、节点池、评分缓存（SharedPreferences + JSON）
   net/          平台归属地/出口适配、Android 持久化适配
-  probe/        Xray 原生 outbound 探测适配（复用 core ProbeResult/RefreshPreferences）
+  probe/        Android 临时 Libv2ray SOCKS 探针核心适配（复用 core SharedProbeSession）
   update/       后台刷新调度、规则更新 Android 适配
   service/      VpnService + AndroidLibXrayLite CoreController + 运行时状态
   xray/         Xray 初始化、原生探针封装、gRPC balancer 热切换客户端
@@ -30,7 +30,7 @@ app (Android TV / 手机)
 desktop (Windows)
   ui / store    Swing UI、Properties/二进制本地存储适配
   controller    调度与运行时适配，调用 core RefreshEngine
-  probe         DesktopProbeSession（临时 Xray 进程 + core SocksHttpClient）
+  probe         DesktopProbeSession（仅管理临时 Xray 进程 + 日志，探测复用 core SharedProbeSession）
   locations     归属地/出口服务 Properties 缓存与临时 Xray 适配
   proxy/xray    Windows 系统代理、Xray 进程管理
 ```
@@ -38,6 +38,7 @@ desktop (Windows)
 ### 1.1 共享优先原则
 
 - 需要同时服务 Android 与 Windows 的能力必须优先放在 `core/`，平台层只做适配器。
+- 节点测速统一由 `core/probe/SharedProbeSession.kt` + `ProbeCalculator.kt` 负责（同一套请求、超时、body 计时与诊断格式）；Android/Windows 只负责启动临时 Xray 核心并暴露每节点本地 SOCKS 端口。
 - Android/Windows 共用的默认配置、URL、迁移规则集中维护在 `core/config/AppDefaults.kt` 与 `PreferenceMigrations.kt`。
 - 订阅刷新/测速/稳定性/裁剪/选点/热切换统一由 `core/refresh/RefreshEngine.kt` 编排，平台不再各自维护 `doRefresh`。
 - 规则下载校验统一由 `core/rules/RuleAssetUpdater.kt` 处理。

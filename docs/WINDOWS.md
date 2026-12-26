@@ -11,6 +11,7 @@ Windows 版本用于替代原先的 Xray/Python 脚本（`update_best_nodes.py` 
 - 当前节点健康检查失败时按优选池顺序快速回退，并移出失败节点（只影响当前 profile，不删除订阅级节点目录）；
 - 出口 IP/地区检测与节点 IP 属地显示（与 Android 共用 core 服务）；
 - 本地 SOCKS5（默认 `127.0.0.1:12808`）与 HTTP（默认 `127.0.0.1:12809`）代理；
+- 节点测速与 Android 共用 `core` 的 `SharedProbeSession`（相同请求、超时、body 计时与诊断格式），Windows 只管理临时 Xray 进程和 `probe-results.log`；
 - DNS 行为与 Android 对齐：Windows 本地代理没有 TUN，因此不使用 FakeDNS；分流采用 `AsIs` 按域名匹配，代理流量把域名交给出口节点远程解析（等价于 Android FakeDNS 的效果），本地直接出站与节点域名解析使用共享的 `223.5.5.5`（`SharedDns`，`UseIPv4`），不依赖可能被污染的 Windows 系统 DNS；
 - **Windows 系统代理开关默认关闭**：平时可继续用 Chrome 代理插件指向本地端口，偶尔需要时再勾选开关；关闭软件或断开连接会自动恢复原代理设置；
 - 关闭窗口默认最小化到托盘；

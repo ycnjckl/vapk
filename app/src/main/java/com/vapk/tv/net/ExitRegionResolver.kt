@@ -6,9 +6,9 @@ import com.vapk.core.net.ExitRegionCached
 import com.vapk.core.net.ExitRegionPersistence
 import com.vapk.core.net.ExitRegionService
 import com.vapk.core.net.ProbePoolRunner
+import com.vapk.core.probe.LocalProbePorts
 import com.vapk.tv.xray.XrayConfigBuilderHolder
 import com.vapk.tv.xray.XrayNative
-import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONObject
@@ -22,12 +22,6 @@ object ExitRegionResolver {
     private const val KEY_CACHE = "cache"
 
     @Volatile private var service: ExitRegionService? = null
-
-    private val callback = object : CoreCallbackHandler {
-        override fun startup(): Long = 0L
-        override fun shutdown(): Long = 0L
-        override fun onEmitStatus(code: Long, message: String?): Long = 0L
-    }
 
     fun init(context: Context) {
         val app = context.applicationContext
@@ -61,13 +55,14 @@ object ExitRegionResolver {
         val runner = object : ProbePoolRunner {
             override fun <T> withProbePorts(nodes: List<ProxyNode>, block: (Map<String, Int>) -> T): T? {
                 XrayNative.ensureInitialized(app)
-                val basePort = 39000 + (System.nanoTime().ushr(8) % 500).toInt()
+                val basePort = LocalProbePorts.allocate(nodes.size)
                 val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
-                val core: CoreController = Libv2ray.newCoreController(callback)
+                val core: CoreController = Libv2ray.newCoreController(XrayNative.noopCallback)
                 var started = false
                 return try {
                     core.startLoop(pool.json, -1)
                     started = true
+                    LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { core.isRunning }
                     block(pool.portsByNodeKey)
                 } finally {
                     if (started) runCatching { core.stopLoop() }

@@ -1,5 +1,6 @@
 package com.vapk.core.scheduler
 
+import com.vapk.core.config.AppDefaults
 import com.vapk.core.config.SimpleJson
 import com.vapk.core.model.ProxyNode
 
@@ -8,7 +9,7 @@ import com.vapk.core.model.ProxyNode
  * the schema lives in core so Android and Windows snapshots stay compatible.
  */
 object SchedulerSnapshotCodec {
-    const val SCHEMA_VERSION = 1
+    const val SCHEMA_VERSION = 2
 
     fun encode(snapshot: SchedulerSnapshot): String = JsonlDiagnosticsSink.toJson(toMap(snapshot))
 
@@ -47,6 +48,24 @@ object SchedulerSnapshotCodec {
         out["slotCounter"] = s.slotCounter
         out["warmupSlotsRemaining"] = s.warmupSlotsRemaining
         out["lastUpdatedAtMs"] = s.lastUpdatedAtMs
+        out["latestFetchedKeys"] = s.latestFetchedKeys
+        out["activeRefSpeedMbps"] = s.activeRefSpeedMbps
+        out["activeRefMeasuredAtMs"] = s.activeRefMeasuredAtMs
+        out["activeRefSource"] = s.activeRefSource.name
+        out["preCalibrationRefSpeedMbps"] = s.preCalibrationRefSpeedMbps
+        out["activeSevereTriggerSuppressedUntilMs"] = s.activeSevereTriggerSuppressedUntilMs
+        out["activeCalibrationBackoffUntilMs"] = s.activeCalibrationBackoffUntilMs
+        out["pendingRelativeRecheck"] = s.pendingRelativeRecheck.map { p ->
+            mapOf(
+                "nodeKey" to p.nodeKey,
+                "routineSampleAtMs" to p.routineSampleAtMs,
+                "speedMbps" to p.speedMbps,
+                "latencyMs" to p.latencyMs,
+                "reason" to p.reason,
+                "queuedAtMs" to p.queuedAtMs,
+                "expiresAtMs" to p.expiresAtMs,
+            )
+        }
         out["budget"] = mapOf(
             "dayKey" to s.budget.dayKey,
             "dayStartWallMs" to s.budget.dayStartWallMs,
@@ -111,6 +130,16 @@ object SchedulerSnapshotCodec {
         "switchCooldownUntilMs" to c.switchCooldownUntilMs,
         "lastSwitchSuccessAtMs" to c.lastSwitchSuccessAtMs,
         "retestAfterMs" to c.retestAfterMs,
+        "rankingSpeedMbps" to c.rankingSpeedMbps,
+        "rankingSampleCount" to c.rankingSampleCount,
+        "qualityUsable" to c.qualityUsable,
+        "degradedUsable" to c.degradedUsable,
+        "confirmAttempts" to c.confirmAttempts,
+        "confirmAttemptsFirstAtMs" to c.confirmAttemptsFirstAtMs,
+        "retestReason" to c.retestReason,
+        "lastDecisionCode" to c.lastDecisionCode,
+        "lastConfirmDecisionAtMs" to c.lastConfirmDecisionAtMs,
+        "recheckPriority" to c.recheckPriority,
     )
 
     private fun nodeToMap(n: ProxyNode): Map<String, Any?> = mapOf(
@@ -197,7 +226,31 @@ object SchedulerSnapshotCodec {
             slotCounter = long(m, "slotCounter") ?: 0L,
             warmupSlotsRemaining = int(m, "warmupSlotsRemaining") ?: 0,
             lastUpdatedAtMs = long(m, "lastUpdatedAtMs") ?: 0L,
+            latestFetchedKeys = strList(m["latestFetchedKeys"]).toMutableList(),
+            activeRefSpeedMbps = asDouble(m["activeRefSpeedMbps"]),
+            activeRefMeasuredAtMs = asLong(m["activeRefMeasuredAtMs"]) ?: 0L,
+            activeRefSource = m["activeRefSource"]?.toString()?.let {
+                runCatching { ActiveRefSource.valueOf(it) }.getOrNull()
+            } ?: ActiveRefSource.UNKNOWN,
+            preCalibrationRefSpeedMbps = asDouble(m["preCalibrationRefSpeedMbps"]),
+            activeSevereTriggerSuppressedUntilMs = asLong(m["activeSevereTriggerSuppressedUntilMs"]) ?: 0L,
+            activeCalibrationBackoffUntilMs = asLong(m["activeCalibrationBackoffUntilMs"]) ?: 0L,
         )
+        (m["pendingRelativeRecheck"] as? List<*>)?.forEach { entry ->
+            val pm = entry as? Map<*, *> ?: return@forEach
+            val nodeKey = pm["nodeKey"]?.toString() ?: return@forEach
+            snapshot.pendingRelativeRecheck.add(
+                PendingRelativeRecheck(
+                    nodeKey = nodeKey,
+                    routineSampleAtMs = asLong(pm["routineSampleAtMs"]) ?: 0L,
+                    speedMbps = asDouble(pm["speedMbps"]) ?: 0.0,
+                    latencyMs = asLong(pm["latencyMs"]) ?: -1L,
+                    reason = pm["reason"]?.toString().orEmpty(),
+                    queuedAtMs = asLong(pm["queuedAtMs"]) ?: 0L,
+                    expiresAtMs = asLong(pm["expiresAtMs"]) ?: 0L,
+                ),
+            )
+        }
         (m["budget"] as? Map<*, *>)?.let { b ->
             snapshot.budget = DailyBudgetState(
                 dayKey = b["dayKey"]?.toString().orEmpty(),
@@ -238,7 +291,90 @@ object SchedulerSnapshotCodec {
                 snapshot.candidates[state.nodeKey] = state
             }
         }
+        applyV1Fallbacks(snapshot, m)
         return snapshot
+    }
+
+    private fun applyV1Fallbacks(snapshot: SchedulerSnapshot, raw: Map<String, Any?>) {
+        val hadLatestFetched = raw.containsKey("latestFetchedKeys")
+        if (!hadLatestFetched) {
+            val derived = LinkedHashSet<String>()
+            snapshot.candidates.values.forEach { c ->
+                if (c.source == NodeSource.FRESH || c.source == NodeSource.ACTIVE) derived.add(c.nodeKey)
+            }
+            listOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey)
+                .forEach { derived.add(it) }
+            snapshot.latestFetchedKeys = derived.toMutableList()
+        }
+        val active = snapshot.activeNodeKey?.let { snapshot.candidates[it] }
+        if ((!raw.containsKey("activeRefSpeedMbps") || !raw.containsKey("activeRefMeasuredAtMs")) && active != null) {
+            val speed = active.confirmSpeedMbps?.takeIf { it > 0.0 }
+                ?: active.lastDecisionSpeedMbps.takeIf { it > 0.0 }
+                ?: active.routineMedianSpeedMbps.takeIf { it > 0.0 }
+                ?: 0.0
+            if (speed > 0.0) {
+                snapshot.activeRefSpeedMbps = speed
+                snapshot.activeRefMeasuredAtMs = active.lastDecisionAtMs.takeIf { it > 0L }
+                    ?: active.lastTestedAtMs
+                snapshot.activeRefSource = ActiveRefSource.LEGACY_STALE
+            } else if (!raw.containsKey("activeRefSource")) {
+                snapshot.activeRefSource = ActiveRefSource.UNKNOWN
+            }
+        }
+        for (c in snapshot.candidates.values) {
+            val routines = c.validSamples.filter { it.testKind == SampleKind.ROUTINE && it.validSample }
+            if (!rawHasCandidateField(raw, c.nodeKey, "rankingSpeedMbps")) {
+                if (c.rankingSpeedMbps <= 0.0) {
+                    c.rankingSpeedMbps = if (c.routineMedianSpeedMbps > 0.0) {
+                        c.routineMedianSpeedMbps
+                    } else {
+                        median(routines.map { it.speedMbps })
+                    }
+                }
+            }
+            if (!rawHasCandidateField(raw, c.nodeKey, "rankingSampleCount")) {
+                if (c.rankingSampleCount <= 0) {
+                    c.rankingSampleCount = routines.size.coerceAtMost(AppDefaults.MAX_VALID_SAMPLES)
+                }
+            }
+            if (!rawHasCandidateField(raw, c.nodeKey, "qualityUsable") ||
+                !rawHasCandidateField(raw, c.nodeKey, "degradedUsable")
+            ) {
+                val latestRoutine = routines.maxByOrNull { it.timestampMs }
+                val attempts = c.recentOutcomes.filter { it != AttemptOutcome.DEGRADED }
+                val successRate = if (attempts.isEmpty()) 0.0 else
+                    attempts.count { it == AttemptOutcome.COMMITTED }.toDouble() / attempts.size
+                val lastCommitted = attempts.lastOrNull() == AttemptOutcome.COMMITTED
+                val recovery = lastCommitted && c.failStreak == 0
+                val successOkQuality = successRate >= AppDefaults.QUALITY_POOL_MIN_SUCCESS_RATE || recovery
+                val quarantined = c.quarantineUntilMs != 0L
+                if (!rawHasCandidateField(raw, c.nodeKey, "qualityUsable")) {
+                    c.qualityUsable = latestRoutine != null &&
+                        latestRoutine.latencyMs in 1L..AppDefaults.QUALITY_MAX_LATENCY_MS &&
+                        successOkQuality && !quarantined
+                }
+                if (!rawHasCandidateField(raw, c.nodeKey, "degradedUsable")) {
+                    c.degradedUsable = latestRoutine != null &&
+                        latestRoutine.latencyMs in 1L..AppDefaults.DEGRADED_MAX_LATENCY_MS &&
+                        successOkQuality && !quarantined
+                }
+            }
+        }
+    }
+
+    private fun rawHasCandidateField(raw: Map<String, Any?>, nodeKey: String, field: String): Boolean {
+        val candidates = raw["candidates"] as? List<*> ?: return false
+        val entry = candidates.firstOrNull { e ->
+            (e as? Map<*, *>)?.get("nodeKey")?.toString() == nodeKey
+        } as? Map<*, *> ?: return false
+        return entry.containsKey(field)
+    }
+
+    private fun median(values: List<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2.0
     }
 
     private fun candidateFromMap(m: Map<*, *>, node: ProxyNode): NodeCandidateState {
@@ -278,6 +414,16 @@ object SchedulerSnapshotCodec {
             switchCooldownUntilMs = asLong(m["switchCooldownUntilMs"]) ?: 0L,
             lastSwitchSuccessAtMs = asLong(m["lastSwitchSuccessAtMs"]) ?: 0L,
             retestAfterMs = asLong(m["retestAfterMs"]) ?: 0L,
+            rankingSpeedMbps = asDouble(m["rankingSpeedMbps"]) ?: 0.0,
+            rankingSampleCount = asInt(m["rankingSampleCount"]) ?: 0,
+            qualityUsable = m["qualityUsable"] == true,
+            degradedUsable = m["degradedUsable"] == true,
+            confirmAttempts = asInt(m["confirmAttempts"]) ?: 0,
+            confirmAttemptsFirstAtMs = asLong(m["confirmAttemptsFirstAtMs"]) ?: 0L,
+            retestReason = m["retestReason"]?.toString().orEmpty(),
+            lastDecisionCode = m["lastDecisionCode"]?.toString().orEmpty(),
+            lastConfirmDecisionAtMs = asLong(m["lastConfirmDecisionAtMs"]) ?: 0L,
+            recheckPriority = m["recheckPriority"] == true,
         )
         (m["validSamples"] as? List<*>)?.forEach { e ->
             (e as? Map<*, *>)?.let { sampleFromMap(it) }?.let { c.validSamples.add(it) }

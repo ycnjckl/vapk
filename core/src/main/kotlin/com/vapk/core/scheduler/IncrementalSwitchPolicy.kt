@@ -43,6 +43,31 @@ data class SchedulerPolicy(
     val activeScoreMaxAgeMs: Long = AppDefaults.ACTIVE_SCORE_MAX_AGE_MS,
     val switchMargin: Double = AppDefaults.SWITCH_MARGIN,
     val speedRatioThreshold: Double = AppDefaults.SPEED_RATIO_THRESHOLD,
+    val speedRatioStrong: Double = AppDefaults.SPEED_RATIO_STRONG,
+    val poolReplaceRatio: Double = AppDefaults.POOL_REPLACE_RATIO,
+    val poolReplaceRatioSingleSample: Double = AppDefaults.POOL_REPLACE_RATIO_SINGLE_SAMPLE,
+    val qualityMaxLatencyMs: Long = AppDefaults.QUALITY_MAX_LATENCY_MS,
+    val degradedMaxLatencyMs: Long = AppDefaults.DEGRADED_MAX_LATENCY_MS,
+    val qualityPoolMinSuccessRate: Double = AppDefaults.QUALITY_POOL_MIN_SUCCESS_RATE,
+    val qualitySwitchMinSuccessRate: Double = AppDefaults.QUALITY_SWITCH_MIN_SUCCESS_RATE,
+    val bootstrapEarlyStopSpeedMbps: Double = AppDefaults.BOOTSTRAP_EARLY_STOP_SPEED_MBPS,
+    val bootstrapAllSlowMaxNodes: Int = AppDefaults.BOOTSTRAP_ALL_SLOW_MAX_NODES,
+    val bootstrapAllSlowBudgetMs: Long = AppDefaults.BOOTSTRAP_ALL_SLOW_BUDGET_MS,
+    val activeRefMaxAgeMs: Long = AppDefaults.ACTIVE_REF_MAX_AGE_MS,
+    val activeRefUnknownAfterMs: Long = AppDefaults.ACTIVE_REF_UNKNOWN_AFTER_MS,
+    val activeCalibrationSampleBytes: Long = AppDefaults.ACTIVE_CALIBRATION_SAMPLE_BYTES,
+    val activeCalibrationRetryBackoffMs: Long = AppDefaults.ACTIVE_CALIBRATION_RETRY_BACKOFF_MS,
+    val activeCalibrationTriggerMinAgeMs: Long = AppDefaults.ACTIVE_CALIBRATION_TRIGGER_MIN_AGE_MS,
+    val activeCalibrationRejectStreak: Int = AppDefaults.ACTIVE_CALIBRATION_REJECT_STREAK,
+    val activeCalibrationCohesionRatio: Double = AppDefaults.ACTIVE_CALIBRATION_COHESION_RATIO,
+    val activeCalibrationSevereDropRatio: Double = AppDefaults.ACTIVE_CALIBRATION_SEVERE_DROP_RATIO,
+    val activeSevereTriggerSuppressMs: Long = AppDefaults.ACTIVE_SEVERE_TRIGGER_SUPPRESS_MS,
+    val activeRefRecheckTtlMs: Long = AppDefaults.ACTIVE_REF_RECHECK_TTL_MS,
+    val activeRefMinConfidenceForCompare: Double = AppDefaults.ACTIVE_REF_MIN_CONFIDENCE_FOR_COMPARE,
+    val confirmFailureCooldownMs: Long = AppDefaults.CONFIRM_FAILURE_COOLDOWN_MS,
+    val confirmMaxAttemptsPerTtl: Int = AppDefaults.CONFIRM_MAX_ATTEMPTS_PER_TTL,
+    val relativeTop8Enabled: Boolean = AppDefaults.RELATIVE_TOP8_ENABLED,
+    val activeAutoCalibrationEnabled: Boolean = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
     val minDwellMs: Long = AppDefaults.MIN_DWELL_MS,
     val switchFailCooldownMs: Long = AppDefaults.SWITCH_FAIL_COOLDOWN_MS,
     val switchFailCooldownMaxMs: Long = AppDefaults.SWITCH_FAIL_COOLDOWN_MAX_MS,
@@ -88,12 +113,200 @@ data class SwitchDecision(
     val requiresOrderedFailover: Boolean = false,
 )
 
+enum class ActiveRefStatus {
+    FRESH,
+    STALE,
+    UNKNOWN,
+}
+
 /**
  * Incremental replacement for the old all-or-nothing `NodeSelector.decideWithStability`.
  * The active node is not download-tested, so its score/eligibility/stability may be stale or
  * unknown. UNKNOWN is never treated as "unhealthy/unstable".
  */
 class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPolicy()) {
+
+    fun activeRefStatus(
+        speedMbps: Double?,
+        measuredAtMs: Long,
+        source: ActiveRefSource,
+        nowMs: Long,
+    ): ActiveRefStatus {
+        if (speedMbps == null || speedMbps <= 0.0 || measuredAtMs <= 0L || source == ActiveRefSource.UNKNOWN) {
+            return ActiveRefStatus.UNKNOWN
+        }
+        val age = (nowMs - measuredAtMs).coerceAtLeast(0L)
+        if (age >= policy.activeRefUnknownAfterMs) return ActiveRefStatus.UNKNOWN
+        if (source == ActiveRefSource.LEGACY_STALE) return ActiveRefStatus.STALE
+        if (age >= policy.activeRefMaxAgeMs) return ActiveRefStatus.STALE
+        return ActiveRefStatus.FRESH
+    }
+
+    fun shouldRequestConfirmRelative(
+        routineSpeedMbps: Double,
+        routineQualityUsable: Boolean,
+        routineDegradedUsable: Boolean,
+        degradedMode: Boolean,
+        activeRefSpeedMbps: Double?,
+        activeRefMeasuredAtMs: Long,
+        activeRefSource: ActiveRefSource,
+        nowMs: Long,
+        currentHealthy: Boolean,
+        manualLocked: Boolean,
+        autoSelect: Boolean,
+        canAffordConfirm: Boolean,
+        confirmAttempts: Int = 0,
+        confirmAttemptsFirstAtMs: Long = 0L,
+    ): ConfirmTriggerDecision {
+        val candidateUsable = routineQualityUsable || (degradedMode && routineDegradedUsable)
+        if (!candidateUsable || routineSpeedMbps <= 0.0) {
+            return ConfirmTriggerDecision(false, DecisionCode.REJECT_NOT_ELIGIBLE, "routine sample not valid/quality usable")
+        }
+        if (!autoSelect || manualLocked) {
+            return ConfirmTriggerDecision(false, DecisionCode.REJECT_MANUAL_LOCK, "manual selection lock active")
+        }
+        if (!currentHealthy) {
+            return ConfirmTriggerDecision(false, DecisionCode.UNHEALTHY_FAILOVER_REQUIRED, "active unhealthy; use ordered failover")
+        }
+        if (!canAffordConfirm) {
+            return ConfirmTriggerDecision(false, DecisionCode.REJECT_CONFIRM_DEFERRED_BUDGET, "CONFIRM reserve unavailable")
+        }
+        val attemptsWindowActive = confirmAttemptsFirstAtMs <= 0L ||
+            nowMs - confirmAttemptsFirstAtMs < policy.nodeSampleTtlMs
+        if (confirmAttempts >= policy.confirmMaxAttemptsPerTtl && attemptsWindowActive) {
+            return ConfirmTriggerDecision(
+                false,
+                DecisionCode.REJECT_CONFIRM_COOLDOWN,
+                "CONFIRM attempt limit reached within sample TTL",
+            )
+        }
+        return when (activeRefStatus(activeRefSpeedMbps, activeRefMeasuredAtMs, activeRefSource, nowMs)) {
+            ActiveRefStatus.UNKNOWN ->
+                ConfirmTriggerDecision(true, DecisionCode.CONFIRM_REQUIRED, "active reference unknown; quality candidate needs CONFIRM")
+            ActiveRefStatus.STALE ->
+                ConfirmTriggerDecision(false, DecisionCode.REJECT_ACTIVE_REF_STALE, "ACTIVE_REF_STALE: defer to active calibration/recheck")
+            ActiveRefStatus.FRESH -> {
+                val ref = activeRefSpeedMbps ?: 0.0
+                if (routineSpeedMbps >= ref * policy.speedRatioThreshold) {
+                    ConfirmTriggerDecision(true, DecisionCode.CONFIRM_REQUIRED, "routine clearly faster than fresh active reference")
+                } else {
+                    ConfirmTriggerDecision(
+                        false,
+                        DecisionCode.REJECT_MARGIN,
+                        "routine ${fmt(routineSpeedMbps)} < activeRef ${fmt(ref)} * ${fmt(policy.speedRatioThreshold)}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun decideRelative(
+        currentHealthy: Boolean,
+        autoSelect: Boolean,
+        manualLocked: Boolean,
+        inDwell: Boolean,
+        inCooldown: Boolean,
+        confirmValid: Boolean,
+        confirmSpeedMbps: Double?,
+        confirmQualityOk: Boolean,
+        temporalStable: Boolean,
+        activeRefSpeedMbps: Double?,
+        activeRefMeasuredAtMs: Long,
+        activeRefSource: ActiveRefSource,
+        nowMs: Long,
+    ): SwitchDecision {
+        if (!currentHealthy) {
+            return SwitchDecision(
+                accepted = false,
+                decisionCode = DecisionCode.UNHEALTHY_FAILOVER_REQUIRED,
+                reason = "active node unhealthy; ordered-pool emergency failover required",
+                requiresOrderedFailover = true,
+            )
+        }
+        if (!autoSelect || manualLocked) {
+            return SwitchDecision(false, DecisionCode.REJECT_MANUAL_LOCK, "manual selection lock active")
+        }
+        if (!confirmValid || confirmSpeedMbps == null) {
+            return SwitchDecision(false, DecisionCode.CONFIRM_REQUIRED, "candidate needs CONFIRM 1MiB sample")
+        }
+        if (inDwell) {
+            return SwitchDecision(false, DecisionCode.REJECT_DWELL, "minimum dwell after successful switch")
+        }
+        if (inCooldown) {
+            return SwitchDecision(false, DecisionCode.REJECT_COOLDOWN, "switch failure cooldown active")
+        }
+        if (!confirmQualityOk) {
+            return SwitchDecision(false, DecisionCode.REJECT_NOT_ELIGIBLE, "candidate CONFIRM quality gate failed")
+        }
+        val status = activeRefStatus(activeRefSpeedMbps, activeRefMeasuredAtMs, activeRefSource, nowMs)
+        val ref = activeRefSpeedMbps ?: 0.0
+        val conf = if (status == ActiveRefStatus.FRESH) 1.0 else 0.0
+        return when (status) {
+            ActiveRefStatus.STALE -> SwitchDecision(
+                accepted = false,
+                decisionCode = DecisionCode.REJECT_ACTIVE_REF_STALE,
+                reason = "ACTIVE_REF_STALE: active reference age ${nowMs - activeRefMeasuredAtMs}ms; defer to calibration/recheck",
+                currentConfidence = conf,
+                currentEffectiveScore = 0.0,
+                currentReferenceSpeedMbps = ref,
+            )
+            ActiveRefStatus.UNKNOWN -> {
+                if (!temporalStable) {
+                    SwitchDecision(
+                        accepted = false,
+                        decisionCode = DecisionCode.REJECT_NOT_STABLE,
+                        reason = "active reference unknown; candidate requires temporalStable",
+                        currentConfidence = 0.0,
+                        currentEffectiveScore = 0.0,
+                        currentReferenceSpeedMbps = 0.0,
+                    )
+                } else {
+                    SwitchDecision(
+                        accepted = true,
+                        decisionCode = DecisionCode.SWITCH_ACCEPTED,
+                        reason = "active reference unknown; CONFIRM+quality+temporalStable accepted",
+                        currentConfidence = 0.0,
+                        currentEffectiveScore = 0.0,
+                        currentReferenceSpeedMbps = 0.0,
+                    )
+                }
+            }
+            ActiveRefStatus.FRESH -> {
+                val marginOk = confirmSpeedMbps >= ref * policy.speedRatioThreshold
+                if (!marginOk) {
+                    SwitchDecision(
+                        accepted = false,
+                        decisionCode = DecisionCode.REJECT_MARGIN,
+                        reason = "confirm ${fmt(confirmSpeedMbps)} < activeRef ${fmt(ref)} * ${fmt(policy.speedRatioThreshold)}",
+                        currentConfidence = conf,
+                        currentEffectiveScore = 0.0,
+                        currentReferenceSpeedMbps = ref,
+                    )
+                } else {
+                    val strong = confirmSpeedMbps >= ref * policy.speedRatioStrong
+                    if (!temporalStable && !strong) {
+                        SwitchDecision(
+                            accepted = false,
+                            decisionCode = DecisionCode.REJECT_NOT_STABLE,
+                            reason = "candidate needs temporalStable or confirm >= ${fmt(policy.speedRatioStrong)}x activeRef",
+                            currentConfidence = conf,
+                            currentEffectiveScore = 0.0,
+                            currentReferenceSpeedMbps = ref,
+                        )
+                    } else {
+                        SwitchDecision(
+                            accepted = true,
+                            decisionCode = DecisionCode.SWITCH_ACCEPTED,
+                            reason = "confirmed candidate >= ${fmt(policy.speedRatioThreshold)}x activeRef (${if (temporalStable) "temporalStable" else "strong ratio"})",
+                            currentConfidence = conf,
+                            currentEffectiveScore = 0.0,
+                            currentReferenceSpeedMbps = ref,
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     fun confidence(ageMs: Long): Double {
         if (ageMs <= 0L) return 1.0

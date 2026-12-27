@@ -48,6 +48,10 @@ data class DesktopPrefs(
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
     val allowActiveCalibration: Boolean = false,
+    /** Rollback switch: relative Top 8 scheduler; default off until validated/enabled. */
+    val relativeTop8Enabled: Boolean = AppDefaults.RELATIVE_TOP8_ENABLED,
+    /** Stage 3 grey switch: automatic active reference calibration; default off. */
+    val activeAutoCalibrationEnabled: Boolean = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
 )
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
@@ -195,6 +199,9 @@ object DesktopStore {
             diagnosticsEnabled = p.getProperty("diagnosticsEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsEnabled,
             diagnosticsDeepEnabled = p.getProperty("diagnosticsDeepEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsDeepEnabled,
             allowActiveCalibration = p.getProperty("allowActiveCalibration")?.toBooleanStrictOrNull() ?: d.allowActiveCalibration,
+            relativeTop8Enabled = p.getProperty("relativeTop8Enabled")?.toBooleanStrictOrNull() ?: d.relativeTop8Enabled,
+            activeAutoCalibrationEnabled = p.getProperty("activeAutoCalibrationEnabled")?.toBooleanStrictOrNull()
+                ?: d.activeAutoCalibrationEnabled,
         )
     }
 
@@ -218,6 +225,8 @@ object DesktopStore {
         o.setProperty("diagnosticsEnabled", p.diagnosticsEnabled.toString())
         o.setProperty("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled.toString())
         o.setProperty("allowActiveCalibration", p.allowActiveCalibration.toString())
+        o.setProperty("relativeTop8Enabled", p.relativeTop8Enabled.toString())
+        o.setProperty("activeAutoCalibrationEnabled", p.activeAutoCalibrationEnabled.toString())
         saveProps(prefsFile, o)
     }
 

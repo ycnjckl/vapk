@@ -391,17 +391,23 @@ class AppRepositoryTest {
         assertFalse(defaults.diagnosticsEnabled)
         assertFalse(defaults.diagnosticsDeepEnabled)
         assertFalse(defaults.allowActiveCalibration)
+        assertFalse(defaults.relativeTop8Enabled)
+        assertFalse(defaults.activeAutoCalibrationEnabled)
 
         AppRepository.savePreferences(
             defaults.copy(
                 diagnosticsEnabled = true,
                 diagnosticsDeepEnabled = true,
                 allowActiveCalibration = true,
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
             ),
         )
         val loaded = AppRepository.loadPreferences()
         assertTrue(loaded.diagnosticsEnabled)
         assertTrue(loaded.diagnosticsDeepEnabled)
         assertTrue(loaded.allowActiveCalibration)
+        assertTrue(loaded.relativeTop8Enabled)
+        assertTrue(loaded.activeAutoCalibrationEnabled)
     }
 }

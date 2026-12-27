@@ -246,6 +246,20 @@ object BackgroundUpdateManager {
             probeFactory = probeFactory,
             preferencesProvider = ::refreshPreferences,
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
+            policy = AppRepository.loadPreferences().let { prefs ->
+                com.vapk.core.scheduler.SchedulerPolicy(
+                    relativeTop8Enabled = prefs.relativeTop8Enabled,
+                    activeAutoCalibrationEnabled = prefs.activeAutoCalibrationEnabled,
+                )
+            },
+            policyProvider = {
+                AppRepository.loadPreferences().let { prefs ->
+                    com.vapk.core.scheduler.SchedulerPolicy(
+                        relativeTop8Enabled = prefs.relativeTop8Enabled,
+                        activeAutoCalibrationEnabled = prefs.activeAutoCalibrationEnabled,
+                    )
+                }
+            },
             diagnostics = diagnostics,
             allowActiveCalibrationProvider = { AppRepository.loadPreferences().allowActiveCalibration },
             diagnosticsEnabledProvider = { AppRepository.loadPreferences().diagnosticsEnabled },

@@ -1,5 +1,6 @@
 package com.vapk.core.scheduler
 
+import com.vapk.core.config.AppDefaults
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyNode
@@ -37,6 +38,11 @@ data class NodeDisplayItem(
     val quarantineUntilMs: Long,
     val retestAfterMs: Long,
     val source: NodeSource?,
+    val rankingSpeedMbps: Double = 0.0,
+    val rankingSampleCount: Int = 0,
+    val qualityUsable: Boolean = false,
+    val degradedUsable: Boolean = false,
+    val validSample: Boolean = false,
 )
 
 data class NodeDisplaySection(
@@ -111,6 +117,28 @@ object NodeDisplayClassifier {
             val provisional = candidate?.provisional ?: false
             val stable = candidate?.lastStable ?: record?.stable ?: false
             val confirmEligible = candidate?.confirmEligible ?: false
+            val freshRoutine = candidate?.validSamples
+                ?.filter {
+                    it.testKind == SampleKind.ROUTINE && it.validSample &&
+                        nowMs - it.timestampMs in 0..AppDefaults.NODE_SAMPLE_TTL_MS
+                }
+                ?.maxByOrNull { it.timestampMs }
+            val quarantineClear = candidate != null && candidate.quarantineUntilMs == 0L
+            val qualityUsable = candidate != null && candidate.qualityUsable &&
+                freshRoutine != null && quarantineClear
+            val degradedUsable = candidate != null && candidate.degradedUsable &&
+                freshRoutine != null && quarantineClear
+            val rankingSpeed = candidate?.rankingSpeedMbps?.takeIf { it > 0.0 }
+                ?: candidate?.routineMedianSpeedMbps?.takeIf { it > 0.0 }
+                ?: record?.speedMbps?.takeIf { it > 0.0 }
+                ?: 0.0
+            val rankingSamples = candidate?.rankingSampleCount?.takeIf { it > 0 }
+                ?: candidate?.validSamples?.count {
+                    it.testKind == SampleKind.ROUTINE && it.validSample &&
+                        nowMs - it.timestampMs in 0..AppDefaults.NODE_SAMPLE_TTL_MS
+                }
+                ?: 0
+            val validSample = freshRoutine != null || (record != null && record.timestamp > 0L)
             val lastTested = candidate?.lastTestedAtMs ?: record?.timestamp ?: 0L
             val sampledAt = candidate?.lastDecisionAtMs?.takeIf { it > 0L }
                 ?: lastTested.takeIf { it > 0L }
@@ -121,6 +149,12 @@ object NodeDisplayClassifier {
             val screenedLatency = candidate?.screenedLatencyMs
             val source = candidate?.source ?: if (group == NodeDisplayGroup.POOL) NodeSource.LEGACY else null
             val quarantined = quarantineUntil > nowMs
+            val rankText = rankingSpeed.takeIf { it > 0.0 }?.let {
+                "排名速度 ${fmtSpeed(it)} Mbps（${rankingSamples.coerceAtLeast(1)} 样本）"
+            }.orEmpty()
+            val absText = if (label.isNotBlank() || scoreValue > 0.0) {
+                "绝对评分参考 ${if (label.isBlank()) "-" else label} ${fmtScore(scoreValue)}"
+            } else ""
 
             val status: String
             val detail: String
@@ -137,7 +171,16 @@ object NodeDisplayClassifier {
                         manual -> "优选池（手动锁定）"
                         else -> "优选池"
                     }
-                    detail = poolRank?.let { "优选池排名 #$it" } ?: "当前优选池"
+                    detail = listOfNotNull(
+                        poolRank?.let { "优选池排名 #$it" },
+                        rankText.ifBlank { null },
+                        when {
+                            qualityUsable -> "质量可用"
+                            degradedUsable -> "高延迟兜底可用"
+                            else -> if (source == NodeSource.SEED || source == NodeSource.LEGACY) "旧网络配置缓存/待复测" else null
+                        },
+                        absText.ifBlank { null },
+                    ).joinToString(" · ").ifBlank { "当前优选池" }
                 }
                 group == NodeDisplayGroup.ADMITTED -> {
                     if (inFlight) {
@@ -158,21 +201,50 @@ object NodeDisplayClassifier {
                 }
                 group == NodeDisplayGroup.TESTED -> {
                     when {
+                        qualityUsable -> {
+                            status = if (speed in 0.01..1.99) "可用（低速）" else "质量可用"
+                            detail = listOfNotNull(
+                                rankText.ifBlank { null },
+                                if (rankingSamples < 2) "单样本待稳定" else null,
+                                "等待进入 Top 8/确认",
+                                absText.ifBlank { null },
+                            ).joinToString(" · ")
+                        }
+                        degradedUsable -> {
+                            status = "高延迟兜底可用"
+                            detail = listOfNotNull(
+                                "完整可用但延迟较高，仅在无质量候选时兜底",
+                                rankText.ifBlank { null },
+                                absText.ifBlank { null },
+                            ).joinToString(" · ")
+                        }
                         confirmEligible -> {
                             status = "已确认候选"
-                            detail = "已有 CONFIRM 证据，等待切换条件满足"
+                            detail = listOfNotNull(
+                                "已有 CONFIRM 证据，等待切换条件满足",
+                                rankText.ifBlank { null },
+                                absText.ifBlank { null },
+                            ).joinToString(" · ")
                         }
                         eligible -> {
-                            status = "已测合格"
-                            detail = "未进入当前优选池（可能被更高分节点替换）"
+                            status = "已测合格（绝对评分参考）"
+                            detail = listOfNotNull(
+                                "调度资格与绝对评分解耦，等待相对排名/复测",
+                                rankText.ifBlank { null },
+                                absText.ifBlank { null },
+                            ).joinToString(" · ")
                         }
                         provisional -> {
                             status = "临时可用"
-                            detail = "低速临时可用（低于 2 Mbps C 线），未进池"
+                            detail = listOfNotNull(
+                                "低速临时可用（绝对评分低于 C 线），等待相对排名/复测",
+                                rankText.ifBlank { null },
+                                absText.ifBlank { null },
+                            ).joinToString(" · ")
                         }
                         else -> {
                             status = "已测未达标"
-                            detail = failureReason(candidate, record, speed, latency)
+                            detail = failureReason(candidate, record, speed, latency, rankingSamples)
                         }
                     }
                 }
@@ -210,6 +282,11 @@ object NodeDisplayClassifier {
                 quarantineUntilMs = quarantineUntil,
                 retestAfterMs = retestAfter,
                 source = source,
+                rankingSpeedMbps = rankingSpeed,
+                rankingSampleCount = rankingSamples,
+                qualityUsable = qualityUsable,
+                degradedUsable = degradedUsable,
+                validSample = validSample,
             )
         }
 
@@ -249,7 +326,10 @@ object NodeDisplayClassifier {
             }
         }
         testedItems.sortWith(
-            compareByDescending<NodeDisplayItem> { it.eligible }
+            compareByDescending<NodeDisplayItem> { it.qualityUsable }
+                .thenByDescending { it.degradedUsable }
+                .thenByDescending { it.rankingSpeedMbps }
+                .thenByDescending { it.eligible }
                 .thenByDescending { it.provisional }
                 .thenByDescending { it.scoreValue }
                 .thenByDescending { it.sampledAtMs }
@@ -295,16 +375,43 @@ object NodeDisplayClassifier {
         record: NodeScoreRecord?,
         speedMbps: Double,
         latencyMs: Long,
+        rankingSamples: Int,
     ): String {
+        if (candidate != null) {
+            val latestValid = candidate.validSamples
+                .filter { it.testKind == SampleKind.ROUTINE && it.validSample }
+                .maxByOrNull { it.timestampMs }
+            if (latestValid == null) {
+                if (candidate.validSamples.any { it.testKind == SampleKind.ROUTINE && !it.validSample }) {
+                    return "无有效下载样本（不完整/未提交/被服务端截断）"
+                }
+                if (speedMbps <= 0.0) return "无有效下载样本"
+            }
+            val ratio = candidate.successRateRecent
+            val attempts = candidate.recentOutcomes.filter { it != AttemptOutcome.DEGRADED }
+            val recovery = attempts.lastOrNull() == AttemptOutcome.COMMITTED && candidate.failStreak == 0
+            if (ratio > 0.0 && ratio < 0.60 && !recovery) {
+                return "成功率不足 60% 且未满足单次成功恢复"
+            }
+            if (latestValid != null) {
+                if (latestValid.latencyMs > 8_000L) return "延迟超过 8000 ms 兜底上限"
+                if (latestValid.latencyMs > 2_000L) return "延迟超过 2000 ms（仅高延迟兜底模式可用）"
+            }
+            if (rankingSamples == 0 && candidate.lastTestedAtMs > 0L) {
+                return "缺少有效 ROUTINE 排名样本"
+            }
+        }
         val raw = record?.reason.orEmpty().trim()
         if (raw.isNotEmpty() && raw != "ok" && raw != "quarantined") return translateReason(raw)
         if (speedMbps <= 0.0) return "无有效下载样本"
         if (latencyMs <= 0L) return "延迟样本缺失"
-        if (latencyMs > 2_000L) return "延迟超过 2000 ms"
-        if (speedMbps < 2.0) return "速度低于 2 Mbps"
-        if (candidate != null && candidate.successRateRecent < 0.80) return "成功率低于 80%"
-        return "综合评分未达标"
+        if (latencyMs > 8_000L) return "延迟超过 8000 ms 兜底上限"
+        if (latencyMs > 2_000L) return "延迟超过 2000 ms（仅高延迟兜底模式可用）"
+        return "质量条件未满足，等待复测"
     }
+
+    private fun fmtSpeed(value: Double): String = String.format(java.util.Locale.US, "%.2f", value)
+    private fun fmtScore(value: Double): String = String.format(java.util.Locale.US, "%.1f", value)
 
     private fun translateReason(raw: String): String =
         raw.split(';')

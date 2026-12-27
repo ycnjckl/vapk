@@ -343,6 +343,20 @@ object DesktopController {
             probeFactory = ProbeSessionFactory { nodes, preferences -> DesktopProbeSession(nodes, preferences) },
             preferencesProvider = ::refreshPreferences,
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
+            policy = DesktopStore.loadPrefs().let { prefs ->
+                com.vapk.core.scheduler.SchedulerPolicy(
+                    relativeTop8Enabled = prefs.relativeTop8Enabled,
+                    activeAutoCalibrationEnabled = prefs.activeAutoCalibrationEnabled,
+                )
+            },
+            policyProvider = {
+                DesktopStore.loadPrefs().let { prefs ->
+                    com.vapk.core.scheduler.SchedulerPolicy(
+                        relativeTop8Enabled = prefs.relativeTop8Enabled,
+                        activeAutoCalibrationEnabled = prefs.activeAutoCalibrationEnabled,
+                    )
+                }
+            },
             diagnostics = diagnostics,
             allowActiveCalibrationProvider = { DesktopStore.loadPrefs().allowActiveCalibration },
             diagnosticsEnabledProvider = { DesktopStore.loadPrefs().diagnosticsEnabled },
@@ -696,18 +710,14 @@ object DesktopController {
         val prefs = DesktopStore.loadPrefs()
         val ownScores = DesktopStore.loadProfileScores(sub.id, profileId)
         val scores = ownScores.ifEmpty { seedScores }
-        val history = scores.map { s ->
-            CachedNodeEntry(
-                nodeKey = s.nodeKey,
-                nodeName = s.nodeName,
-                eligible = s.eligible,
-                stable = s.stable,
-                score = s.score,
-                speedMbps = s.speedMbps,
-                latencyMs = if (s.latencyMs > 0) s.latencyMs else Long.MAX_VALUE,
-                lastSuccessAt = s.timestamp,
-            )
-        }
+        val ownSnapshot = DesktopStore.schedulerStateStore().loadSchedulerSnapshot(sub.id, profileId)
+        val snapshotCandidates = ownSnapshot?.candidates ?: run {
+            val seedProfileId = DesktopStore.loadSeedSnapshot(sub.id, profileId)?.sourceProfileId
+            if (seedProfileId != null) {
+                DesktopStore.schedulerStateStore().loadSchedulerSnapshot(sub.id, seedProfileId)?.candidates
+            } else null
+        }.orEmpty()
+        val history = StartupPlanner.cachedEntries(scores, snapshotCandidates)
         val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
         val manualKey = if (prefs.autoSelect) null else DesktopStore.getManualNodeKey(sub.id)
         val manualInPool = manualKey != null && pool.nodes.any { it.uniqueKey() == manualKey }

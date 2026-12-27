@@ -223,18 +223,13 @@ class VapkVpnService : VpnService() {
                 seed?.scores.orEmpty()
             }
             val scoreByKey = scores.associateBy { it.nodeKey }
-            val cachedHistory = scores.map { s ->
-                CachedNodeEntry(
-                    nodeKey = s.nodeKey,
-                    nodeName = s.nodeName,
-                    eligible = s.eligible,
-                    stable = s.stable,
-                    score = s.score,
-                    speedMbps = s.speedMbps,
-                    latencyMs = if (s.latencyMs > 0) s.latencyMs else Long.MAX_VALUE,
-                    lastSuccessAt = s.timestamp,
-                )
-            }
+            val snapshotCandidates = AppRepository.schedulerStateStore()
+                .loadSchedulerSnapshot(sub.id, profileId)?.candidates
+                ?: seed?.sourceProfileId?.let { seedProfileId ->
+                    AppRepository.schedulerStateStore()
+                        .loadSchedulerSnapshot(sub.id, seedProfileId)?.candidates
+                }.orEmpty()
+            val cachedHistory = StartupPlanner.cachedEntries(scores, snapshotCandidates)
             val startupPrefs = AppRepository.loadPreferences()
             val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
             // In auto mode rank #1 of the curated pool is always the active node, so cold start

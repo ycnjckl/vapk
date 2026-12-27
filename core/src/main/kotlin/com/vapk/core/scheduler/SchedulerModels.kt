@@ -87,6 +87,22 @@ enum class CurrentScoreSource {
     NONE,
 }
 
+enum class ActiveRefSource {
+    CALIBRATION,
+    ROUTINE,
+    CONFIRM,
+    LEGACY_STALE,
+    UNKNOWN,
+}
+
+object RetestReason {
+    const val CONFIRM_FAILED = "confirm_failed"
+    const val DWELL = "dwell"
+    const val SWITCH_COOLDOWN = "switch_cooldown"
+    const val RELATIVE_RECHECK = "relative_recheck"
+    const val BOOTSTRAP = "bootstrap"
+}
+
 enum class DecisionCode {
     SWITCH_ACCEPTED,
     REJECT_NOT_ELIGIBLE,
@@ -101,6 +117,8 @@ enum class DecisionCode {
     FAILOVER_ACCEPTED,
     FAILOVER_NO_CONFIRM,
     ROLLBACK,
+    REJECT_ACTIVE_REF_STALE,
+    REJECT_CONFIRM_COOLDOWN,
 }
 
 enum class SlotRole {
@@ -155,6 +173,13 @@ data class NodeSample(
             bytesRead > 0L &&
             complete &&
             !truncatedByServer
+
+    /**
+     * Valid sample definition used by the relative scheduling path: complete download success
+     * with a real body (truncatedByLimit is allowed; latency is evaluated separately by quality).
+     */
+    val validSample: Boolean
+        get() = downloadSuccess && (testKind == SampleKind.ROUTINE || testKind == SampleKind.CONFIRM)
 }
 
 data class NodeCandidateState(
@@ -201,6 +226,17 @@ data class NodeCandidateState(
     var lastQuarantineReason: String = "",
     var lastQuarantineLowStreak: Int = 0,
     var lastQuarantineFailStreak: Int = 0,
+    // Relative Top 8 additive fields (schema v2).
+    var rankingSpeedMbps: Double = 0.0,
+    var rankingSampleCount: Int = 0,
+    var qualityUsable: Boolean = false,
+    var degradedUsable: Boolean = false,
+    var confirmAttempts: Int = 0,
+    var confirmAttemptsFirstAtMs: Long = 0L,
+    var retestReason: String = "",
+    var lastDecisionCode: String = "",
+    var lastConfirmDecisionAtMs: Long = 0L,
+    var recheckPriority: Boolean = false,
 ) {
     val lowSuspect: Boolean
         get() = lowStreak > 0 && quarantineUntilMs <= lastTestedAtMs
@@ -246,10 +282,20 @@ data class ConfirmTriggerDecision(
     val reason: String,
 )
 
+data class PendingRelativeRecheck(
+    val nodeKey: String,
+    val routineSampleAtMs: Long,
+    val speedMbps: Double,
+    val latencyMs: Long,
+    val reason: String,
+    val queuedAtMs: Long,
+    val expiresAtMs: Long,
+)
+
 data class SchedulerSnapshot(
     val subscriptionId: String,
     val profileId: String,
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     var coordinatorEpoch: Long = 0L,
     var subscriptionEpoch: Long = 0L,
     var profileGeneration: Long = 1L,
@@ -280,6 +326,14 @@ data class SchedulerSnapshot(
     var inFlight: InFlightSlot? = null,
     var budget: DailyBudgetState = DailyBudgetState(),
     var lastUpdatedAtMs: Long = 0L,
+    var latestFetchedKeys: MutableList<String> = ArrayList(),
+    var activeRefSpeedMbps: Double? = null,
+    var activeRefMeasuredAtMs: Long = 0L,
+    var activeRefSource: ActiveRefSource = ActiveRefSource.UNKNOWN,
+    var preCalibrationRefSpeedMbps: Double? = null,
+    var activeSevereTriggerSuppressedUntilMs: Long = 0L,
+    var activeCalibrationBackoffUntilMs: Long = 0L,
+    var pendingRelativeRecheck: MutableList<PendingRelativeRecheck> = ArrayList(),
 ) {
     companion object {
         fun create(subscriptionId: String, profileId: String, nowMs: Long = 0L): SchedulerSnapshot =

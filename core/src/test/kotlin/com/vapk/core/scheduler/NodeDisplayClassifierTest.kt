@@ -155,10 +155,10 @@ class NodeDisplayClassifierTest {
 
         val tested = catalog.items(NodeDisplayGroup.TESTED)
         assertEquals(testedEligible.uniqueKey(), tested.first().nodeKey)
-        assertEquals("已测合格", tested.first().status)
+        assertTrue(tested.first().status.startsWith("已测合格"))
         val failed = tested.first { it.nodeKey == testedFailed.uniqueKey() }
         assertEquals("已测未达标", failed.status)
-        assertTrue(failed.detail.contains("速度低于 2 Mbps"))
+        assertFalse(failed.detail.contains("速度低于 2 Mbps"))
 
         val untestedItem = catalog.items(NodeDisplayGroup.UNTESTED).single()
         assertEquals("未测候选", untestedItem.status)
@@ -237,5 +237,127 @@ class NodeDisplayClassifierTest {
         val wait = catalog.items(NodeDisplayGroup.ADMITTED).single()
         assertEquals("待测队列", wait.status)
         assertEquals("等待复测", wait.detail)
+    }
+
+    @Test
+    fun displaysLowSpeedUsableAndHighLatencyFallbackWithoutAbsoluteGradeAsOnlyTruth() {
+        val lowSpeed = node("low-speed", "172.64.1.4")
+        val degraded = node("degraded", "172.64.1.5")
+        val failed = node("failed", "172.64.1.6")
+        val snapshot = poolSnapshot().apply {
+            candidates[lowSpeed.uniqueKey()] = NodeCandidateState(
+                node = lowSpeed,
+                nodeKey = lowSpeed.uniqueKey(),
+                lastLabel = "DD",
+                lastDecisionSpeedMbps = 0.9,
+                routineMedianLatencyMs = 800L,
+                lastDecisionScore = 0.0,
+                lastStable = true,
+                lastEligible = false,
+                qualityUsable = true,
+                rankingSpeedMbps = 0.9,
+                rankingSampleCount = 2,
+                lastTestedAtMs = 9_000L,
+                lastDecisionAtMs = 9_000L,
+                validSamples = mutableListOf(
+                    NodeSample(
+                        "s1", "slot-1", "s1", "p", lowSpeed.uniqueKey(), 1L, 1L, 1,
+                        SampleKind.ROUTINE, 256_000L, 800L, 200, 256_000L, 0.9, 100L,
+                        timestampMs = 9_000L,
+                    ),
+                ),
+            )
+            candidates[degraded.uniqueKey()] = NodeCandidateState(
+                node = degraded,
+                nodeKey = degraded.uniqueKey(),
+                lastLabel = "BC",
+                lastDecisionSpeedMbps = 2.5,
+                routineMedianLatencyMs = 3_200L,
+                lastDecisionScore = 20.0,
+                lastEligible = false,
+                degradedUsable = true,
+                rankingSpeedMbps = 2.5,
+                rankingSampleCount = 2,
+                lastTestedAtMs = 8_000L,
+                lastDecisionAtMs = 8_000L,
+                validSamples = mutableListOf(
+                    NodeSample(
+                        "s-deg", "slot-deg", "s1", "p", degraded.uniqueKey(), 1L, 1L, 1,
+                        SampleKind.ROUTINE, 256_000L, 3_200L, 200, 256_000L, 2.5, 100L,
+                        timestampMs = 8_000L,
+                    ),
+                ),
+            )
+            candidates[failed.uniqueKey()] = NodeCandidateState(
+                node = failed,
+                nodeKey = failed.uniqueKey(),
+                lastDecisionSpeedMbps = 0.0,
+                routineMedianLatencyMs = 500L,
+                lastEligible = false,
+                lastTestedAtMs = 7_000L,
+                lastDecisionAtMs = 7_000L,
+                validSamples = mutableListOf(
+                    NodeSample(
+                        "s2", "slot-2", "s1", "p", failed.uniqueKey(), 1L, 2L, 1,
+                        SampleKind.ROUTINE, 256_000L, 500L, 200, 100_000L, 0.5, 100L,
+                        complete = false, timestampMs = 7_000L,
+                    ),
+                ),
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot, CandidatePool(nodes = emptyList()), emptyList(),
+            activeKey = null, manualKey = null, autoSelect = true, nowMs = 10_000L,
+        )
+        val low = catalog.items(NodeDisplayGroup.TESTED).first { it.nodeKey == lowSpeed.uniqueKey() }
+        assertEquals("可用（低速）", low.status)
+        assertTrue(low.detail.contains("排名速度 0.90 Mbps"))
+        assertTrue(low.qualityUsable)
+        assertEquals(0.9, low.rankingSpeedMbps, 1e-6)
+        assertEquals(2, low.rankingSampleCount)
+        val deg = catalog.items(NodeDisplayGroup.TESTED).first { it.nodeKey == degraded.uniqueKey() }
+        assertEquals("高延迟兜底可用", deg.status)
+        assertTrue(deg.detail.contains("高延迟兜底") || deg.detail.contains("延迟较高"))
+        val bad = catalog.items(NodeDisplayGroup.TESTED).first { it.nodeKey == failed.uniqueKey() }
+        assertEquals("已测未达标", bad.status)
+        assertTrue(bad.detail.contains("不完整") || bad.detail.contains("无有效下载样本"))
+    }
+
+    @Test
+    fun stalePersistedQualityFlagsAreNotShownAsUsableAfterTtl() {
+        val staleNode = node("stale-quality", "172.64.1.7")
+        val old = 1_000L
+        val now = old + com.vapk.core.config.AppDefaults.NODE_SAMPLE_TTL_MS + 1L
+        val snapshot = poolSnapshot().apply {
+            candidates[staleNode.uniqueKey()] = NodeCandidateState(
+                node = staleNode,
+                nodeKey = staleNode.uniqueKey(),
+                qualityUsable = true,
+                degradedUsable = true,
+                rankingSpeedMbps = 3.0,
+                rankingSampleCount = 1,
+                lastDecisionSpeedMbps = 3.0,
+                lastLabel = "CC",
+                lastTestedAtMs = old,
+                lastDecisionAtMs = old,
+                validSamples = mutableListOf(
+                    NodeSample(
+                        "stale-1", "slot-s", "s1", "p", staleNode.uniqueKey(), 1L, 1L, 1,
+                        SampleKind.ROUTINE, 256_000L, 500L, 200, 256_000L, 3.0, 100L,
+                        timestampMs = old,
+                    ),
+                ),
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot, CandidatePool(nodes = emptyList()), emptyList(),
+            activeKey = null, manualKey = null, autoSelect = true, nowMs = now,
+        )
+        val item = catalog.items(NodeDisplayGroup.TESTED).single()
+        assertEquals("已测未达标", item.status)
+        assertFalse(item.qualityUsable)
+        assertFalse(item.degradedUsable)
+        assertEquals(1, item.rankingSampleCount)
+        assertFalse(item.validSample)
     }
 }

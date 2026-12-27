@@ -1,6 +1,7 @@
 package com.vapk.core.scheduler
 
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.ProxyNode
 import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.model.NodeScoreRecord
@@ -202,15 +203,24 @@ public class SchedulerCoordinator(
     private val subscriptionServiceFactory: () -> SubscriptionRefreshService = {
         SubscriptionRefreshService(com.vapk.core.subscription.HttpSubscriptionFetcher())
     },
-    private val policy: SchedulerPolicy = SchedulerPolicy(),
-    private val engine: SchedulerEngine = SchedulerEngine(policy),
+    private var policy: SchedulerPolicy = SchedulerPolicy(),
+    private var engine: SchedulerEngine = SchedulerEngine(policy),
     private val diagnostics: DiagnosticsSink? = null,
     private val subscriptionService: String = "sub",
     private val allowActiveCalibrationProvider: () -> Boolean = { false },
     private val diagnosticsEnabledProvider: () -> Boolean = { true },
     private val deepDiagnosticsAllowedProvider: () -> Boolean = { diagnosticsEnabledProvider() },
     private val sessionId: String = java.util.UUID.randomUUID().toString(),
+    private val policyProvider: (() -> SchedulerPolicy)? = null,
 ) {
+    /** Re-read dynamic platform switches (rollback/grey-release flags) on each scheduler entry. */
+    private fun syncDynamicPolicy() {
+        val next = policyProvider?.invoke() ?: return
+        if (next != policy) {
+            policy = next
+            engine = SchedulerEngine(next)
+        }
+    }
     private val deepLock = Any()
     @Volatile
     private var activeSignal: CancellationSignal? = null
@@ -535,6 +545,7 @@ public class SchedulerCoordinator(
 
     @Synchronized
     fun manualRefresh(input: SchedulerTickInput, hasUsablePool: Boolean): SchedulerTickResult {
+        syncDynamicPolicy()
         val snapshot = stateStore.loadSchedulerSnapshot(input.subscriptionId, input.profileId)
             ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
@@ -573,6 +584,7 @@ public class SchedulerCoordinator(
         input: SchedulerTickInput,
         @Suppress("UNUSED_PARAMETER") hasUsablePool: Boolean = true,
     ): SchedulerTickResult {
+        syncDynamicPolicy()
         val sub = store.loadSubscription(input.subscriptionId)
             ?: return SchedulerTickResult("failed", message = "未找到订阅")
         if (!stateAlive(input.subscriptionId)) {
@@ -663,6 +675,9 @@ public class SchedulerCoordinator(
         )
         store.saveNodeCatalog(input.subscriptionId, merged)
         store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
+        if (policy.relativeTop8Enabled) {
+            snapshot.latestFetchedKeys = fetched.pool.nodes.map { it.uniqueKey() }.distinct().toMutableList()
+        }
         emit(
             "scheduler-events/1", "fetch_finished",
             mapOf(
@@ -681,18 +696,26 @@ public class SchedulerCoordinator(
             publishTaskCompleted("全量刷新失败：订阅没有可用节点", snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
+        snapshot.latestFetchedKeys = freshNodes.map { it.uniqueKey() }.toMutableList()
         // Full refresh scans the newly fetched subscription nodes AND the existing optimized pool
         // (including quarantined pool members so a good node can recover) plus current/manual/last-good
-        // anchors. Existing candidates are never discarded and pending rolling queues are preserved.
+        // anchors. Relative Top 8 additionally includes inherited seed/legacy pool members.
         val existingPool = store.loadProfilePool(input.subscriptionId, input.profileId)
         val scanMap = LinkedHashMap<String, com.vapk.core.model.ProxyNode>()
         freshNodes.forEach { scanMap[it.uniqueKey()] = it }
-        existingPool?.nodes?.forEach { scanMap.putIfAbsent(it.uniqueKey(), it) }
-        for (anchorKey in listOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey)) {
-            snapshot.candidates[anchorKey]?.node?.let { scanMap.putIfAbsent(anchorKey, it) }
+        if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, freshNodes).nodes.forEach {
+                scanMap.putIfAbsent(it.uniqueKey(), it)
+            }
+        } else {
+            existingPool?.nodes?.forEach { scanMap.putIfAbsent(it.uniqueKey(), it) }
+            for (anchorKey in listOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey)) {
+                snapshot.candidates[anchorKey]?.node?.let { scanMap.putIfAbsent(anchorKey, it) }
+            }
         }
         val scanNodes = scanMap.values.toList()
         val freshKeySet = freshNodes.map { it.uniqueKey() }.toSet()
+        val fullRefreshScopeKeys = scanNodes.map { it.uniqueKey() }.toSet()
         for (node in scanNodes) {
             val key = node.uniqueKey()
             if (snapshot.candidates[key] == null) {
@@ -850,6 +873,7 @@ public class SchedulerCoordinator(
                 engine.recordSample(
                     snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
                     canAffordConfirm = false, currentHealthy = true, autoSelect = autoSelect,
+                    scopeKeys = fullRefreshScopeKeys,
                 )
                 if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
                 testedCount++
@@ -1040,6 +1064,7 @@ public class SchedulerCoordinator(
         nowMs: Long,
         failedKeys: List<String> = emptyList(),
     ): Boolean {
+        syncDynamicPolicy()
         if (!profileMatches(profileId) || !stateAlive(subscriptionId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
             ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
@@ -1203,6 +1228,7 @@ public class SchedulerCoordinator(
         nodeKey: String,
         nowMs: Long,
     ): Boolean {
+        syncDynamicPolicy()
         if (!profileMatches(profileId) || !stateAlive(subscriptionId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
             ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
@@ -1314,6 +1340,10 @@ public class SchedulerCoordinator(
         val catalog = store.loadNodeCatalog(input.subscriptionId)
         val merged = NodeCatalog.merge(catalog, fetched.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)
+        if (policy.relativeTop8Enabled) {
+            snapshot.latestFetchedKeys = fetched.pool.nodes.map { it.uniqueKey() }.distinct().toMutableList()
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, fetched.pool.nodes)
+        }
         // Keep the scheduler snapshot's manual lock aligned with persisted preferences if the
         // user cleared or changed the manual key outside the node-switch path.
         val manualKey = store.getManualNodeKey(input.subscriptionId)
@@ -1321,8 +1351,14 @@ public class SchedulerCoordinator(
         store.getAutoSelectedNodeKey(input.subscriptionId)?.let { snapshot.autoSelectedNodeKey = it }
         val autoSelect = store.loadAutoSelect()
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+        val bootstrapUniverse = if (policy.relativeTop8Enabled) {
+            val scope = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, fetched.pool.nodes)
+            (fetched.pool.nodes + scope.nodes).distinctBy { it.uniqueKey() }
+        } else {
+            merged.nodes
+        }
         val selected = engine.selectCandidatesForScreening(
-            snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes,
+            snapshot, bootstrapUniverse, input.nowWallMs, policy.batchFetchMaxNodes,
             forceRefresh = input.manualRefresh,
         )
         val candidates = if (!autoSelect && manualKey != null) {
@@ -1580,6 +1616,7 @@ public class SchedulerCoordinator(
             engine.recordSample(
                 snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
                 canAffordConfirm = false, currentHealthy = true, autoSelect = autoSelect,
+                scopeKeys = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys,
             )
             if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
             if (res.complete && res.score.speedMbps >= policy.bootstrapMinSpeedMbps) {
@@ -1767,6 +1804,7 @@ public class SchedulerCoordinator(
 
     @Synchronized
     fun tick(input: SchedulerTickInput): SchedulerTickResult {
+        syncDynamicPolicy()
         val sub = store.loadSubscription(input.subscriptionId)
             ?: return SchedulerTickResult("no_subscription", message = "subscription not found")
         if (!stateAlive(input.subscriptionId)) {
@@ -1779,6 +1817,9 @@ public class SchedulerCoordinator(
             ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
+        }
+        if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId)
         }
         recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "tick")
         val resolution = store.currentProfileResolution()
@@ -1934,6 +1975,7 @@ public class SchedulerCoordinator(
 
         var deferredSwitchHandled = false
         if (profileMatches(input.profileId)) {
+            processPendingRelativeRecheck(snapshot, input)
             tryDeferredConfirmedSwitch(snapshot, input)?.let { deferred ->
                 action = deferred.action
                 switched = deferred.switched
@@ -1948,6 +1990,9 @@ public class SchedulerCoordinator(
             snapshot.state == SchedulerState.SCREENING
         if (!deferredSwitchHandled && canRunSlot && profileMatches(input.profileId)) {
             val jitter = ((input.nowWallMs / 1000L) % 31L - 15L) * 1000L
+            val planScopeKeys = if (policy.relativeTop8Enabled) {
+                resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys
+            } else null
             val plan = engine.planNextSlot(
                 snapshot = snapshot,
                 activeNodeKey = runtime.activeNodeKey() ?: snapshot.activeNodeKey,
@@ -1956,6 +2001,7 @@ public class SchedulerCoordinator(
                 isMetered = input.isMetered,
                 isRoaming = false,
                 jitterMs = jitter,
+                scopeKeys = planScopeKeys,
             )
             if (plan != null) {
                 val result = executeSlot(snapshot, plan, sub, prefs, input, jitter)
@@ -1983,6 +2029,9 @@ public class SchedulerCoordinator(
     }
 
     private fun runActiveCalibrationIfDue(input: SchedulerTickInput, sub: com.vapk.core.model.SubscriptionConfig): SchedulerTickResult? {
+        // Relative Top 8 uses the dedicated gated auto-calibration flow; the legacy mutation path
+        // must not run in relative mode.
+        if (policy.relativeTop8Enabled) return null
         if (!allowActiveCalibrationProvider()) return null
         if (input.manualRefresh || !input.currentHealthy || input.isRoaming || input.isMetered) return null
         val snapshot = lastLoadedSnapshot ?: return null
@@ -1990,7 +2039,13 @@ public class SchedulerCoordinator(
         val cand = snapshot.candidates[activeKey] ?: return null
         val age = if (cand.lastTestedAtMs > 0L) input.nowWallMs - cand.lastTestedAtMs else Long.MAX_VALUE
         if (age < policy.activeScoreFullConfidenceMs * 4L) return null
-        if (!engine.hasConfirmedCandidateBlockedByCurrent(snapshot, activeKey, input.nowWallMs, store.loadAutoSelect())) {
+        val scopeKeys = if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys
+        } else null
+        if (!engine.hasConfirmedCandidateBlockedByCurrent(
+                snapshot, activeKey, input.nowWallMs, store.loadAutoSelect(), scopeKeys,
+            )
+        ) {
             return null
         }
         val reserve = policy.latencyReserveBytes + policy.routineReserveBytes
@@ -2024,6 +2079,7 @@ public class SchedulerCoordinator(
                 snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
                 canAffordConfirm = false, currentHealthy = input.currentHealthy,
                 autoSelect = store.loadAutoSelect(), allowActiveCalibration = true,
+                scopeKeys = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys,
             )
             if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
             if (!res.complete && res.errorClass != ErrorClass.CANCELLED) cand.lastTestedAtMs = input.nowWallMs
@@ -2113,6 +2169,74 @@ public class SchedulerCoordinator(
         return SchedulerTickResult("subscription_deleted", message = "订阅已删除")
     }
 
+    private data class CandidateScopeInfo(
+        val nodes: List<com.vapk.core.model.ProxyNode>,
+        val keys: Set<String>,
+    )
+
+    /**
+     * CandidateScope = latestFetchedKeys ∪ current profile pool ∪ inherited seed/legacy pool ∪
+     * active/manual/lastGood anchors. Missing scope nodes are hydrated as candidates so seed/legacy
+     * members can be retested and later enter the new Top 8.
+     */
+    private fun resolveCandidateScope(
+        snapshot: SchedulerSnapshot,
+        subscriptionId: String,
+        profileId: String,
+        extraNodes: List<com.vapk.core.model.ProxyNode> = emptyList(),
+    ): CandidateScopeInfo {
+        val ownPool = store.loadProfilePool(subscriptionId, profileId)
+        // Only a brand-new profile without its own pool inherits another profile's seed.
+        val seed = if (ownPool == null) store.loadSeedSnapshot(subscriptionId, profileId) else null
+        val catalog = store.loadNodeCatalog(subscriptionId)
+        val catalogByKey = catalog.nodes.associateBy { it.uniqueKey() }
+        val map = LinkedHashMap<String, com.vapk.core.model.ProxyNode>()
+        val sourceHints = HashMap<String, NodeSource>()
+        extraNodes.forEach { n ->
+            map.putIfAbsent(n.uniqueKey(), n)
+            sourceHints.putIfAbsent(n.uniqueKey(), NodeSource.FRESH)
+        }
+        ownPool?.nodes?.forEach { n ->
+            map.putIfAbsent(n.uniqueKey(), n)
+            sourceHints.putIfAbsent(n.uniqueKey(), NodeSource.LEGACY)
+        }
+        seed?.pool?.nodes?.forEach { n ->
+            map.putIfAbsent(n.uniqueKey(), n)
+            sourceHints.putIfAbsent(n.uniqueKey(), NodeSource.SEED)
+        }
+        snapshot.latestFetchedKeys.forEach { key ->
+            val node = snapshot.candidates[key]?.node ?: map[key] ?: catalogByKey[key]
+            if (node != null) {
+                map.putIfAbsent(key, node)
+                sourceHints.putIfAbsent(key, NodeSource.FRESH)
+            }
+        }
+        val anchors = listOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey)
+        anchors.forEachIndexed { idx, key ->
+            val node = snapshot.candidates[key]?.node ?: map[key] ?: catalogByKey[key]
+            if (node != null) {
+                map.putIfAbsent(key, node)
+                sourceHints.putIfAbsent(key, if (idx == 0) NodeSource.ACTIVE else NodeSource.HISTORICAL)
+            }
+        }
+        for ((key, node) in map) {
+            if (snapshot.candidates[key] == null) {
+                val source = sourceHints[key] ?: when {
+                    ownPool?.nodes?.any { it.uniqueKey() == key } == true -> NodeSource.LEGACY
+                    seed?.pool?.nodes?.any { it.uniqueKey() == key } == true -> NodeSource.SEED
+                    key in snapshot.latestFetchedKeys -> NodeSource.FRESH
+                    else -> NodeSource.HISTORICAL
+                }
+                snapshot.candidates[key] = NodeCandidateState(
+                    node = node,
+                    nodeKey = key,
+                    source = source,
+                )
+            }
+        }
+        return CandidateScopeInfo(map.values.toList(), map.keys)
+    }
+
     private fun hydrateFromLegacySnapshot(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String) {
         val ownPool = store.loadProfilePool(subscriptionId, profileId)
         val seed = if (ownPool == null) store.loadSeedSnapshot(subscriptionId, profileId) else null
@@ -2150,6 +2274,24 @@ public class SchedulerCoordinator(
         val activeKey = liveActive ?: pool.nodes.firstOrNull()?.uniqueKey()
         snapshot.activeNodeKey = activeKey
         snapshot.autoSelectedNodeKey = snapshot.autoSelectedNodeKey ?: activeKey
+        if (snapshot.activeRefSpeedMbps == null || snapshot.activeRefMeasuredAtMs <= 0L) {
+            val activeState = activeKey?.let { snapshot.candidates[it] }
+            val speed = activeState?.confirmSpeedMbps?.takeIf { it > 0.0 }
+                ?: activeState?.lastDecisionSpeedMbps?.takeIf { it > 0.0 }
+                ?: activeState?.routineMedianSpeedMbps?.takeIf { it > 0.0 }
+            if (speed != null && speed > 0.0) {
+                snapshot.activeRefSpeedMbps = speed
+                snapshot.activeRefMeasuredAtMs = activeState?.lastDecisionAtMs?.takeIf { it > 0L }
+                    ?: (activeState?.lastTestedAtMs ?: 0L)
+                snapshot.activeRefSource = if (snapshot.activeRefMeasuredAtMs > 0L) {
+                    ActiveRefSource.LEGACY_STALE
+                } else {
+                    ActiveRefSource.UNKNOWN
+                }
+            } else {
+                snapshot.activeRefSource = ActiveRefSource.UNKNOWN
+            }
+        }
         snapshot.lastFetchStartedAtMs = store.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
         snapshot.warmupSlotsRemaining = if (activeKey != null && policy.warmupAccelerationEnabled) {
             policy.warmupSlotCount
@@ -2220,6 +2362,9 @@ public class SchedulerCoordinator(
         val merged = NodeCatalog.merge(catalog, result.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)
         store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
+        if (policy.relativeTop8Enabled) {
+            snapshot.latestFetchedKeys = result.pool.nodes.map { it.uniqueKey() }.distinct().toMutableList()
+        }
         emit(
             "scheduler-events/1", "fetch_finished",
             mapOf(
@@ -2232,8 +2377,14 @@ public class SchedulerCoordinator(
             ),
         )
 
+        val screeningUniverse = if (policy.relativeTop8Enabled) {
+            val scope = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, result.pool.nodes)
+            (result.pool.nodes + scope.nodes).distinctBy { it.uniqueKey() }
+        } else {
+            merged.nodes
+        }
         val candidates = engine.selectCandidatesForScreening(
-            snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes,
+            snapshot, screeningUniverse, input.nowWallMs, policy.batchFetchMaxNodes,
             forceRefresh = input.manualRefresh,
         )
         if (candidates.isEmpty()) {
@@ -2318,6 +2469,113 @@ public class SchedulerCoordinator(
         return SchedulerTickResult("screened", message = message)
     }
 
+    private fun hasCachedConfirmEvidence(
+        snapshot: SchedulerSnapshot,
+        c: NodeCandidateState,
+        nowMs: Long,
+    ): Boolean =
+        if (policy.relativeTop8Enabled) {
+            c.confirmSpeedMbps != null && c.confirmScore != null &&
+                engine.hasUsableConfirmCache(snapshot, c, nowMs)
+        } else {
+            c.confirmEligible && c.confirmSpeedMbps != null && c.confirmScore != null
+        }
+
+    private fun processPendingRelativeRecheck(
+        snapshot: SchedulerSnapshot,
+        input: SchedulerTickInput,
+    ) {
+        if (!policy.relativeTop8Enabled) return
+        if (snapshot.pendingRelativeRecheck.isEmpty()) return
+        val now = input.nowWallMs
+        val scopeKeys = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys
+        val autoSelect = store.loadAutoSelect()
+        val entries = snapshot.pendingRelativeRecheck.toList()
+        val removeKeys = HashSet<String>()
+        for (entry in entries) {
+            val candidate = snapshot.candidates[entry.nodeKey]
+            if (candidate == null || candidate.quarantineUntilMs != 0L) {
+                removeKeys.add(entry.nodeKey)
+                continue
+            }
+            if (entry.expiresAtMs in 1L..now) {
+                removeKeys.add(entry.nodeKey)
+                emit(
+                    "scheduler-events/1", "relative_recheck_expired",
+                    mapOf(
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(entry.nodeKey),
+                        "nodeName" to candidate.node.name,
+                        "reason" to entry.reason,
+                        "expiresAtMs" to entry.expiresAtMs,
+                    ),
+                )
+                continue
+            }
+            val fresh = engine.freshValidRoutineSample(candidate, now)
+            if (fresh == null) {
+                removeKeys.add(entry.nodeKey)
+                continue
+            }
+            val decision = engine.decideSwitch(
+                snapshot, entry.nodeKey, input.currentHealthy, autoSelect, now, scopeKeys,
+                enqueuePendingRelativeRecheck = false,
+            )
+            if (decision.accepted && hasCachedConfirmEvidence(snapshot, candidate, now)) {
+                candidate.retestAfterMs = now
+                candidate.retestReason = ""
+                candidate.recheckPriority = false
+                removeKeys.add(entry.nodeKey)
+                emit(
+                    "scheduler-events/1", "relative_recheck_ready",
+                    mapOf(
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(entry.nodeKey),
+                        "nodeName" to candidate.node.name,
+                        "decisionCode" to decision.decisionCode.name,
+                    ),
+                )
+                continue
+            }
+            val sub = store.loadSubscription(input.subscriptionId)
+            val canAffordConfirm = sub == null || engine.canAfford(
+                snapshot,
+                quotaLimited = sub.quotaLimited,
+                dailyBudgetMb = sub.dailyTestBudgetMb,
+                reserveBytes = policy.confirmReserveBytes,
+                nowWallMs = input.nowWallMs,
+                nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey,
+                bootId = input.bootId,
+            )
+            val trigger = engine.shouldRequestConfirmNow(
+                snapshot = snapshot,
+                candidateKey = entry.nodeKey,
+                nowMs = now,
+                canAffordConfirm = canAffordConfirm,
+                currentHealthy = input.currentHealthy,
+                autoSelect = autoSelect,
+                scopeKeys = scopeKeys,
+            )
+            if (trigger?.requestConfirm == true) {
+                candidate.recheckPriority = true
+                candidate.retestAfterMs = now
+                candidate.retestReason = RetestReason.RELATIVE_RECHECK
+                removeKeys.add(entry.nodeKey)
+                emit(
+                    "scheduler-events/1", "relative_recheck_queued",
+                    mapOf(
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(entry.nodeKey),
+                        "nodeName" to candidate.node.name,
+                        "decisionCode" to trigger.decisionCode.name,
+                        "routineSampleAtMs" to fresh.timestampMs,
+                    ),
+                )
+            }
+        }
+        if (removeKeys.isNotEmpty()) {
+            snapshot.pendingRelativeRecheck.removeAll { it.nodeKey in removeKeys }
+        }
+    }
+
     private fun tryDeferredConfirmedSwitch(
         snapshot: SchedulerSnapshot,
         input: SchedulerTickInput,
@@ -2327,13 +2585,17 @@ public class SchedulerCoordinator(
         val autoSelect = store.loadAutoSelect()
         if (!autoSelect) return null
         val now = input.nowWallMs
+        if (policy.relativeTop8Enabled) engine.pruneExpiredConfirmCache(snapshot, now)
+        val scopeKeys = if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys
+        } else null
         val due = snapshot.candidates.values
             .filter { c ->
                 if (c.nodeKey == activeKey) return@filter false
                 // Quarantined nodes must be retested through the normal retest slot before they
                 // can ever be promoted again, even after quarantine expiry.
                 if (c.quarantineUntilMs != 0L) return@filter false
-                if (!c.confirmEligible || c.confirmSpeedMbps == null || c.confirmScore == null) return@filter false
+                if (!hasCachedConfirmEvidence(snapshot, c, now)) return@filter false
                 val deferred = c.retestAfterMs in 1L..now
                 // Also recover confirmed candidates that were rejected by dwell/cooldown before
                 // this deferred marker existed (upgrade path) or whose marker was cleared. The
@@ -2345,11 +2607,14 @@ public class SchedulerCoordinator(
                     ?: if (c.lastDecisionKind == SampleKind.CONFIRM) c.lastDecisionAtMs else 0L
                 val cachedConfirmed = c.retestAfterMs == 0L &&
                     confirmSampleAt > 0L &&
-                    now - confirmSampleAt <= policy.nodeSampleTtlMs
+                    now - confirmSampleAt <= policy.nodeSampleTtlMs &&
+                    (!policy.relativeTop8Enabled || engine.hasUsableConfirmCache(snapshot, c, now))
                 deferred || cachedConfirmed
             }
             .mapNotNull { c ->
-                val decision = engine.decideSwitch(snapshot, c.nodeKey, input.currentHealthy, autoSelect, now)
+                val decision = engine.decideSwitch(
+                    snapshot, c.nodeKey, input.currentHealthy, autoSelect, now, scopeKeys,
+                )
                 if (decision.accepted) c to decision else null
             }
             .maxByOrNull { it.first.confirmScore ?: 0.0 }
@@ -2399,6 +2664,8 @@ public class SchedulerCoordinator(
         if (ok) {
             switched = true
             candidate.retestAfterMs = 0L
+            candidate.retestReason = ""
+            candidate.recheckPriority = false
             val committedPool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
             savePoolAndScores(snapshot, committedPool, input.subscriptionId, input.profileId)
             runtime.syncActivePool(input.subscriptionId, input.profileId, committedPool)
@@ -2407,6 +2674,7 @@ public class SchedulerCoordinator(
             }
         } else {
             candidate.retestAfterMs = candidate.switchCooldownUntilMs.coerceAtLeast(now + 1_000L)
+            candidate.retestReason = RetestReason.SWITCH_COOLDOWN
             val restoredPool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
             if (restoredPool.nodes.isNotEmpty()) {
                 savePoolAndScores(snapshot, restoredPool, input.subscriptionId, input.profileId)
@@ -2456,6 +2724,9 @@ public class SchedulerCoordinator(
     ): SchedulerTickResult {
         val selectionAtStart = snapshot.selectionVersion
         val slotEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
+        val slotScopeKeys = if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys
+        } else null
         val candidate = snapshot.candidates[plan.nodeKey]
             ?: run {
                 engine.completeSlot(snapshot, input.nowWallMs, jitter)
@@ -2531,6 +2802,7 @@ public class SchedulerCoordinator(
         var lastSampleOutcome = "NONE"
         var confirmRequested = false
         var confirmAttempted = false
+        var confirmTriggerCode: DecisionCode? = null
         try {
             val hadMarkerBefore = candidate.quarantineUntilMs != 0L
             val wasActiveBefore = candidate.isQuarantined(input.nowWallMs)
@@ -2547,8 +2819,10 @@ public class SchedulerCoordinator(
                 canAffordConfirm = canConfirm,
                 currentHealthy = input.currentHealthy,
                 autoSelect = store.loadAutoSelect(),
+                scopeKeys = slotScopeKeys,
             )
             lastSampleOutcome = routineSample.outcome.name
+            confirmTriggerCode = routineResult.confirmTrigger?.decisionCode
             emit(
                 "probe-samples/1", "probe_sample",
                 sampleEventFields(
@@ -2591,6 +2865,7 @@ public class SchedulerCoordinator(
                     canAffordConfirm = false,
                     currentHealthy = input.currentHealthy,
                     autoSelect = store.loadAutoSelect(),
+                    scopeKeys = slotScopeKeys,
                 )
                 lastSampleOutcome = confirmSample.outcome.name
                 emit(
@@ -2616,6 +2891,24 @@ public class SchedulerCoordinator(
                     publishTaskCompleted("槽位已取消 ${plan.nodeName}", snapshot)
                     return SchedulerTickResult("slot_cancelled", message = "槽位已取消")
                 }
+                if (policy.relativeTop8Enabled && candidate.confirmSpeedMbps == null) {
+                    emit(
+                        "scheduler-events/1", "confirm_rejected",
+                        mapOf(
+                            "slotId" to plan.slotId,
+                            "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                            "nodeName" to plan.nodeName,
+                            "reason" to when {
+                                !confirmSample.validSample -> "confirm_invalid"
+                                candidate.lastDecisionCode.isNotBlank() -> candidate.lastDecisionCode
+                                else -> "confirm_failed"
+                            },
+                            "attempts" to candidate.confirmAttempts,
+                            "retestAtMs" to candidate.retestAfterMs,
+                            "bytesRead" to confirm.bytesRead,
+                        ),
+                    )
+                }
             }
         } finally {
             runCatching { session.close() }
@@ -2633,23 +2926,36 @@ public class SchedulerCoordinator(
         }
 
         val autoSelect = store.loadAutoSelect()
-        val rawDecision = engine.decideSwitch(snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs)
+        val rawDecision = engine.decideSwitch(
+            snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs, slotScopeKeys,
+        )
         // CONFIRM_REQUIRED is only truthful when the routine qualified for CONFIRM and the slot
         // stopped before a confirm result. A routine that never qualified, or a confirm that was
         // actually attempted and failed, is REJECT_NOT_ELIGIBLE instead of a misleading
         // "needs CONFIRM" code.
+        val triggerCode = confirmTriggerCode
         val decision = if (!rawDecision.accepted &&
             rawDecision.decisionCode == DecisionCode.CONFIRM_REQUIRED &&
             (!confirmRequested || confirmAttempted)
         ) {
-            rawDecision.copy(
-                decisionCode = DecisionCode.REJECT_NOT_ELIGIBLE,
-                reason = if (confirmAttempted) {
-                    "CONFIRM sample did not produce a valid eligible confirmation"
-                } else {
-                    "routine sample did not qualify for CONFIRM"
-                },
-            )
+            when {
+                policy.relativeTop8Enabled && candidate.retestReason == RetestReason.CONFIRM_FAILED -> rawDecision.copy(
+                    decisionCode = DecisionCode.REJECT_CONFIRM_COOLDOWN,
+                    reason = "CONFIRM sample failed/invalid/quality; cooldown ${policy.confirmFailureCooldownMs}ms",
+                )
+                policy.relativeTop8Enabled && triggerCode == DecisionCode.REJECT_CONFIRM_COOLDOWN -> rawDecision.copy(
+                    decisionCode = DecisionCode.REJECT_CONFIRM_COOLDOWN,
+                    reason = "CONFIRM attempt limit reached within sample TTL",
+                )
+                else -> rawDecision.copy(
+                    decisionCode = DecisionCode.REJECT_NOT_ELIGIBLE,
+                    reason = if (confirmAttempted) {
+                        "CONFIRM sample did not produce a valid eligible confirmation"
+                    } else {
+                        "routine sample did not qualify for CONFIRM"
+                    },
+                )
+            }
         } else {
             rawDecision
         }
@@ -2679,32 +2985,76 @@ public class SchedulerCoordinator(
                 "mode" to if (autoSelect) "auto" else "manual",
             ),
         )
+        if (policy.relativeTop8Enabled && plan.role == SlotRole.RETEST) {
+            if (candidate.recheckPriority || candidate.retestReason == RetestReason.RELATIVE_RECHECK) {
+                candidate.recheckPriority = false
+                if (candidate.retestReason == RetestReason.RELATIVE_RECHECK) {
+                    candidate.retestReason = ""
+                    candidate.retestAfterMs = 0L
+                }
+            }
+            if (candidate.retestReason == RetestReason.CONFIRM_FAILED &&
+                candidate.retestAfterMs <= input.nowWallMs
+            ) {
+                candidate.retestReason = ""
+                candidate.retestAfterMs = 0L
+            }
+        }
         if (!decision.accepted && decision.decisionCode in setOf(
                 DecisionCode.REJECT_DWELL,
                 DecisionCode.REJECT_COOLDOWN,
-            ) && candidate.confirmEligible && candidate.confirmSpeedMbps != null
-        ) {
-            // A confirmed candidate rejected only by dwell/cooldown must be reconsidered
-            // automatically once that window expires, instead of disappearing for the 2h TTL.
-            val deferUntil = when (decision.decisionCode) {
-                DecisionCode.REJECT_DWELL -> {
-                    val activeState = snapshot.activeNodeKey?.let { snapshot.candidates[it] }
-                    val switchedAt = activeState?.lastSwitchSuccessAtMs ?: 0L
-                    if (switchedAt > 0L) switchedAt + policy.minDwellMs else input.nowWallMs + policy.minDwellMs
-                }
-                else -> candidate.switchCooldownUntilMs
-            }.coerceAtLeast(input.nowWallMs + 1_000L)
-            candidate.retestAfterMs = maxOf(candidate.retestAfterMs, deferUntil)
-            emit(
-                "scheduler-events/1", "switch_deferred",
-                mapOf(
-                    "slotId" to plan.slotId,
-                    "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
-                    "nodeName" to plan.nodeName,
-                    "decisionCode" to decision.decisionCode.name,
-                    "deferUntilMs" to deferUntil,
-                ),
             )
+        ) {
+            val hasConfirm = if (policy.relativeTop8Enabled) {
+                hasCachedConfirmEvidence(snapshot, candidate, input.nowWallMs)
+            } else {
+                candidate.confirmEligible && candidate.confirmSpeedMbps != null
+            }
+            if (hasConfirm) {
+                // A confirmed candidate rejected only by dwell/cooldown must be reconsidered
+                // automatically once that window expires, instead of disappearing for the 2h TTL.
+                val deferUntil = when (decision.decisionCode) {
+                    DecisionCode.REJECT_DWELL -> {
+                        val activeState = snapshot.activeNodeKey?.let { snapshot.candidates[it] }
+                        val switchedAt = activeState?.lastSwitchSuccessAtMs ?: 0L
+                        if (switchedAt > 0L) switchedAt + policy.minDwellMs else input.nowWallMs + policy.minDwellMs
+                    }
+                    else -> candidate.switchCooldownUntilMs
+                }.coerceAtLeast(input.nowWallMs + 1_000L)
+                candidate.retestAfterMs = maxOf(candidate.retestAfterMs, deferUntil)
+                if (policy.relativeTop8Enabled) {
+                    candidate.retestReason = if (decision.decisionCode == DecisionCode.REJECT_DWELL) {
+                        RetestReason.DWELL
+                    } else {
+                        RetestReason.SWITCH_COOLDOWN
+                    }
+                }
+                emit(
+                    "scheduler-events/1", "switch_deferred",
+                    mapOf(
+                        "slotId" to plan.slotId,
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                        "nodeName" to plan.nodeName,
+                        "decisionCode" to decision.decisionCode.name,
+                        "deferUntilMs" to deferUntil,
+                        "retestReason" to candidate.retestReason,
+                    ),
+                )
+                emit(
+                    "scheduler-events/1", "confirm_deferred",
+                    mapOf(
+                        "slotId" to plan.slotId,
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                        "nodeName" to plan.nodeName,
+                        "reason" to when (decision.decisionCode) {
+                            DecisionCode.REJECT_DWELL -> "dwell"
+                            else -> "switch_cooldown"
+                        },
+                        "retestAtMs" to deferUntil,
+                        "attempts" to candidate.confirmAttempts,
+                    ),
+                )
+            }
         }
         if (decision.accepted && snapshot.selectionVersion != selectionAtStart) {
             decisionOutcome = "STALE_SELECTION"
@@ -2738,6 +3088,11 @@ public class SchedulerCoordinator(
                 candidateScoreRecord(snapshot, plan.nodeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
                 switched = true
             } else {
+                // Keep cached confirm evidence reusable after the switch-failure cooldown.
+                if (policy.relativeTop8Enabled) {
+                    candidate.retestAfterMs = candidate.switchCooldownUntilMs
+                    candidate.retestReason = RetestReason.SWITCH_COOLDOWN
+                }
                 // Keep the persisted pool/scores aligned with the unchanged active node after a
                 // failed switch, including the candidate's updated cooldown bookkeeping.
                 val restoredPool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
@@ -2940,6 +3295,9 @@ public class SchedulerCoordinator(
         existingPool: CandidatePool?,
         nowMs: Long,
     ): CandidatePool {
+        if (policy.relativeTop8Enabled) {
+            return buildRelativeTop8Pool(snapshot, subscriptionId, profileId, existingPool, nowMs)
+        }
         val base = buildPool(snapshot, subscriptionId, profileId, nowMs, allowRoutineEntries = true)
         val selected = LinkedHashSet<String>()
         snapshot.activeNodeKey?.let { key ->
@@ -2975,14 +3333,190 @@ public class SchedulerCoordinator(
         return CandidatePool(nodes = ordered, groups = groups, rules = rules)
     }
 
-    private fun buildPool(
+    private fun freshRoutineLatency(c: NodeCandidateState, nowMs: Long): Long =
+        engine.freshValidRoutineSample(c, nowMs)?.latencyMs
+            ?: c.routineMedianLatencyMs.takeIf { it > 0L }
+            ?: Long.MAX_VALUE
+
+    private fun relativeQualified(c: NodeCandidateState, degradedMode: Boolean, nowMs: Long): Boolean {
+        if (c.quarantineUntilMs != 0L || c.isQuarantined(nowMs)) return false
+        if (engine.freshValidRoutineSample(c, nowMs) == null) return false
+        return engine.isQualityUsable(c, nowMs) ||
+            (degradedMode && engine.isDegradedUsable(c, nowMs))
+    }
+
+    private fun relativePoolComparator(nowMs: Long): Comparator<NodeCandidateState> =
+        compareByDescending<NodeCandidateState> { it.rankingSpeedMbps }
+            .thenByDescending { it.lastStable }
+            .thenBy { freshRoutineLatency(it, nowMs) }
+            .thenByDescending { it.lastDecisionAtMs }
+            .thenBy { it.nodeKey }
+
+    private fun buildRelativeTop8Pool(
+        snapshot: SchedulerSnapshot,
+        subscriptionId: String,
+        profileId: String,
+        existingPool: CandidatePool?,
+        nowMs: Long,
+    ): CandidatePool {
+        val scope = resolveCandidateScope(snapshot, subscriptionId, profileId)
+        val scopeKeys = scope.keys
+        val degraded = engine.degradedMode(snapshot, nowMs, scopeKeys)
+        val scopeCandidates = scopeKeys.mapNotNull { snapshot.candidates[it] }
+        val existingKeys = existingPool?.nodes?.map { it.uniqueKey() }.orEmpty()
+        val existingKeySet = existingKeys.toSet()
+        val activeKey = snapshot.activeNodeKey
+        val activeCandidate = activeKey?.let { snapshot.candidates[it] }
+
+        val maxNonActive = (policy.poolMax - 1).coerceAtLeast(0)
+        val resultKeys = LinkedHashSet<String>()
+        if (activeCandidate != null && activeCandidate.node.port > 0 &&
+            activeCandidate.node.server.isNotBlank() &&
+            activeCandidate.quarantineUntilMs == 0L && !activeCandidate.isQuarantined(nowMs)
+        ) {
+            resultKeys.add(activeCandidate.nodeKey)
+        }
+
+        val qualified = scopeCandidates
+            .filter { it.nodeKey != activeKey && relativeQualified(it, degraded, nowMs) }
+            .filter { it.node.port > 0 && it.node.server.isNotBlank() }
+            .sortedWith(relativePoolComparator(nowMs))
+        val incumbents = qualified.filter { it.nodeKey in existingKeySet }.toMutableList()
+        val challengers = qualified.filter { it.nodeKey !in existingKeySet }
+
+        if (incumbents.size > maxNonActive) {
+            incumbents.subList(maxNonActive, incumbents.size).clear()
+        }
+        val freshSelected = ArrayList<NodeCandidateState>()
+        val current = incumbents.sortedWith(relativePoolComparator(nowMs)).toMutableList()
+        var challengerIndex = 0
+        // Stale/legacy pool members are replaceable without hysteresis: use free fresh capacity
+        // first, then apply 1.10/1.15 hysteresis to any remaining challengers once fresh slots fill.
+        while (current.size < maxNonActive && challengerIndex < challengers.size) {
+            current.add(challengers[challengerIndex])
+            challengerIndex++
+        }
+        if (current.size > 1) {
+            val reSorted = current.sortedWith(relativePoolComparator(nowMs))
+            current.clear()
+            current.addAll(reSorted)
+        }
+        while (challengerIndex < challengers.size) {
+            val challenger = challengers[challengerIndex++]
+            val weakest = current.lastOrNull() ?: break
+            val base = weakest.rankingSpeedMbps
+            val speed = challenger.rankingSpeedMbps
+            val threshold = if (challenger.rankingSampleCount < 2) {
+                policy.poolReplaceRatioSingleSample
+            } else {
+                policy.poolReplaceRatio
+            }
+            val replace = base <= 0.0 || speed >= base * threshold
+            if (replace) {
+                current.remove(weakest)
+                current.add(challenger)
+                val reSorted = current.sortedWith(relativePoolComparator(nowMs))
+                current.clear()
+                current.addAll(reSorted)
+                emit(
+                    "scheduler-events/1", "pool_replace_decision",
+                    mapOf(
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(challenger.nodeKey),
+                        "nodeName" to challenger.node.name,
+                        "decision" to "replace",
+                        "reason" to "ratio_threshold",
+                        "candidateRankingSpeedMbps" to speed,
+                        "weakestRankingSpeedMbps" to base,
+                        "thresholdRatio" to threshold,
+                        "candidateSampleCount" to challenger.rankingSampleCount,
+                        "weakestNodeId" to DiagnosticsPrivacy.stableShortHash(weakest.nodeKey),
+                    ),
+                )
+            } else {
+                emit(
+                    "scheduler-events/1", "pool_replace_decision",
+                    mapOf(
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(challenger.nodeKey),
+                        "nodeName" to challenger.node.name,
+                        "decision" to "reject",
+                        "reason" to "ratio_below_threshold",
+                        "candidateRankingSpeedMbps" to speed,
+                        "weakestRankingSpeedMbps" to base,
+                        "thresholdRatio" to threshold,
+                        "candidateSampleCount" to challenger.rankingSampleCount,
+                    ),
+                )
+            }
+        }
+        freshSelected.addAll(current)
+        freshSelected.forEach { resultKeys.add(it.nodeKey) }
+
+        // Fill remaining display slots with degradedUsable candidates first (quality already ranked),
+        // then preserve stale/legacy/seed pool members as fallback display/retest targets.
+        if (resultKeys.size < policy.poolMax) {
+            val degradedDisplay = scopeCandidates
+                .filter { it.nodeKey !in resultKeys && it.nodeKey != activeKey }
+                .filter {
+                    it.node.port > 0 && it.node.server.isNotBlank() &&
+                        it.quarantineUntilMs == 0L && !it.isQuarantined(nowMs)
+                }
+                .filter { engine.freshValidRoutineSample(it, nowMs) != null && engine.isDegradedUsable(it, nowMs) }
+                .sortedWith(relativePoolComparator(nowMs))
+            for (c in degradedDisplay) {
+                if (resultKeys.size >= policy.poolMax) break
+                resultKeys.add(c.nodeKey)
+            }
+        }
+        if (resultKeys.size < policy.poolMax) {
+            val fallbackKeys = LinkedHashSet<String>()
+            existingKeys.forEach { if (it != activeKey && it !in resultKeys) fallbackKeys.add(it) }
+            scope.nodes.forEach { n ->
+                val c = snapshot.candidates[n.uniqueKey()] ?: return@forEach
+                if ((c.source == NodeSource.SEED || c.source == NodeSource.LEGACY) && c.nodeKey != activeKey) {
+                    fallbackKeys.add(c.nodeKey)
+                }
+            }
+            for (key in fallbackKeys) {
+                if (resultKeys.size >= policy.poolMax) break
+                val c = snapshot.candidates[key] ?: continue
+                if (c.quarantineUntilMs != 0L || c.isQuarantined(nowMs)) continue
+                if (c.node.port <= 0 || c.node.server.isBlank()) continue
+                resultKeys.add(key)
+            }
+        }
+
+        val ordered = resultKeys.mapNotNull { key ->
+            snapshot.candidates[key]?.node ?: scope.nodes.firstOrNull { it.uniqueKey() == key }
+        }.distinctBy { it.uniqueKey() }.take(policy.poolMax)
+        val catalog = store.loadNodeCatalog(subscriptionId)
+        val groups = existingPool?.groups?.takeIf { it.isNotEmpty() } ?: catalog.groups
+        val rules = existingPool?.rules?.takeIf { it.isNotEmpty() } ?: catalog.rules
+        emit(
+            "scheduler-events/1", "pool_built",
+            mapOf(
+                "poolCount" to ordered.size,
+                "poolKeys" to ordered.map { it.uniqueKey() },
+                "degradedMode" to degraded,
+                "scopeCount" to scopeKeys.size,
+                "qualityUsableCount" to scopeCandidates.count { engine.isQualityUsable(it, nowMs) },
+                "degradedUsableCount" to scopeCandidates.count { engine.isDegradedUsable(it, nowMs) },
+            ),
+        )
+        return CandidatePool(nodes = ordered, groups = groups, rules = rules)
+    }
+
+    internal fun buildPool(
         snapshot: SchedulerSnapshot,
         subscriptionId: String,
         profileId: String,
         nowMs: Long,
         allowRoutineEntries: Boolean = false,
     ): CandidatePool {
+        syncDynamicPolicy()
         val existing = store.loadProfilePool(subscriptionId, profileId)
+        if (policy.relativeTop8Enabled) {
+            return buildRelativeTop8Pool(snapshot, subscriptionId, profileId, existing, nowMs)
+        }
         val existingKeys = existing?.nodes?.map { it.uniqueKey() }?.toSet().orEmpty()
         val catalog = store.loadNodeCatalog(subscriptionId)
         val activeKey = snapshot.activeNodeKey
@@ -3076,6 +3610,13 @@ public class SchedulerCoordinator(
         snapshot.configVersion += 1
         snapshot.profileGeneration += 1
         snapshot.inFlight = null
+        snapshot.activeRefSpeedMbps = null
+        snapshot.activeRefMeasuredAtMs = 0L
+        snapshot.activeRefSource = ActiveRefSource.UNKNOWN
+        snapshot.preCalibrationRefSpeedMbps = null
+        snapshot.activeSevereTriggerSuppressedUntilMs = 0L
+        snapshot.activeCalibrationBackoffUntilMs = 0L
+        snapshot.pendingRelativeRecheck.clear()
         val retestAnchor = nowWallMs - policy.maxRetestAgeMs - 1L
         for (c in snapshot.candidates.values) {
             c.validSamples.clear()
@@ -3086,6 +3627,16 @@ public class SchedulerCoordinator(
             c.routineMedianLatencyMs = -1L
             c.routineScore = 0.0
             c.routineEligible = false
+            c.rankingSpeedMbps = 0.0
+            c.rankingSampleCount = 0
+            c.qualityUsable = false
+            c.degradedUsable = false
+            c.confirmAttempts = 0
+            c.confirmAttemptsFirstAtMs = 0L
+            c.retestReason = ""
+            c.lastDecisionCode = ""
+            c.lastConfirmDecisionAtMs = 0L
+            c.recheckPriority = false
             c.lastDecisionKind = null
             c.lastDecisionAtMs = 0L
             c.lastDecisionSpeedMbps = 0.0

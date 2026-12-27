@@ -45,6 +45,10 @@ data class AppPreferences(
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
     val allowActiveCalibration: Boolean = false,
+    /** Rollback switch: relative Top 8 scheduler; default off until validated/enabled. */
+    val relativeTop8Enabled: Boolean = AppDefaults.RELATIVE_TOP8_ENABLED,
+    /** Stage 3 grey switch: automatic active reference calibration; default off. */
+    val activeAutoCalibrationEnabled: Boolean = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
 )
 
 typealias StoredScore = NodeScoreRecord
@@ -139,6 +143,10 @@ object AppRepository {
                 diagnosticsEnabled = o.optBoolean("diagnosticsEnabled", defaults.diagnosticsEnabled),
                 diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
                 allowActiveCalibration = o.optBoolean("allowActiveCalibration", defaults.allowActiveCalibration),
+                relativeTop8Enabled = o.optBoolean("relativeTop8Enabled", defaults.relativeTop8Enabled),
+                activeAutoCalibrationEnabled = o.optBoolean(
+                    "activeAutoCalibrationEnabled", defaults.activeAutoCalibrationEnabled,
+                ),
             )
             if (prefsMigrated) {
                 // Persist migrated values immediately, otherwise the markers would make the next
@@ -167,6 +175,8 @@ object AppRepository {
             .put("diagnosticsEnabled", p.diagnosticsEnabled)
             .put("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled)
             .put("allowActiveCalibration", p.allowActiveCalibration)
+            .put("relativeTop8Enabled", p.relativeTop8Enabled)
+            .put("activeAutoCalibrationEnabled", p.activeAutoCalibrationEnabled)
         prefs.edit()
             .putString(KEY_PREFS, o.toString())
             .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)

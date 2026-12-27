@@ -43,7 +43,7 @@ object AppDefaults {
     const val SUSTAINED_PROBE_CONCURRENCY = 3
     const val STABILITY_PROBE_CONCURRENCY = 2
 
-    // Incremental scheduler defaults (see docs/NODE_SCHEDULING_DESIGN.md v2.1).
+    // Incremental scheduler defaults (see docs/NODE_SCHEDULING_DESIGN.md).
     const val SLOT_INTERVAL_MS = 300_000L
     const val SLOT_JITTER_MS = 15_000L
     const val WARMUP_SLOT_INTERVAL_MS = 120_000L
@@ -60,7 +60,11 @@ object AppDefaults {
     const val BOOTSTRAP_WAVE_CONCURRENCY = 2
     const val BOOTSTRAP_FETCH_TIMEOUT_MS = 15_000L
     const val BOOTSTRAP_SAMPLE_TIMEOUT_MS = 12_000L
+    /** Legacy baseline floor retained for the rollback path; relative Top8 uses it only for early-stop. */
     const val BOOTSTRAP_MIN_SPEED_MBPS = 1.0
+    const val BOOTSTRAP_EARLY_STOP_SPEED_MBPS = 1.0
+    const val BOOTSTRAP_ALL_SLOW_MAX_NODES = NEW_QUEUE_MAX
+    const val BOOTSTRAP_ALL_SLOW_BUDGET_MS = 60_000L
     const val ROUTINE_SAMPLE_BYTES = 256_000L
     const val CONFIRM_SAMPLE_BYTES = 1_048_576L
     const val LATENCY_SLOT_TIMEOUT_MS = 8_000L
@@ -79,6 +83,13 @@ object AppDefaults {
     const val ACTIVE_SCORE_MAX_AGE_MS = 21_600_000L
     const val SWITCH_MARGIN = 5.0
     const val SPEED_RATIO_THRESHOLD = 1.20
+    const val SPEED_RATIO_STRONG = 1.35
+    const val POOL_REPLACE_RATIO = 1.10
+    const val POOL_REPLACE_RATIO_SINGLE_SAMPLE = 1.15
+    const val QUALITY_MAX_LATENCY_MS = 2_000L
+    const val DEGRADED_MAX_LATENCY_MS = 8_000L
+    const val QUALITY_POOL_MIN_SUCCESS_RATE = 0.60
+    const val QUALITY_SWITCH_MIN_SUCCESS_RATE = 0.80
     const val MIN_DWELL_MS = 600_000L
     const val SWITCH_FAIL_COOLDOWN_MS = 120_000L
     const val SWITCH_FAIL_COOLDOWN_MAX_MS = 600_000L
@@ -86,6 +97,21 @@ object AppDefaults {
     const val QUARANTINE_INITIAL_MS = 1_800_000L
     const val QUARANTINE_MAX_MS = 7_200_000L
     const val ALLOW_ACTIVE_CALIBRATION = false
+    const val RELATIVE_TOP8_ENABLED = false
+    const val ACTIVE_AUTO_CALIBRATION_ENABLED = false
+    const val ACTIVE_REF_MAX_AGE_MS = 3_600_000L
+    const val ACTIVE_REF_UNKNOWN_AFTER_MS = 7_200_000L
+    const val ACTIVE_CALIBRATION_SAMPLE_BYTES = 256_000L
+    const val ACTIVE_CALIBRATION_RETRY_BACKOFF_MS = 900_000L
+    const val ACTIVE_CALIBRATION_TRIGGER_MIN_AGE_MS = 300_000L
+    const val ACTIVE_CALIBRATION_REJECT_STREAK = 2
+    const val ACTIVE_CALIBRATION_COHESION_RATIO = 1.25
+    const val ACTIVE_CALIBRATION_SEVERE_DROP_RATIO = 0.70
+    const val ACTIVE_SEVERE_TRIGGER_SUPPRESS_MS = 3_600_000L
+    const val ACTIVE_REF_RECHECK_TTL_MS = 900_000L
+    const val ACTIVE_REF_MIN_CONFIDENCE_FOR_COMPARE = 1.0
+    const val CONFIRM_FAILURE_COOLDOWN_MS = 1_800_000L
+    const val CONFIRM_MAX_ATTEMPTS_PER_TTL = 2
     const val DEGRADED_DEFER_MAX_MS = 900_000L
     const val BOOTSTRAP_MIN_RESERVE_BYTES = 2L * (ROUTINE_SAMPLE_BYTES + 4_096L)
     const val REQUEST_OVERHEAD_BYTES = 4_096L

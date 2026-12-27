@@ -10,6 +10,10 @@ import com.vapk.core.model.ScoringConfig
  *
  * Latency only acts as a graded modifier while within an acceptable range; excessive latency or
  * failed measurements make a node ineligible regardless of raw throughput.
+ *
+ * Absolute score/grade semantics are intentionally unchanged for history/UI compatibility. Relative
+ * Top 8 scheduling is decoupled from [NodeScore.eligible] and uses valid sample / quality /
+ * rankingSpeed rules in `core.scheduler`; this engine remains the absolute reference only.
  */
 object ScoringEngine {
 

@@ -175,6 +175,7 @@ class SchedulerCoordinatorTest {
         val syncedPools = ArrayList<CandidatePool>()
         val scoreUpdates = ArrayList<NodeScoreRecord>()
         var onSwitch: ((String) -> Unit)? = null
+        var switchSucceeds: Boolean = true
 
         override fun activeNodeKey(): String? = currentKey
         override fun isConnectedTo(subscriptionId: String): Boolean = connected
@@ -194,6 +195,7 @@ class SchedulerCoordinatorTest {
             nodeKey: String,
         ): Boolean {
             onSwitch?.invoke(nodeKey)
+            if (!switchSucceeds) return false
             switches.add(nodeKey)
             currentKey = nodeKey
             return true
@@ -1748,5 +1750,601 @@ class SchedulerCoordinatorTest {
         assertFalse(coord.isDeepActive(1_000L + 15 * 60_000L + 2))
         assertTrue(events.contains("deep_window_started"))
         assertTrue(events.contains("deep_window_stopped"))
+    }
+
+    private fun relativeNode(name: String) = ProxyNode(
+        name = name, type = "vless", server = "$name.example.com", port = 443,
+        uuid = "uuid-$name", tls = true, network = "ws",
+    )
+
+    private fun freshRelativeCandidate(
+        node: ProxyNode,
+        speedMbps: Double,
+        sampleCount: Int = 2,
+        latencyMs: Long = 500L,
+        nowMs: Long = 10_000_000L,
+    ): NodeCandidateState {
+        val c = NodeCandidateState(
+            node = node,
+            nodeKey = node.uniqueKey(),
+            source = NodeSource.FRESH,
+            rankingSpeedMbps = speedMbps,
+            rankingSampleCount = sampleCount,
+            qualityUsable = true,
+            degradedUsable = latencyMs <= 8_000L,
+            lastTestedAtMs = nowMs - 50L,
+            lastDecisionAtMs = nowMs - 50L,
+            lastDecisionSpeedMbps = speedMbps,
+        )
+        repeat(sampleCount.coerceAtLeast(1)) { i ->
+            c.validSamples.add(
+                NodeSample(
+                    sampleId = "s-$i-${node.name}",
+                    slotId = "slot-${node.name}-$i",
+                    subscriptionId = "s1",
+                    profileId = "p",
+                    nodeKey = node.uniqueKey(),
+                    generation = 1L,
+                    slotToken = i + 1L,
+                    configVersion = 1,
+                    testKind = SampleKind.ROUTINE,
+                    sampleBytes = 256_000L,
+                    latencyMs = latencyMs,
+                    status = 200,
+                    bytesRead = 256_000L,
+                    speedMbps = speedMbps,
+                    downloadDurationMs = 100L,
+                    bodyDurationMs = 100L,
+                    timestampMs = nowMs - 100L - i,
+                ),
+            )
+        }
+        c.recentOutcomes.add(AttemptOutcome.COMMITTED)
+        return c
+    }
+
+    @Test
+    fun relativeTop8PoolKeepsActiveFirstAndCapsAtEight() {
+        val now = 10_000_000L
+        val policy = SchedulerPolicy(relativeTop8Enabled = true)
+        val nodes = (1..9).map { relativeNode("top$it") }
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodes.first().uniqueKey()
+            latestFetchedKeys = nodes.map { it.uniqueKey() }.toMutableList()
+        }
+        nodes.forEachIndexed { idx, n ->
+            snapshot.candidates[n.uniqueKey()] = freshRelativeCandidate(n, 9.0 - idx, nowMs = now)
+        }
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val coord = coordinator(store, stateStore, FakeRuntime(), policy = policy)
+        val pool = coord.buildPool(snapshot, "s1", "p", now)
+        assertEquals(8, pool.nodes.size)
+        assertEquals(nodes.first().uniqueKey(), pool.nodes.first().uniqueKey())
+        assertFalse(pool.nodes.any { it.uniqueKey() == nodes.last().uniqueKey() })
+    }
+
+    @Test
+    fun relativeTop8PoolHysteresisUsesTwoSampleAndSingleSampleThresholds() {
+        val now = 10_000_000L
+        val policy = SchedulerPolicy(relativeTop8Enabled = true)
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val coord = coordinator(store, stateStore, FakeRuntime(), policy = policy)
+
+        fun runCase(challengerSpeed: Double, challengerSamples: Int): List<String> {
+            val nodes = (1..8).map { relativeNode("inc$it") }
+            val active = nodes.first()
+            val incumbents = nodes.drop(1) // 7 fresh non-active; weakest speed 2.0
+            val challenger = relativeNode("challenger")
+            val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+                state = SchedulerState.PROBING
+                activeNodeKey = active.uniqueKey()
+                latestFetchedKeys = (nodes + challenger).map { it.uniqueKey() }.toMutableList()
+            }
+            snapshot.candidates[active.uniqueKey()] = freshRelativeCandidate(active, 8.0, nowMs = now)
+            incumbents.forEachIndexed { i, n ->
+                snapshot.candidates[n.uniqueKey()] = freshRelativeCandidate(n, 2.0 + i, nowMs = now)
+            }
+            snapshot.candidates[challenger.uniqueKey()] =
+                freshRelativeCandidate(challenger, challengerSpeed, challengerSamples, nowMs = now)
+            store.saveProfilePool("s1", "p", CandidatePool(nodes = nodes))
+            return coord.buildPool(snapshot, "s1", "p", now).nodes.map { it.uniqueKey() }
+        }
+
+        assertFalse(runCase(2.0 * 1.09, 2).contains(relativeNode("challenger").uniqueKey()))
+        assertTrue(runCase(2.0 * 1.10, 2).contains(relativeNode("challenger").uniqueKey()))
+        assertTrue(runCase(2.0 * 2.0, 2).contains(relativeNode("challenger").uniqueKey()))
+        assertFalse(runCase(2.0 * 1.14, 1).contains(relativeNode("challenger").uniqueKey()))
+        assertTrue(runCase(2.0 * 1.15, 1).contains(relativeNode("challenger").uniqueKey()))
+    }
+
+    @Test
+    fun relativeTop8PoolReplacesStaleMemberUnconditionallyAndKeepsSeedFallback() {
+        val now = 10_000_000L
+        val policy = SchedulerPolicy(relativeTop8Enabled = true)
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val coord = coordinator(store, stateStore, FakeRuntime(), policy = policy)
+
+        val active = relativeNode("active")
+        val fresh = (1..6).map { relativeNode("fresh$it") }
+        val stale = relativeNode("stale")
+        val challenger = relativeNode("weak")
+        val nodes = listOf(active) + fresh + stale
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = active.uniqueKey()
+            latestFetchedKeys = (nodes + challenger).map { it.uniqueKey() }.toMutableList()
+        }
+        snapshot.candidates[active.uniqueKey()] = freshRelativeCandidate(active, 5.0, nowMs = now)
+        fresh.forEachIndexed { i, n ->
+            snapshot.candidates[n.uniqueKey()] = freshRelativeCandidate(n, 4.0 + i, nowMs = now)
+        }
+        snapshot.candidates[stale.uniqueKey()] = NodeCandidateState(
+            node = stale, nodeKey = stale.uniqueKey(), source = NodeSource.LEGACY,
+            rankingSpeedMbps = 100.0, lastTestedAtMs = now - 3 * 3_600_000L,
+        )
+        snapshot.candidates[challenger.uniqueKey()] =
+            freshRelativeCandidate(challenger, 0.5, sampleCount = 2, nowMs = now)
+        store.saveProfilePool("s1", "p", CandidatePool(nodes = nodes))
+        val replaced = coord.buildPool(snapshot, "s1", "p", now).nodes.map { it.uniqueKey() }
+        assertEquals(8, replaced.size)
+        assertTrue(replaced.contains(challenger.uniqueKey()))
+        assertFalse(replaced.contains(stale.uniqueKey()))
+
+        // Seed/legacy pool is visible as fallback before retest and enters Top 8 after fresh test.
+        val seedNode = relativeNode("seeded")
+        val legacyNode = relativeNode("legacy")
+        val seedStore = FakeStore(config())
+        seedStore.seedSnapshot = SeedSnapshot(
+            pool = CandidatePool(nodes = listOf(seedNode, legacyNode)),
+            sourceProfileId = "old-profile",
+            sourceType = "other_profile",
+        )
+        val seedCoord = coordinator(seedStore, MemoryStateStore(), FakeRuntime(), policy = policy)
+        val seedSnap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            latestFetchedKeys = mutableListOf(seedNode.uniqueKey())
+        }
+        val fallbackPool = seedCoord.buildPool(seedSnap, "s1", "p", now)
+        assertEquals(setOf(seedNode.uniqueKey(), legacyNode.uniqueKey()), fallbackPool.nodes.map { it.uniqueKey() }.toSet())
+        seedSnap.candidates[seedNode.uniqueKey()] = freshRelativeCandidate(seedNode, 2.5, nowMs = now)
+        val promoted = seedCoord.buildPool(seedSnap, "s1", "p", now)
+        assertEquals(seedNode.uniqueKey(), promoted.nodes.first().uniqueKey())
+        assertTrue(promoted.nodes.any { it.uniqueKey() == seedNode.uniqueKey() })
+    }
+
+    @Test
+    fun relativeTop8PoolContinuesHysteresisAfterReplacingStaleMembers() {
+        val now = 10_000_000L
+        val policy = SchedulerPolicy(relativeTop8Enabled = true)
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val coord = coordinator(store, stateStore, FakeRuntime(), policy = policy)
+        val active = relativeNode("active")
+        val fresh = (1..5).map { relativeNode("inc$it") } // speeds 6..10
+        val staleA = relativeNode("staleA")
+        val staleB = relativeNode("staleB")
+        val poolNodes = listOf(active) + fresh + listOf(staleA, staleB)
+        val challengers = listOf(relativeNode("c20"), relativeNode("c19"), relativeNode("c18"))
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = active.uniqueKey()
+            latestFetchedKeys = (poolNodes + challengers).map { it.uniqueKey() }.toMutableList()
+        }
+        snapshot.candidates[active.uniqueKey()] = freshRelativeCandidate(active, 1.0, nowMs = now)
+        fresh.forEachIndexed { i, n ->
+            snapshot.candidates[n.uniqueKey()] = freshRelativeCandidate(n, 6.0 + i, nowMs = now)
+        }
+        listOf(staleA, staleB).forEach { n ->
+            snapshot.candidates[n.uniqueKey()] = NodeCandidateState(
+                node = n, nodeKey = n.uniqueKey(), source = NodeSource.LEGACY,
+                rankingSpeedMbps = 99.0, lastTestedAtMs = now - 3 * 3_600_000L,
+            )
+        }
+        listOf(20.0, 19.0, 18.0).forEachIndexed { i, speed ->
+            snapshot.candidates[challengers[i].uniqueKey()] = freshRelativeCandidate(
+                challengers[i], speed, sampleCount = 2, nowMs = now,
+            )
+        }
+        store.saveProfilePool("s1", "p", CandidatePool(nodes = poolNodes))
+        val keys = coord.buildPool(snapshot, "s1", "p", now).nodes.map { it.uniqueKey() }
+        assertEquals(8, keys.size)
+        assertTrue(keys.contains(challengers[0].uniqueKey()))
+        assertTrue(keys.contains(challengers[1].uniqueKey()))
+        assertTrue(keys.contains(challengers[2].uniqueKey()))
+        assertFalse(keys.contains(fresh[0].uniqueKey())) // weakest fresh 6.0 replaced by 18.0 >= 6.0*1.10
+        assertFalse(keys.contains(staleA.uniqueKey()))
+        assertFalse(keys.contains(staleB.uniqueKey()))
+    }
+
+    @Test
+    fun relativeBootstrapScreeningExcludesHistoricalCatalogNodes() {
+        val now = 10_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val oldNode = ProxyNode(
+            name = "OLD", type = "vless", server = "old.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        store.catalogs["s1"] = NodeCatalogSnapshot(nodes = listOf(oldNode))
+        val screened = java.util.Collections.synchronizedList(ArrayList<String>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+            probeLatencyForScreen = { node, _ ->
+                screened.add(node.name)
+                60L
+            },
+        )
+        coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+        assertFalse(screened.contains("OLD"))
+        assertTrue(screened.contains("A"))
+        assertTrue(screened.contains("B"))
+    }
+
+    @Test
+    fun relativeSwitchFailureCooldownReusesUnexpiredConfirm() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply {
+            connected = true
+            currentKey = nodeA.uniqueKey()
+            switchSucceeds = false
+        }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            activeRefSpeedMbps = 0.5
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastSwitchSuccessAtMs = now - 700_000L,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        var routineCalls = 0
+        var confirmCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> routineCalls++; probeResult(node, 0.8) },
+            probeConfirm = { node -> confirmCalls++; probeResult(node, 0.8) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val first = coord.tick(input(now + 1_000L, connected = true))
+        assertFalse(first.switched)
+        val afterFirst = stateStore.snapshots["s1" to "p"]!!
+        val failedCandidate = afterFirst.candidates[nodeB.uniqueKey()]!!
+        assertEquals(RetestReason.SWITCH_COOLDOWN, failedCandidate.retestReason)
+        assertTrue(failedCandidate.retestAfterMs > now + 1_000L)
+        assertTrue(failedCandidate.confirmSpeedMbps != null)
+        assertEquals(1, routineCalls)
+        assertEquals(1, confirmCalls)
+
+        runtime.switchSucceeds = true
+        val second = coord.tick(input(failedCandidate.retestAfterMs + 1_000L, connected = true))
+        assertEquals("switched", second.action)
+        assertTrue(second.switched)
+        assertEquals(1, routineCalls)
+        assertEquals(1, confirmCalls)
+    }
+
+    @Test
+    fun relativeTop8OwnPoolDoesNotInheritOtherProfileSeedAndExcludesExpiredQuarantine() {
+        val now = 10_000_000L
+        val policy = SchedulerPolicy(relativeTop8Enabled = true)
+        val own = relativeNode("own")
+        val foreign = relativeNode("foreign-seed")
+        val expiredQ = relativeNode("expired-q")
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        store.saveProfilePool("s1", "p", CandidatePool(nodes = listOf(own, expiredQ)))
+        store.seedSnapshot = SeedSnapshot(
+            pool = CandidatePool(nodes = listOf(foreign)),
+            sourceProfileId = "old-profile",
+        )
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = own.uniqueKey()
+        }
+        snapshot.candidates[own.uniqueKey()] = freshRelativeCandidate(own, 3.0, nowMs = now)
+        snapshot.candidates[expiredQ.uniqueKey()] = freshRelativeCandidate(expiredQ, 5.0, nowMs = now).apply {
+            quarantineUntilMs = now - 1_000L
+        }
+        val coord = coordinator(store, stateStore, FakeRuntime(), policy = policy)
+        val pool = coord.buildPool(snapshot, "s1", "p", now)
+        assertEquals(listOf(own.uniqueKey()), pool.nodes.map { it.uniqueKey() })
+        assertFalse(snapshot.candidates.containsKey(foreign.uniqueKey()))
+    }
+
+    @Test
+    fun dynamicPolicyProviderSwitchesRollbackFlagAtRuntime() {
+        val now = 10_000_000L
+        var relativeEnabled = false
+        val candidateNode = relativeNode("dynamic")
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            latestFetchedKeys = mutableListOf(candidateNode.uniqueKey())
+        }
+        snapshot.candidates[candidateNode.uniqueKey()] =
+            freshRelativeCandidate(candidateNode, 2.0, nowMs = now).apply {
+                lastEligible = false
+                routineEligible = false
+                confirmEligible = false
+                provisional = false
+            }
+        val coord = SchedulerCoordinator(
+            store = FakeStore(config()),
+            stateStore = MemoryStateStore(),
+            runtime = FakeRuntime(),
+            probeFactory = ProbeSessionFactory { _, _ -> object : ProbeSession {
+                override fun probeQuick(node: ProxyNode): ProbeResult = probeResult(node)
+                override fun probeSustained(node: ProxyNode): ProbeResult = probeResult(node)
+            } },
+            preferencesProvider = { RefreshPreferences(autoSelect = true) },
+            policy = SchedulerPolicy(relativeTop8Enabled = false),
+            policyProvider = { SchedulerPolicy(relativeTop8Enabled = relativeEnabled) },
+        )
+        assertFalse(coord.buildPool(snapshot, "s1", "p", now).nodes.any { it.uniqueKey() == candidateNode.uniqueKey() })
+        relativeEnabled = true
+        assertTrue(coord.buildPool(snapshot, "s1", "p", now).nodes.any { it.uniqueKey() == candidateNode.uniqueKey() })
+        relativeEnabled = false
+        assertFalse(coord.buildPool(snapshot, "s1", "p", now).nodes.any { it.uniqueKey() == candidateNode.uniqueKey() })
+    }
+
+    @Test
+    fun relativeDwellDefersLowSpeedQualityConfirmedCandidateAndReusesCachedConfirm() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            activeRefSpeedMbps = 0.5
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastSwitchSuccessAtMs = now - 350_000L,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        var routineCalls = 0
+        var confirmCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> routineCalls++; probeResult(node, 0.8) },
+            probeConfirm = { node -> confirmCalls++; probeResult(node, 0.8) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val first = coord.tick(input(now + 1_000L, connected = true))
+        assertEquals("slot_done", first.action)
+        assertFalse(first.switched)
+        val afterFirst = stateStore.snapshots["s1" to "p"]!!
+        val deferred = afterFirst.candidates[nodeB.uniqueKey()]!!
+        assertTrue(deferred.retestAfterMs >= now - 350_000L + 600_000L)
+        assertEquals(RetestReason.DWELL, deferred.retestReason)
+        assertEquals(1, routineCalls)
+        assertEquals(1, confirmCalls)
+        assertTrue(deferred.confirmSpeedMbps != null)
+        assertFalse("low-speed confirm must not require absolute score eligibility", deferred.confirmEligible)
+
+        // Dwell expires: reuse the cached CONFIRM without another ROUTINE/CONFIRM download.
+        val second = coord.tick(input(deferred.retestAfterMs + 1_000L, connected = true))
+        assertEquals("switched", second.action)
+        assertTrue(second.switched)
+        assertEquals(nodeB.uniqueKey(), runtime.currentKey)
+        assertEquals(1, routineCalls)
+        assertEquals(1, confirmCalls)
+    }
+
+    @Test
+    fun pendingRelativeRecheckIsConsumedAndQueuesPriorityRecheckSlot() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = now + 300_000L
+            activeRefSpeedMbps = 1.0
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = freshRelativeCandidate(nodeB, 2.0, sampleCount = 2, nowMs = now)
+                .copy(source = NodeSource.LEGACY, lastDecisionAtMs = now - 1_000L)
+            pendingRelativeRecheck.add(
+                PendingRelativeRecheck(
+                    nodeKey = nodeB.uniqueKey(), routineSampleAtMs = now - 100L,
+                    speedMbps = 2.0, latencyMs = 500L, reason = "ACTIVE_REF_STALE",
+                    queuedAtMs = now - 500L, expiresAtMs = now + 900_000L,
+                ),
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val events = ArrayList<String>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, _ -> events.add(event) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertTrue(saved.pendingRelativeRecheck.isEmpty())
+        val b = saved.candidates[nodeB.uniqueKey()]!!
+        assertTrue(b.recheckPriority)
+        assertEquals(RetestReason.RELATIVE_RECHECK, b.retestReason)
+        assertTrue(events.contains("relative_recheck_queued"))
+    }
+
+    @Test
+    fun processPendingRecheckDoesNotMutateListDuringIterationAndPreservesExpiry() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val nodeC = relativeNode("pendingC")
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB, nodeC))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = now + 300_000L
+            activeRefSpeedMbps = 5.0
+            activeRefMeasuredAtMs = now - 90 * 60_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = freshRelativeCandidate(nodeB, 6.0, nowMs = now)
+                .copy(source = NodeSource.LEGACY, lastDecisionAtMs = now - 1_000L)
+            candidates[nodeC.uniqueKey()] = freshRelativeCandidate(nodeC, 7.0, nowMs = now)
+                .copy(source = NodeSource.LEGACY, lastDecisionAtMs = now - 1_000L)
+            pendingRelativeRecheck.add(
+                PendingRelativeRecheck(
+                    nodeKey = nodeB.uniqueKey(), routineSampleAtMs = now - 200L,
+                    speedMbps = 6.0, latencyMs = 500L, reason = "ACTIVE_REF_STALE",
+                    queuedAtMs = now - 5_000L, expiresAtMs = now + 900_000L,
+                ),
+            )
+            pendingRelativeRecheck.add(
+                PendingRelativeRecheck(
+                    nodeKey = nodeC.uniqueKey(), routineSampleAtMs = now - 100L,
+                    speedMbps = 7.0, latencyMs = 500L, reason = "ACTIVE_REF_STALE",
+                    queuedAtMs = now - 4_000L, expiresAtMs = now + 800_000L,
+                ),
+            )
+            screenedPending.addAll(listOf(nodeB.uniqueKey(), nodeC.uniqueKey()))
+            admittedKeys.addAll(listOf(nodeB.uniqueKey(), nodeC.uniqueKey()))
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.tick(input(now + 1_000L, connected = true))
+
+        assertNotNull(result)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(2, saved.pendingRelativeRecheck.size)
+        val bEntry = saved.pendingRelativeRecheck.first { it.nodeKey == nodeB.uniqueKey() }
+        val cEntry = saved.pendingRelativeRecheck.first { it.nodeKey == nodeC.uniqueKey() }
+        assertEquals(now - 5_000L, bEntry.queuedAtMs)
+        assertEquals(now + 900_000L, bEntry.expiresAtMs)
+        assertEquals(now - 4_000L, cEntry.queuedAtMs)
+        assertEquals(now + 800_000L, cEntry.expiresAtMs)
+    }
+
+    @Test
+    fun pendingRelativeRecheckKeepsEntryWhenConfirmBudgetInsufficient() {
+        val now = 100_000_000L
+        val store = FakeStore(config(quota = true, budgetMb = 1))
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = now + 300_000L
+            activeRefSpeedMbps = 1.0
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            budget = DailyBudgetState(
+                dayKey = "20261227", dayStartWallMs = now, dayStartElapsedMs = now,
+                usedBytes = 1_000_000L, bootId = "boot",
+            )
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = freshRelativeCandidate(nodeB, 2.0, sampleCount = 2, nowMs = now)
+                .copy(source = NodeSource.LEGACY, lastDecisionAtMs = now - 1_000L)
+            pendingRelativeRecheck.add(
+                PendingRelativeRecheck(
+                    nodeKey = nodeB.uniqueKey(), routineSampleAtMs = now - 100L,
+                    speedMbps = 2.0, latencyMs = 500L, reason = "ACTIVE_REF_STALE",
+                    queuedAtMs = now - 500L, expiresAtMs = now + 900_000L,
+                ),
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(1, saved.pendingRelativeRecheck.size)
+        val b = saved.candidates[nodeB.uniqueKey()]!!
+        assertFalse(b.recheckPriority)
+        assertTrue(b.retestReason != RetestReason.RELATIVE_RECHECK)
+    }
+
+    @Test
+    fun relativeTop8FlagOffKeepsLegacyPoolAdmission() {
+        val now = 10_000_000L
+        val candidateNode = relativeNode("legacy-only")
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            latestFetchedKeys = mutableListOf(candidateNode.uniqueKey())
+        }
+        snapshot.candidates[candidateNode.uniqueKey()] = freshRelativeCandidate(candidateNode, 2.0, nowMs = now).apply {
+            lastEligible = false
+            routineEligible = false
+            confirmEligible = false
+            provisional = false
+            lastDecisionAtMs = now - 50L
+        }
+        val relative = coordinator(FakeStore(config()), MemoryStateStore(), FakeRuntime(),
+            policy = SchedulerPolicy(relativeTop8Enabled = true))
+        val legacy = coordinator(FakeStore(config()), MemoryStateStore(), FakeRuntime(),
+            policy = SchedulerPolicy(relativeTop8Enabled = false))
+        assertTrue(relative.buildPool(snapshot, "s1", "p", now).nodes.any { it.uniqueKey() == candidateNode.uniqueKey() })
+        assertFalse(legacy.buildPool(snapshot, "s1", "p", now).nodes.any { it.uniqueKey() == candidateNode.uniqueKey() })
     }
 }

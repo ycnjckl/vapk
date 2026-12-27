@@ -2,6 +2,7 @@ package com.vapk.core.startup
 
 import com.vapk.core.model.ProxyNode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -98,6 +99,86 @@ class StartupPlannerTest {
         assertEquals(b.uniqueKey(), StartupPlanner.nextFallback(plan, setOf(a.uniqueKey())))
         assertEquals(c.uniqueKey(), StartupPlanner.nextFallback(plan, setOf(a.uniqueKey(), b.uniqueKey())))
         assertNull(StartupPlanner.nextFallback(plan, plan.fallbackKeys.toSet() + a.uniqueKey()))
+    }
+
+    @Test
+    fun coldStartPrefersQualityUsableThenRankingSpeedOverAbsoluteScore() {
+        val slowQuality = node("slowQuality")
+        val fastQuality = node("fastQuality")
+        val absoluteFast = node("absoluteFast")
+        val history = listOf(
+            CachedNodeEntry(
+                slowQuality.uniqueKey(), "slowQuality", eligible = false, score = 0.0,
+                speedMbps = 0.8, qualityUsable = true, rankingSpeedMbps = 0.8,
+            ),
+            CachedNodeEntry(
+                fastQuality.uniqueKey(), "fastQuality", eligible = false, score = 0.0,
+                speedMbps = 2.0, qualityUsable = true, rankingSpeedMbps = 2.0,
+            ),
+            CachedNodeEntry(
+                absoluteFast.uniqueKey(), "absoluteFast", eligible = true, stable = true,
+                score = 99.0, speedMbps = 50.0,
+            ),
+        )
+        val plan = StartupPlanner.plan(
+            nodes = listOf(slowQuality, absoluteFast, fastQuality),
+            history = history,
+            lastGoodKey = null,
+        )
+        assertEquals(fastQuality.uniqueKey(), plan.primaryKey)
+        assertTrue(plan.reason.contains("quality"))
+    }
+
+    @Test
+    fun cachedEntriesEnrichLegacyScoresWithSchedulerRankingAndQualityFields() {
+        val a = node("a")
+        val b = node("b")
+        val scores = listOf(
+            com.vapk.core.model.NodeScoreRecord(
+                a.uniqueKey(), "a", 0.8, 900L, 1.0, 0.0, "DD", "D", "C",
+                false, "speed below minimum", 5_000L,
+            ),
+            com.vapk.core.model.NodeScoreRecord(
+                b.uniqueKey(), "b", 3.0, 500L, 1.0, 25.0, "BC", "C", "B",
+                true, "ok", 6_000L,
+            ),
+        )
+        val now = 100_000L
+        val freshSample = com.vapk.core.scheduler.NodeSample(
+            "s1", "slot-1", "sub", "p", a.uniqueKey(), 1L, 1L, 1,
+            com.vapk.core.scheduler.SampleKind.ROUTINE, 256_000L, 500L, 200, 256_000L,
+            0.9, 100L, timestampMs = now - 1_000L,
+        )
+        val expiredSample = freshSample.copy(sampleId = "s2", slotId = "slot-2", timestampMs = now - 10_000_000L)
+        val candidates = mapOf(
+            a.uniqueKey() to com.vapk.core.scheduler.NodeCandidateState(
+                node = a, nodeKey = a.uniqueKey(), rankingSpeedMbps = 0.9,
+                qualityUsable = true, degradedUsable = true,
+                quarantineUntilMs = 10_000L,
+                validSamples = mutableListOf(freshSample),
+            ),
+            b.uniqueKey() to com.vapk.core.scheduler.NodeCandidateState(
+                node = b, nodeKey = b.uniqueKey(), rankingSpeedMbps = 3.0,
+                qualityUsable = true, degradedUsable = true,
+                validSamples = mutableListOf(expiredSample),
+            ),
+        )
+        val entries = StartupPlanner.cachedEntries(scores, candidates, nowMs = now)
+        val ea = entries.first { it.nodeKey == a.uniqueKey() }
+        val eb = entries.first { it.nodeKey == b.uniqueKey() }
+        assertEquals(0.9, ea.rankingSpeedMbps, 1e-9)
+        assertFalse(ea.qualityUsable)
+        assertFalse(ea.degradedUsable)
+        assertEquals(3.0, eb.rankingSpeedMbps, 1e-9)
+        assertFalse(eb.qualityUsable)
+        assertFalse(eb.degradedUsable)
+        val unquarantined = candidates.mapValues { (_, c) ->
+            if (c.nodeKey == a.uniqueKey()) c.copy(quarantineUntilMs = 0L) else c
+        }
+        val freshEntry = StartupPlanner.cachedEntries(scores, unquarantined, nowMs = now)
+            .first { it.nodeKey == a.uniqueKey() }
+        assertTrue(freshEntry.qualityUsable)
+        assertTrue(freshEntry.degradedUsable)
     }
 
     @Test

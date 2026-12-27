@@ -38,7 +38,18 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             .filter { it.uniqueKey() !in snapshot.screenedPending }
             .filter { node ->
                 val c = snapshot.candidates[node.uniqueKey()]
-                c == null || c.lastTestedAtMs <= 0L || nowMs - c.lastTestedAtMs >= policy.nodeSampleTtlMs
+                if (c == null) return@filter true
+                if (policy.relativeTop8Enabled) {
+                    val fresh = freshValidRoutineSample(c, nowMs) != null
+                    if (fresh) return@filter false
+                    val legacyFallback = c.source == NodeSource.SEED ||
+                        c.source == NodeSource.LEGACY ||
+                        c.source == NodeSource.HISTORICAL
+                    if (legacyFallback) return@filter true
+                    c.lastTestedAtMs <= 0L || nowMs - c.lastTestedAtMs >= policy.nodeSampleTtlMs
+                } else {
+                    c.lastTestedAtMs <= 0L || nowMs - c.lastTestedAtMs >= policy.nodeSampleTtlMs
+                }
             }
             .sortedWith(
                 compareBy<ProxyNode> { snapshot.candidates[it.uniqueKey()]?.lastScreenedAtMs ?: 0L }
@@ -245,6 +256,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         isMetered: Boolean,
         isRoaming: Boolean,
         jitterMs: Long = 0L,
+        scopeKeys: Set<String>? = null,
     ): SlotPlan? {
         if (!isConnected) return null
         if (isRoaming) {
@@ -270,17 +282,26 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         promoteNewQueue(snapshot, activeNodeKey, nowMs)
 
         val liveActive = activeNodeKey ?: snapshot.activeNodeKey
+        val relativeScope = if (policy.relativeTop8Enabled) scopeKeys else null
+        fun inScope(key: String): Boolean = relativeScope == null || key in relativeScope
         val newKey = snapshot.admittedKeys.firstOrNull { key ->
             key != liveActive &&
+                inScope(key) &&
                 key in snapshot.screenedPending &&
-                snapshot.candidates[key]?.let { !it.isQuarantined(nowMs) } == true
+                snapshot.candidates[key]?.let {
+                    !it.isQuarantined(nowMs) && (!policy.relativeTop8Enabled || it.retestAfterMs <= nowMs)
+                } == true
         }
 
         val quarantineCandidates = snapshot.candidates.values
-            .filter { it.nodeKey != liveActive && it.quarantineRetestDue(nowMs) && it.retestAfterMs <= nowMs }
+            .filter {
+                it.nodeKey != liveActive && inScope(it.nodeKey) &&
+                    it.quarantineRetestDue(nowMs) && it.retestAfterMs <= nowMs
+            }
         val lowSuspectCandidates = snapshot.candidates.values
             .filter { c ->
                 c.nodeKey != liveActive &&
+                    inScope(c.nodeKey) &&
                     (c.lowSuspect || c.failStreak > 0) &&
                     !c.isQuarantined(nowMs) &&
                     !c.admittedInCycle &&
@@ -290,6 +311,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         val overdueRetest = snapshot.candidates.values
             .filter { c ->
                 c.nodeKey != liveActive &&
+                    inScope(c.nodeKey) &&
                     !c.isQuarantined(nowMs) &&
                     !c.admittedInCycle &&
                     c.retestAfterMs <= nowMs &&
@@ -303,6 +325,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             ?: snapshot.candidates.values
                 .filter { c ->
                     c.nodeKey != liveActive &&
+                        inScope(c.nodeKey) &&
                         !c.isQuarantined(nowMs) &&
                         !c.admittedInCycle &&
                         c.retestAfterMs <= nowMs &&
@@ -313,12 +336,34 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
 
         val reserveRetestSlot = policy.retestReserveDenominator > 0 &&
             snapshot.slotCounter % policy.retestReserveDenominator.toLong() == (policy.retestReserveDenominator - 1).toLong()
+        // Relative Top 8 recheck candidates explicitly marked by calibration/pending recheck are
+        // prioritized for the next free slot without faking a CONFIRM in a closed slot.
+        val recheckCandidate = if (policy.relativeTop8Enabled) {
+            snapshot.candidates.values
+                .filter { c ->
+                    val duePriority = c.recheckPriority ||
+                        c.retestReason == RetestReason.RELATIVE_RECHECK ||
+                        c.retestReason == RetestReason.CONFIRM_FAILED
+                    c.nodeKey != liveActive &&
+                        inScope(c.nodeKey) &&
+                        c.quarantineUntilMs == 0L &&
+                        !c.isQuarantined(nowMs) &&
+                        c.retestAfterMs <= nowMs &&
+                        duePriority &&
+                        freshValidRoutineSample(c, nowMs) != null
+                }
+                .minByOrNull { it.lastTestedAtMs }
+        } else null
         // When a fresh queue exists, only the periodic reserve slot (or an empty new queue) may
         // run retests (quarantine retry first). Otherwise overdue/low-suspect retests could
         // permanently starve newly admitted nodes. When no new node is pending, retests use every
         // slot as before.
         val useRetest = retestCandidate != null && (newKey == null || reserveRetestSlot)
-        val chosen = if (useRetest) retestCandidate else newKey?.let { snapshot.candidates[it] } ?: retestCandidate
+        val chosen = when {
+            recheckCandidate != null -> recheckCandidate
+            useRetest -> retestCandidate
+            else -> newKey?.let { snapshot.candidates[it] } ?: retestCandidate
+        }
         if (chosen == null) {
             snapshot.state = SchedulerState.IDLE_NO_CANDIDATES
             snapshot.lastUpdatedAtMs = nowMs
@@ -326,6 +371,10 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         }
         val role = when {
             chosen.quarantineRetestDue(nowMs) -> SlotRole.QUARANTINE_RETRY
+            policy.relativeTop8Enabled &&
+                (chosen.recheckPriority ||
+                    chosen.retestReason == RetestReason.RELATIVE_RECHECK ||
+                    chosen.retestReason == RetestReason.CONFIRM_FAILED) -> SlotRole.RETEST
             chosen.admittedInCycle -> SlotRole.NEW
             else -> SlotRole.RETEST
         }
@@ -371,6 +420,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         currentHealthy: Boolean = true,
         autoSelect: Boolean = true,
         allowActiveCalibration: Boolean = policy.allowActiveCalibration,
+        scopeKeys: Set<String>? = null,
     ): SampleCommitResult {
         val slot = snapshot.inFlight
         val staleReason: String? = when {
@@ -435,16 +485,35 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                 reason = "deep diagnostic sample not scored",
             )
         }
-        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION && !allowActiveCalibration) {
-            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
-            return SampleCommitResult(
-                committed = false,
-                updated = false,
-                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
-                reason = "active calibration disabled",
-            )
+        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION) {
+            val calibrationAllowed = if (policy.relativeTop8Enabled) {
+                policy.activeAutoCalibrationEnabled
+            } else {
+                allowActiveCalibration
+            }
+            if (!calibrationAllowed) {
+                finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+                return SampleCommitResult(
+                    committed = false,
+                    updated = false,
+                    nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                    reason = "active calibration disabled",
+                )
+            }
         }
         // CONFIRM only valid after the same slot's ROUTINE committed and is awaiting confirm.
+        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION && policy.relativeTop8Enabled) {
+            if (sample.downloadSuccess && sample.nodeKey == snapshot.activeNodeKey) {
+                updateActiveRef(snapshot, sample.speedMbps, nowMs, ActiveRefSource.CALIBRATION)
+            }
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = true,
+                updated = sample.downloadSuccess,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "active calibration committed (relative)",
+            )
+        }
         if (sample.testKind == SampleKind.CONFIRM && !liveSlot.routineAwaitingConfirm) {
             finishSlot(snapshot, liveSlot, nowMs, jitterMs)
             return SampleCommitResult(
@@ -468,6 +537,10 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         if (sample.environment != SampleEnvironment.OK) {
             candidate.recentOutcomes.add(AttemptOutcome.DEGRADED)
             candidate.recentOutcomes = candidate.recentOutcomes.takeLast(policy.recentOutcomesWindow).toMutableList()
+            if (policy.relativeTop8Enabled && sample.testKind == SampleKind.CONFIRM) {
+                markConfirmFailure(candidate, nowMs, "confirm_invalid")
+            }
+            refreshCandidateQuality(candidate, nowMs)
             finishSlot(snapshot, liveSlot, nowMs, jitterMs)
             return SampleCommitResult(
                 committed = true,
@@ -518,16 +591,34 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                         candidate.failStreakSlots.clear()
                     }
                 }
+                if (policy.relativeTop8Enabled && sample.testKind == SampleKind.CONFIRM) {
+                    markConfirmFailure(candidate, nowMs, "confirm_failed")
+                }
+                refreshCandidateQuality(candidate, nowMs)
             }
             if (sample.testKind == SampleKind.ROUTINE) {
                 if (!ignorableFailure) removeTestedFromQueues(snapshot, sample.nodeKey)
+                if (ok && policy.relativeTop8Enabled && sample.nodeKey == snapshot.activeNodeKey) {
+                    updateActiveRef(
+                        snapshot = snapshot,
+                        speedMbps = sample.speedMbps,
+                        measuredAtMs = nowMs,
+                        source = ActiveRefSource.ROUTINE,
+                    )
+                }
                 val trigger = if (ok && sample.downloadSuccess) {
                     confirmTrigger(
-                        snapshot, candidate, liveSlot, nowMs, canAffordConfirm,
+                        snapshot, candidate, nowMs, canAffordConfirm,
                         currentHealthy = currentHealthy,
                         autoSelect = autoSelect,
+                        scopeKeys = scopeKeys,
                     )
                 } else null
+                if (policy.relativeTop8Enabled && trigger != null &&
+                    !trigger.requestConfirm && trigger.decisionCode == DecisionCode.REJECT_ACTIVE_REF_STALE
+                ) {
+                    enqueuePendingRelativeRecheck(snapshot, candidate, "ACTIVE_REF_STALE", nowMs)
+                }
                 if (trigger != null && trigger.requestConfirm) {
                     // Keep the slot open for same-slot CONFIRM; do not compute next due yet.
                     snapshot.inFlight = liveSlot.copy(
@@ -555,6 +646,35 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                     reason = if (ok) "routine committed" else "routine failure committed",
                 )
             } else {
+                if (ok && policy.relativeTop8Enabled) {
+                    val degraded = degradedMode(snapshot, nowMs, scopeKeys)
+                    val confirmLatency = candidate.validSamples
+                        .lastOrNull { it.testKind == SampleKind.CONFIRM && it.validSample }?.latencyMs
+                        ?: sample.latencyMs
+                    val maxLatency = if (degraded) policy.degradedMaxLatencyMs else policy.qualityMaxLatencyMs
+                    val candidateQuality = isQualityUsable(candidate, nowMs) ||
+                        (degraded && isDegradedUsable(candidate, nowMs))
+                    val attempts = candidate.recentOutcomes.filter { it != AttemptOutcome.DEGRADED }
+                    val lastTwoCommitted = attempts.size >= 2 &&
+                        attempts.takeLast(2).all { it == AttemptOutcome.COMMITTED }
+                    val confirmValid = candidate.confirmSpeedMbps != null && candidate.confirmScore != null
+                    val switchQualityRule = candidate.successRateRecent >= policy.qualitySwitchMinSuccessRate ||
+                        (lastTwoCommitted && candidate.lastStable && candidate.failStreak == 0 && confirmValid)
+                    val confirmQualityOk = candidateQuality &&
+                        confirmLatency in 1L..maxLatency && switchQualityRule
+                    if (!confirmQualityOk) {
+                        markConfirmFailure(candidate, nowMs, "quality")
+                    } else {
+                        candidate.confirmAttempts = 0
+                        candidate.confirmAttemptsFirstAtMs = 0L
+                        candidate.retestAfterMs = 0L
+                        candidate.retestReason = ""
+                        if (sample.nodeKey == snapshot.activeNodeKey) {
+                            updateActiveRef(snapshot, sample.speedMbps, nowMs, ActiveRefSource.CONFIRM)
+                        }
+                    }
+                }
+                refreshCandidateQuality(candidate, nowMs)
                 finishSlot(snapshot, liveSlot, nowMs, jitterMs)
                 return SampleCommitResult(
                     committed = true,
@@ -565,7 +685,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             }
         }
 
-        // ACTIVE_CALIBRATION (only enabled by policy when allowActiveCalibration=true).
+        // ACTIVE_CALIBRATION legacy path (relative path returned earlier without touching candidate state).
         if (sample.downloadSuccess) {
             commitSuccess(
                 candidate, sample, liveSlot, nowMs, nowElapsedMs,
@@ -597,7 +717,10 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         candidate.confirmEligible = false
         candidate.provisional = false
         candidate.retestAfterMs = 0L
+        candidate.retestReason = ""
+        candidate.recheckPriority = false
         candidate.validSamples.removeAll { it.testKind == SampleKind.CONFIRM }
+        refreshCandidateQuality(candidate, snapshot.lastUpdatedAtMs)
         if (candidate.lastDecisionKind == SampleKind.CONFIRM) {
             candidate.lastDecisionKind = null
             candidate.lastDecisionAtMs = 0L
@@ -628,13 +751,14 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         activeKey: String?,
         nowMs: Long,
         autoSelect: Boolean,
+        scopeKeys: Set<String>? = null,
     ): Boolean {
         if (activeKey == null) return false
         return snapshot.candidates.values.any { c ->
             if (c.nodeKey == activeKey || c.confirmScore == null || c.confirmSpeedMbps == null ||
                 !c.confirmEligible || c.isQuarantined(nowMs)
             ) return@any false
-            val decision = decideSwitch(snapshot, c.nodeKey, true, autoSelect, nowMs)
+            val decision = decideSwitch(snapshot, c.nodeKey, true, autoSelect, nowMs, scopeKeys)
             !decision.accepted && decision.decisionCode in setOf(
                 DecisionCode.REJECT_MARGIN,
                 DecisionCode.REJECT_NOT_STABLE,
@@ -649,6 +773,8 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         currentHealthy: Boolean,
         autoSelect: Boolean,
         nowMs: Long,
+        scopeKeys: Set<String>? = null,
+        enqueuePendingRelativeRecheck: Boolean = true,
     ): SwitchDecision {
         val candidate = snapshot.candidates[candidateKey]
             ?: return SwitchDecision(false, DecisionCode.REJECT_NOT_ELIGIBLE, "candidate missing")
@@ -683,6 +809,52 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         val inDwell = (activeState?.lastSwitchSuccessAtMs ?: 0L) > 0L &&
             nowMs - activeState!!.lastSwitchSuccessAtMs < policy.minDwellMs
         val inCooldown = candidate.switchCooldownUntilMs > nowMs
+        if (policy.relativeTop8Enabled) {
+            val degraded = degradedMode(snapshot, nowMs, scopeKeys)
+            val candidateQuality = isQualityUsable(candidate, nowMs) ||
+                (degraded && isDegradedUsable(candidate, nowMs))
+            val confirmSample = candidate.validSamples
+                .lastOrNull { it.testKind == SampleKind.CONFIRM && it.validSample }
+            val confirmCacheFresh = hasUsableConfirmCache(snapshot, candidate, nowMs)
+            if (!confirmCacheFresh &&
+                (candidate.confirmSpeedMbps != null || candidate.confirmScore != null || candidate.confirmEligible)
+            ) {
+                clearConfirmCache(candidate)
+            }
+            val confirmLatency = confirmSample?.latencyMs
+            val maxConfirmLatency = if (degraded) policy.degradedMaxLatencyMs else policy.qualityMaxLatencyMs
+            val confirmLatencyOk = confirmSample != null && confirmLatency in 1L..maxConfirmLatency
+            val confirmValid = candidate.confirmSpeedMbps != null &&
+                candidate.confirmScore != null && confirmCacheFresh
+            val attempts = candidate.recentOutcomes.filter { it != AttemptOutcome.DEGRADED }
+            val lastTwoCommitted = attempts.size >= 2 &&
+                attempts.takeLast(2).all { it == AttemptOutcome.COMMITTED }
+            val switchQualityRule = candidate.successRateRecent >= policy.qualitySwitchMinSuccessRate ||
+                (lastTwoCommitted && candidate.lastStable && candidate.failStreak == 0 && confirmValid)
+            val confirmQualityOk = candidateQuality && confirmLatencyOk && switchQualityRule
+            val decision = switchPolicy.decideRelative(
+                currentHealthy = currentHealthy,
+                autoSelect = autoSelect,
+                manualLocked = manualLocked || (!autoSelect && snapshot.manualNodeKey != null),
+                inDwell = inDwell,
+                inCooldown = inCooldown,
+                confirmValid = confirmValid,
+                confirmSpeedMbps = candidate.confirmSpeedMbps,
+                confirmQualityOk = confirmQualityOk,
+                temporalStable = candidate.lastStable,
+                activeRefSpeedMbps = snapshot.activeRefSpeedMbps,
+                activeRefMeasuredAtMs = snapshot.activeRefMeasuredAtMs,
+                activeRefSource = snapshot.activeRefSource,
+                nowMs = nowMs,
+            )
+            candidate.lastDecisionCode = decision.decisionCode.name
+            if (enqueuePendingRelativeRecheck && !decision.accepted &&
+                decision.decisionCode == DecisionCode.REJECT_ACTIVE_REF_STALE
+            ) {
+                enqueuePendingRelativeRecheck(snapshot, candidate, "ACTIVE_REF_STALE", nowMs)
+            }
+            return decision
+        }
         val baseline = environmentBaselineMbps(snapshot, nowMs)
         return switchPolicy.decide(
             currentLastScore = lastScore,
@@ -727,6 +899,22 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             candidate.lastSwitchFailureAtMs = 0L
             candidate.switchFailureCount = 0
             candidate.switchCooldownUntilMs = 0L
+            candidate.retestAfterMs = 0L
+            candidate.retestReason = ""
+            candidate.recheckPriority = false
+            if (policy.relativeTop8Enabled) {
+                val speed = candidate.confirmSpeedMbps?.takeIf { it > 0.0 }
+                    ?: candidate.lastDecisionSpeedMbps.takeIf { it > 0.0 }
+                    ?: candidate.routineMedianSpeedMbps
+                if (speed > 0.0) {
+                    updateActiveRef(
+                        snapshot,
+                        speed,
+                        nowMs,
+                        if (candidate.confirmSpeedMbps != null) ActiveRefSource.CONFIRM else ActiveRefSource.ROUTINE,
+                    )
+                }
+            }
             snapshot.admittedKeys.remove(candidateKey)
             snapshot.screenedPending.remove(candidateKey)
             candidate.admittedInCycle = false
@@ -874,14 +1062,27 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
 
     // ---------- internal helpers ----------
 
+    fun shouldRequestConfirmNow(
+        snapshot: SchedulerSnapshot,
+        candidateKey: String,
+        nowMs: Long,
+        canAffordConfirm: Boolean = true,
+        currentHealthy: Boolean = true,
+        autoSelect: Boolean = true,
+        scopeKeys: Set<String>? = null,
+    ): ConfirmTriggerDecision? {
+        val candidate = snapshot.candidates[candidateKey] ?: return null
+        return confirmTrigger(snapshot, candidate, nowMs, canAffordConfirm, currentHealthy, autoSelect, scopeKeys)
+    }
+
     private fun confirmTrigger(
         snapshot: SchedulerSnapshot,
         candidate: NodeCandidateState,
-        slot: InFlightSlot,
         nowMs: Long,
         canAffordConfirm: Boolean,
         currentHealthy: Boolean,
         autoSelect: Boolean,
+        scopeKeys: Set<String>? = null,
     ): ConfirmTriggerDecision {
         val activeKey = snapshot.activeNodeKey
         val activeState = activeKey?.let { snapshot.candidates[it] }
@@ -905,9 +1106,32 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         }
         val lastSpeed = activeState?.lastDecisionSpeedMbps ?: 0.0
         val manualLocked = !autoSelect && snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
-        val sample = candidate.validSamples.lastOrNull { it.testKind == SampleKind.ROUTINE }
+        val sample = freshValidRoutineSample(candidate, nowMs)
+            ?: candidate.validSamples.lastOrNull { it.testKind == SampleKind.ROUTINE && it.validSample }
         val speed = sample?.speedMbps ?: 0.0
         val score = sample?.let { candidate.routineScore } ?: 0.0
+        if (policy.relativeTop8Enabled) {
+            val degraded = degradedMode(snapshot, nowMs, scopeKeys)
+            val trigger = switchPolicy.shouldRequestConfirmRelative(
+                routineSpeedMbps = speed,
+                routineQualityUsable = isQualityUsable(candidate, nowMs),
+                routineDegradedUsable = isDegradedUsable(candidate, nowMs),
+                degradedMode = degraded,
+                activeRefSpeedMbps = snapshot.activeRefSpeedMbps,
+                activeRefMeasuredAtMs = snapshot.activeRefMeasuredAtMs,
+                activeRefSource = snapshot.activeRefSource,
+                nowMs = nowMs,
+                currentHealthy = currentHealthy,
+                manualLocked = manualLocked || (!autoSelect && snapshot.manualNodeKey != null),
+                autoSelect = autoSelect,
+                canAffordConfirm = canAffordConfirm,
+                confirmAttempts = candidate.confirmAttempts,
+                confirmAttemptsFirstAtMs = candidate.confirmAttemptsFirstAtMs,
+            )
+            candidate.lastDecisionCode = trigger.decisionCode.name
+            candidate.lastConfirmDecisionAtMs = nowMs
+            return trigger
+        }
         val baseline = environmentBaselineMbps(snapshot, nowMs)
         return switchPolicy.shouldRequestConfirm(
             routineSpeedMbps = speed,
@@ -996,7 +1220,9 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             candidate.successRateRecent >= 0.80 &&
             sample.complete &&
             !sample.truncatedByServer
-        if (sample.testKind == SampleKind.ROUTINE && !score.eligible && !candidate.provisional) {
+        if (!policy.relativeTop8Enabled &&
+            sample.testKind == SampleKind.ROUTINE && !score.eligible && !candidate.provisional
+        ) {
             // A fresh but quality-ineligible routine sample invalidates any older confirmation.
             candidate.confirmSpeedMbps = null
             candidate.confirmScore = null
@@ -1005,9 +1231,9 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         // A successfully downloaded but slow sample is not evidence that the node itself is bad
         // when the whole profile/network baseline is below 2 Mbps. Only demote below the C line
         // when this profile has demonstrated a normal (>= 2 Mbps) baseline; connection failures
-        // are still handled by failStreak above. This prevents the low-baseline quarantine loop.
+        // are still handled by failStreak above. Relative Top 8 only demotes real failures.
         val normalBaseline = environmentBaselineMbps >= 2.0
-        val low = sample.speedMbps < 2.0 && normalBaseline
+        val low = !policy.relativeTop8Enabled && sample.speedMbps < 2.0 && normalBaseline
         val retryingQuarantine = candidate.quarantineUntilMs in 1L..nowMs
         if (low) {
             if (candidate.lowStreakSlots.addDistinct(slot.slotId)) candidate.lowStreak += 1
@@ -1023,6 +1249,160 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             candidate.quarantineCount = 0
         }
         candidate.lastStable = computeTemporalStable(candidate)
+        refreshCandidateQuality(candidate, nowMs)
+    }
+
+    // ---------- relative Top 8 helpers ----------
+
+    fun freshValidRoutineSample(candidate: NodeCandidateState, nowMs: Long): NodeSample? {
+        val minTs = nowMs - policy.nodeSampleTtlMs
+        return candidate.validSamples
+            .filter { it.testKind == SampleKind.ROUTINE && it.validSample && it.timestampMs >= minTs }
+            .maxByOrNull { it.timestampMs }
+    }
+
+    fun hasUsableConfirmCache(
+        snapshot: SchedulerSnapshot,
+        candidate: NodeCandidateState,
+        nowMs: Long,
+    ): Boolean {
+        val confirm = candidate.validSamples
+            .filter { it.testKind == SampleKind.CONFIRM && it.validSample }
+            .maxByOrNull { it.timestampMs }
+            ?: return false
+        if (nowMs - confirm.timestampMs > policy.nodeSampleTtlMs) return false
+        if (confirm.generation != snapshot.profileGeneration) return false
+        if (confirm.configVersion != snapshot.configVersion) return false
+        return true
+    }
+
+    fun clearConfirmCache(candidate: NodeCandidateState) {
+        candidate.confirmSpeedMbps = null
+        candidate.confirmScore = null
+        candidate.confirmEligible = false
+        candidate.validSamples.removeAll { it.testKind == SampleKind.CONFIRM }
+    }
+
+    fun pruneExpiredConfirmCache(snapshot: SchedulerSnapshot, nowMs: Long) {
+        for (c in snapshot.candidates.values) {
+            if (c.confirmSpeedMbps != null || c.confirmScore != null || c.confirmEligible ||
+                c.validSamples.any { it.testKind == SampleKind.CONFIRM }
+            ) {
+                if (!hasUsableConfirmCache(snapshot, c, nowMs)) {
+                    clearConfirmCache(c)
+                    if (c.retestReason == RetestReason.DWELL || c.retestReason == RetestReason.SWITCH_COOLDOWN) {
+                        c.retestReason = ""
+                        c.retestAfterMs = 0L
+                    }
+                }
+            }
+        }
+    }
+
+    fun successRule(candidate: NodeCandidateState): Boolean {
+        if (candidate.successRateRecent >= policy.qualityPoolMinSuccessRate) return true
+        val attempts = candidate.recentOutcomes.filter { it != AttemptOutcome.DEGRADED }
+        return attempts.lastOrNull() == AttemptOutcome.COMMITTED && candidate.failStreak == 0
+    }
+
+    private fun hasActiveQuarantineMarker(candidate: NodeCandidateState): Boolean =
+        candidate.quarantineUntilMs != 0L
+
+    fun isQualityUsable(candidate: NodeCandidateState, nowMs: Long): Boolean {
+        // Quarantine marker only clears after a successful retest; expiry alone is not admission.
+        if (hasActiveQuarantineMarker(candidate) || candidate.isQuarantined(nowMs)) return false
+        val latest = freshValidRoutineSample(candidate, nowMs) ?: return false
+        if (latest.latencyMs !in 1L..policy.qualityMaxLatencyMs) return false
+        return successRule(candidate)
+    }
+
+    fun isDegradedUsable(candidate: NodeCandidateState, nowMs: Long): Boolean {
+        if (hasActiveQuarantineMarker(candidate) || candidate.isQuarantined(nowMs)) return false
+        val latest = freshValidRoutineSample(candidate, nowMs) ?: return false
+        if (latest.latencyMs !in 1L..policy.degradedMaxLatencyMs) return false
+        return successRule(candidate)
+    }
+
+    fun degradedMode(snapshot: SchedulerSnapshot, nowMs: Long, scopeKeys: Set<String>? = null): Boolean {
+        var quality = 0
+        var degraded = 0
+        for (c in snapshot.candidates.values) {
+            if (scopeKeys != null && c.nodeKey !in scopeKeys) continue
+            if (hasActiveQuarantineMarker(c) || c.isQuarantined(nowMs)) continue
+            if (freshValidRoutineSample(c, nowMs) == null) continue
+            val q = isQualityUsable(c, nowMs)
+            val d = isDegradedUsable(c, nowMs)
+            if (q) quality++
+            if (d) degraded++
+        }
+        return quality == 0 && degraded > 0
+    }
+
+    fun refreshCandidateQuality(candidate: NodeCandidateState, nowMs: Long) {
+        val minTs = nowMs - policy.nodeSampleTtlMs
+        val routines = candidate.validSamples
+            .filter { it.testKind == SampleKind.ROUTINE && it.validSample && it.timestampMs >= minTs }
+            .takeLast(policy.maxValidSamples)
+        candidate.rankingSampleCount = routines.size
+        candidate.rankingSpeedMbps = if (routines.isEmpty()) 0.0 else medianDouble(routines.map { it.speedMbps })
+        candidate.qualityUsable = isQualityUsable(candidate, nowMs)
+        candidate.degradedUsable = isDegradedUsable(candidate, nowMs)
+    }
+
+    private fun markConfirmFailure(candidate: NodeCandidateState, nowMs: Long, reason: String) {
+        if (candidate.confirmAttemptsFirstAtMs <= 0L ||
+            nowMs - candidate.confirmAttemptsFirstAtMs >= policy.nodeSampleTtlMs
+        ) {
+            candidate.confirmAttemptsFirstAtMs = nowMs
+            candidate.confirmAttempts = 0
+        }
+        candidate.confirmAttempts += 1
+        candidate.confirmSpeedMbps = null
+        candidate.confirmScore = null
+        candidate.confirmEligible = false
+        candidate.retestAfterMs = nowMs + policy.confirmFailureCooldownMs
+        candidate.retestReason = RetestReason.CONFIRM_FAILED
+        candidate.lastDecisionCode = reason
+        candidate.lastConfirmDecisionAtMs = nowMs
+        candidate.validSamples.removeAll { it.testKind == SampleKind.CONFIRM }
+    }
+
+    fun updateActiveRef(
+        snapshot: SchedulerSnapshot,
+        speedMbps: Double,
+        measuredAtMs: Long,
+        source: ActiveRefSource,
+    ) {
+        if (speedMbps <= 0.0) return
+        snapshot.activeRefSpeedMbps = speedMbps
+        snapshot.activeRefMeasuredAtMs = measuredAtMs
+        snapshot.activeRefSource = source
+    }
+
+    fun enqueuePendingRelativeRecheck(
+        snapshot: SchedulerSnapshot,
+        candidate: NodeCandidateState,
+        reason: String,
+        nowMs: Long,
+    ) {
+        val sample = freshValidRoutineSample(candidate, nowMs)
+        val existing = snapshot.pendingRelativeRecheck.firstOrNull { it.nodeKey == candidate.nodeKey }
+        val keepWindow = existing != null && existing.expiresAtMs > nowMs
+        snapshot.pendingRelativeRecheck.removeAll { it.nodeKey == candidate.nodeKey }
+        snapshot.pendingRelativeRecheck.add(
+            PendingRelativeRecheck(
+                nodeKey = candidate.nodeKey,
+                routineSampleAtMs = sample?.timestampMs ?: 0L,
+                speedMbps = sample?.speedMbps ?: candidate.rankingSpeedMbps,
+                latencyMs = sample?.latencyMs ?: -1L,
+                reason = reason,
+                queuedAtMs = if (keepWindow) existing!!.queuedAtMs else nowMs,
+                expiresAtMs = if (keepWindow) existing!!.expiresAtMs else nowMs + policy.activeRefRecheckTtlMs,
+            ),
+        )
+        while (snapshot.pendingRelativeRecheck.size > MAX_PENDING_RELATIVE_RECHECK) {
+            snapshot.pendingRelativeRecheck.removeAt(0)
+        }
     }
 
     /**
@@ -1161,4 +1541,8 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
     }
 
     private fun stableHash(value: String): Int = value.hashCode() and Int.MAX_VALUE
+
+    companion object {
+        const val MAX_PENDING_RELATIVE_RECHECK = 16
+    }
 }

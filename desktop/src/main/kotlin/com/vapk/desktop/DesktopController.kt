@@ -1069,8 +1069,15 @@ object DesktopController {
                         hasUsablePool = hasPool,
                     )
                 }
-                val failed = result.action == "failed" || result.action == "no_subscription"
-                val message = result.message.ifBlank { if (result.switched) "已更新" else "未找到可用节点" }
+                val cancelled = result.action == "cancelled" || result.action == "profile_mismatch"
+                val failed = !cancelled && (result.action == "failed" || result.action == "no_subscription")
+                val message = result.message.ifBlank {
+                    when {
+                        cancelled -> "网络已切换，更新已取消"
+                        result.switched -> "已更新"
+                        else -> "未找到可用节点"
+                    }
+                }
                 val pool = DesktopStore.loadEffectivePool(subscriptionId)
                 val bestKey = DesktopStore.getManualNodeKey(subscriptionId)
                 val bestScore = bestKey?.let { key ->
@@ -1090,7 +1097,7 @@ object DesktopController {
                     bestLatencyMs = bestScore?.latencyMs ?: -1,
                     message = message,
                     error = if (failed) message else null,
-                    cancelled = result.action == "cancelled",
+                    cancelled = cancelled,
                 )
             } finally {
                 refreshQueued.set(false)

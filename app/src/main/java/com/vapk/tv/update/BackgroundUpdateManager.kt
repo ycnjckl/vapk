@@ -270,8 +270,15 @@ object BackgroundUpdateManager {
                         hasUsablePool = hasPool,
                     )
                 }
-                val failed = result.action == "failed" || result.action == "no_subscription"
-                val message = result.message.ifBlank { if (result.switched) "已更新" else "未找到可用节点" }
+                val cancelled = result.action == "cancelled" || result.action == "profile_mismatch"
+                val failed = !cancelled && (result.action == "failed" || result.action == "no_subscription")
+                val message = result.message.ifBlank {
+                    when {
+                        cancelled -> "网络已切换，更新已取消"
+                        result.switched -> "已更新"
+                        else -> "未找到可用节点"
+                    }
+                }
                 val pool = AppRepository.loadEffectivePool(subscriptionId)
                 val bestKey = AppRepository.getManualNodeKey(subscriptionId)
                 val outcome = RefreshOutcome(
@@ -288,7 +295,7 @@ object BackgroundUpdateManager {
                     bestLatencyMs = -1,
                     message = message,
                     error = if (failed) message else null,
-                    cancelled = result.action == "cancelled",
+                    cancelled = cancelled,
                 )
                 VapkRuntime.setUpdateState(false, if (failed) "更新失败: $message" else message)
                 onDone(outcome)

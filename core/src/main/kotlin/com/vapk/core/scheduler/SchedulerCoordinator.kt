@@ -555,6 +555,10 @@ public class SchedulerCoordinator(
         snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
         snapshot.lastFetchStartedAtMs = input.nowWallMs
         bestCand?.source = NodeSource.ACTIVE
+        if (store.currentProfileId() != input.profileId) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
+        }
         val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
         savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
         store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
@@ -708,6 +712,10 @@ public class SchedulerCoordinator(
             val fetchResult = fetchAndScreen(snapshot, sub, prefs, input)
             action = fetchResult.action
             message = fetchResult.message
+            if (store.currentProfileId() != input.profileId) {
+                stateStore.saveSchedulerSnapshot(snapshot)
+                return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
+            }
         }
 
         val canRunSlot = snapshot.state == SchedulerState.PROBING ||

@@ -33,6 +33,8 @@ data class SchedulerPolicy(
     val retestReserveDenominator: Int = AppDefaults.RETEST_RESERVE_DENOMINATOR,
     val minFetchIntervalMs: Long = AppDefaults.MIN_FETCH_INTERVAL_MS,
     val fetchBackoffInitialMs: Long = AppDefaults.FETCH_BACKOFF_INITIAL_MS,
+    val fetchBackoffSecondMs: Long = 300_000L,
+    val fetchBackoffThirdMs: Long = 900_000L,
     val fetchBackoffMaxMs: Long = AppDefaults.FETCH_BACKOFF_MAX_MS,
     val maxRetestAgeMs: Long = AppDefaults.MAX_RETEST_AGE_MS,
     val nodeSampleTtlMs: Long = AppDefaults.NODE_SAMPLE_TTL_MS,

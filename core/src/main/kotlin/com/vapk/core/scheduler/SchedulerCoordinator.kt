@@ -695,7 +695,10 @@ public class SchedulerCoordinator(
         var switched = false
         var message = ""
 
-        val fetchIntervalMs = prefs.refreshIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val fetchIntervalMs = maxOf(
+            prefs.refreshIntervalMinutes.coerceAtLeast(1) * 60_000L,
+            policy.minFetchIntervalMs,
+        )
         val fetchDue = input.manualRefresh ||
             (input.nowWallMs >= snapshot.fetchBackoffUntilMs &&
                 (snapshot.lastFetchStartedAtMs <= 0L || input.nowWallMs - snapshot.lastFetchStartedAtMs >= fetchIntervalMs))
@@ -857,7 +860,12 @@ public class SchedulerCoordinator(
             subscriptionServiceFactory().refresh(sub, 1)
         } catch (t: Throwable) {
             snapshot.fetchFailureCount += 1
-            val backoff = minOf(policy.fetchBackoffMaxMs, policy.fetchBackoffInitialMs * (1L shl minOf(snapshot.fetchFailureCount - 1, 5)))
+            val backoff = when (snapshot.fetchFailureCount) {
+                1 -> policy.fetchBackoffInitialMs
+                2 -> policy.fetchBackoffSecondMs
+                3 -> policy.fetchBackoffThirdMs
+                else -> policy.fetchBackoffMaxMs
+            }.coerceAtMost(policy.fetchBackoffMaxMs)
             snapshot.fetchBackoffUntilMs = input.nowWallMs + backoff
             emit(
                 "scheduler-events/1", "fetch_finished",
@@ -878,6 +886,20 @@ public class SchedulerCoordinator(
 
         val candidates = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
         if (candidates.isEmpty()) return SchedulerTickResult("fetch_only", message = "fetched ${result.pool.nodes.size} nodes")
+        if (sub.quotaLimited && !engine.canAfford(
+                snapshot,
+                quotaLimited = true,
+                dailyBudgetMb = sub.dailyTestBudgetMb,
+                reserveBytes = policy.screenReserveBytes,
+                nowWallMs = input.nowWallMs,
+                nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey,
+                bootId = input.bootId,
+            )
+        ) {
+            emit("scheduler-events/1", "screening_skipped", mapOf("reason" to "budget"))
+            return SchedulerTickResult("fetch_only", message = "预算不足，已跳过本轮延迟筛选")
+        }
         val latencies = LinkedHashMap<String, Long?>()
         val signal = CancellationSignal()
         activeSignal = signal

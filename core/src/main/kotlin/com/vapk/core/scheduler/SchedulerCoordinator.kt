@@ -997,6 +997,7 @@ public class SchedulerCoordinator(
         failedKey: String?,
         successKey: String,
         nowMs: Long,
+        failedKeys: List<String> = emptyList(),
     ): Boolean {
         if (!profileMatches(profileId) || !stateAlive(subscriptionId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
@@ -1004,7 +1005,18 @@ public class SchedulerCoordinator(
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, subscriptionId, profileId)
         }
-        if (snapshot.candidates[successKey] == null) return false
+        if (snapshot.candidates[successKey] == null) {
+            // Seed/legacy pools may contain a node that was never hydrated into this snapshot.
+            val node = store.loadProfilePool(subscriptionId, profileId)?.nodes
+                ?.firstOrNull { it.uniqueKey() == successKey }
+                ?: store.loadNodeCatalog(subscriptionId).nodes.firstOrNull { it.uniqueKey() == successKey }
+                ?: return false
+            snapshot.candidates[successKey] = NodeCandidateState(
+                node = node,
+                nodeKey = successKey,
+                source = NodeSource.HISTORICAL,
+            )
+        }
         val previous = failedKey ?: snapshot.activeNodeKey
         if (previous != null && previous != snapshot.activeNodeKey) {
             snapshot.activeNodeKey = previous
@@ -1012,6 +1024,22 @@ public class SchedulerCoordinator(
         snapshot.ownerSessionId = sessionId
         snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
         engine.recordFailoverResult(snapshot, successKey, true, nowMs)
+        // Quarantine every failed node from a multi-step fallback so buildPool cannot re-add an
+        // intermediate failure once the platform demotes it from the persisted pool.
+        val extraFailed = (failedKeys + listOfNotNull(previous))
+            .filter { it != successKey && it != previous }
+            .distinct()
+        for (key in extraFailed) {
+            val c = snapshot.candidates[key] ?: continue
+            if (!c.isQuarantined(nowMs)) {
+                c.quarantineUntilMs = max(c.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
+                c.quarantineCount += 1
+            }
+            c.retestAfterMs = nowMs
+            snapshot.admittedKeys.remove(key)
+            snapshot.screenedPending.remove(key)
+            c.admittedInCycle = false
+        }
         snapshot.state = SchedulerState.PROBING
         snapshot.holdReason = null
         enqueueBestChallenger(snapshot, nowMs)
@@ -1027,6 +1055,7 @@ public class SchedulerCoordinator(
                 "result" to "ACCEPTED",
                 "fromNodeId" to previous?.let { DiagnosticsPrivacy.stableShortHash(it) }.orEmpty(),
                 "toNodeId" to DiagnosticsPrivacy.stableShortHash(successKey),
+                "failedCount" to (extraFailed.size + 1),
             ),
         )
         return true

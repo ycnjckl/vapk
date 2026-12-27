@@ -349,6 +349,8 @@ class VapkVpnService : VpnService() {
         selectedName: String,
     ) {
         Thread(Runnable {
+            var updateStateRaised = false
+            try {
             var healthy = ActivePathChecker.check(3000)
             var effectiveKey = selectedKey
             var abortedForProfileChange = false
@@ -381,6 +383,7 @@ class VapkVpnService : VpnService() {
                         break
                     }
                     VapkRuntime.setUpdateState(true, "缓存节点不可用，快速回退中...")
+                    updateStateRaised = true
                     val switched = switchToNodeKey(next, profileId)
                     if (switched) {
                         Thread.sleep(300)
@@ -392,15 +395,36 @@ class VapkVpnService : VpnService() {
                             healthy = true
                             effectiveKey = next
                             recordAutoSelection(subscriptionId, next)
+                            // Keep the scheduler snapshot/quarantine/challenger state aligned with
+                            // the startup fallback, exactly like the periodic health path. Pass all
+                            // failed intermediate nodes so buildPool cannot re-add one of them.
+                            val recorded = BackgroundUpdateManager.recordHealthFailover(
+                                subscriptionId = subscriptionId,
+                                profileId = profileId,
+                                failedKey = selectedKey,
+                                successKey = next,
+                                failedKeys = failedKeys.toList(),
+                            )
+                            if (!recorded) {
+                                BackgroundUpdateManager.emitDiagnostic(
+                                    "health/1", "health_failover_record_failed",
+                                    mapOf(
+                                        "failedCount" to failedKeys.size,
+                                        "successNodeId" to com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(next),
+                                    ),
+                                )
+                            }
                             // Failed earlier nodes leave the pool so the healthy fallback becomes
                             // rank #1 in both the active state and "节点与评分".
                             AppRepository.demoteNodes(subscriptionId, profileId, failedKeys)
                             AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
                                 syncActivePool(subscriptionId, profileId, remaining)
                             }
-                            if (fallbackNode != null) {
-                                VapkRuntime.setUpdateState(false, "已快速回退到优选池第 1 名 ${fallbackNode.name}")
-                            }
+                            VapkRuntime.setUpdateState(
+                                false,
+                                if (fallbackNode != null) "已快速回退到优选池第 1 名 ${fallbackNode.name}" else "已快速回退到可用节点",
+                            )
+                            updateStateRaised = false
                         } else {
                             failedKeys.add(next)
                         }
@@ -432,6 +456,14 @@ class VapkVpnService : VpnService() {
             }
             // After the fast path is established (or failed), start background refresh/stability tests.
             BackgroundUpdateManager.onServiceConnected(subscriptionId)
+            } finally {
+                if (updateStateRaised) {
+                    VapkRuntime.setUpdateState(
+                        false,
+                        if (isConnected()) "空闲" else "缓存节点暂不可用，正在后台重新测试",
+                    )
+                }
+            }
         }, "vapk-startup-health").start()
     }
 
@@ -648,6 +680,7 @@ class VapkVpnService : VpnService() {
         }
         periodicScheduler = executor
         var healthFailures = 0
+        val recentHealthLatencies = java.util.ArrayDeque<Long>()
         executor.scheduleWithFixedDelay({
             try {
                 if (stopping || !isConnected()) return@scheduleWithFixedDelay
@@ -678,13 +711,14 @@ class VapkVpnService : VpnService() {
                 // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
                 if (VapkRuntime.state().updateRunning || BackgroundUpdateManager.isRefreshActive()) return@scheduleWithFixedDelay
                 val healthStarted = SystemClock.elapsedRealtime()
+                val activeKeyBefore = activeNodeKey
+                val activeNameBefore = VapkRuntime.state().activeNodeName
                 val healthy = ActivePathChecker.check(3000)
                 val healthDurationMs = (SystemClock.elapsedRealtime() - healthStarted).coerceAtLeast(0L)
+                if (healthy) healthFailures = 0 else healthFailures += 1
+                val failuresForEvent = healthFailures
                 var healthAction = "none"
-                if (healthy) {
-                    healthFailures = 0
-                } else {
-                    healthFailures += 1
+                if (!healthy) {
                     if (healthFailures < 2) {
                         // A single 3s timeout can be transient congestion; wait for the next
                         // periodic check before ordering a disruptive pool failover.
@@ -695,10 +729,8 @@ class VapkVpnService : VpnService() {
                         // waiting for the next full refresh.
                         val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
                         if (fallbackKey != null) {
-                            healthFailures = 0
                             healthAction = "failover_started"
                         } else {
-                            healthFailures = 0
                             healthAction = "refresh_requested"
                             BackgroundUpdateManager.refreshWithCooldown(
                                 applicationContext,
@@ -708,17 +740,36 @@ class VapkVpnService : VpnService() {
                         }
                     }
                 }
+                val sortedRecent = recentHealthLatencies.sorted()
+                val baselineMedianMs = when {
+                    sortedRecent.isEmpty() -> 0L
+                    sortedRecent.size % 2 == 1 -> sortedRecent[sortedRecent.size / 2]
+                    else -> (sortedRecent[sortedRecent.size / 2 - 1] + sortedRecent[sortedRecent.size / 2]) / 2L
+                }
                 BackgroundUpdateManager.emitDiagnostic(
                     "health/1", "active_health",
                     mapOf(
                         "healthy" to healthy,
                         "latencyMs" to healthDurationMs,
                         "timeoutMs" to 3000,
-                        "consecutiveFailures" to healthFailures,
+                        "consecutiveFailures" to failuresForEvent,
                         "action" to healthAction,
+                        "activeNodeId" to (activeKeyBefore?.let {
+                            com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(it)
+                        } ?: ""),
+                        "activeNodeName" to activeNameBefore,
+                        "errorClass" to if (healthy) "NONE" else "HEALTH_FAILED",
+                        "baselineMedianMs" to baselineMedianMs,
                         "duringProbeWindow" to false,
                     ),
                 )
+                recentHealthLatencies.addLast(healthDurationMs.coerceAtMost(3000L))
+                while (recentHealthLatencies.size > 20) recentHealthLatencies.removeFirst()
+                if (!healthy && failuresForEvent >= 2 &&
+                    (healthAction == "failover_started" || healthAction == "refresh_requested")
+                ) {
+                    healthFailures = 0
+                }
                 BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
             } catch (_: Throwable) {
             }
@@ -791,48 +842,68 @@ class VapkVpnService : VpnService() {
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
         val failedKeys = LinkedHashSet<String>()
         originalKey?.let { failedKeys.add(it) }
-        for (key in candidates) {
-            if (stopping || !isConnected()) return null
-            if (!profileMatches(profileId)) return null
-            // A refresh may have started between the periodic check and this failover attempt.
-            if (VapkRuntime.state().updateRunning) return null
-            if (activeTagsByKey[key] == null) continue
-            val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
-            VapkRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
-            if (!switchToNodeKey(key, profileId)) {
+        var updateFlagged = false
+        try {
+            for (key in candidates) {
+                if (stopping || !isConnected()) return null
                 if (!profileMatches(profileId)) return null
-                failedKeys.add(key)
-                continue
-            }
-            Thread.sleep(300)
-            if (!profileMatches(profileId)) return null
-            if (ActivePathChecker.check(3000)) {
-                if (!profileMatches(profileId)) return null
-                recordAutoSelection(subscriptionId, key)
-                // Remove failed nodes so the healthy fallback is now rank #1 of the persisted pool
-                // and the "节点与评分" first row matches the active node.
-                AppRepository.demoteNodes(subscriptionId, profileId, failedKeys)
-                BackgroundUpdateManager.recordHealthFailover(
-                    subscriptionId = subscriptionId,
-                    profileId = profileId,
-                    failedKey = originalKey,
-                    successKey = key,
-                )
-                AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
-                    syncActivePool(subscriptionId, profileId, remaining)
+                // A refresh may have started between the periodic check and this failover attempt.
+                if (VapkRuntime.state().updateRunning && !updateFlagged) return null
+                if (activeTagsByKey[key] == null) continue
+                val node = pool.nodes.firstOrNull { it.uniqueKey() == key } ?: continue
+                VapkRuntime.setUpdateState(true, "当前节点不可用，尝试备用节点 ${node.name}...")
+                updateFlagged = true
+                if (!switchToNodeKey(key, profileId)) {
+                    if (!profileMatches(profileId)) return null
+                    failedKeys.add(key)
+                    continue
                 }
-                VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
-                return key
+                Thread.sleep(300)
+                if (!profileMatches(profileId)) return null
+                if (ActivePathChecker.check(3000)) {
+                    if (!profileMatches(profileId)) return null
+                    recordAutoSelection(subscriptionId, key)
+                    // Remove failed nodes so the healthy fallback is now rank #1 of the persisted pool
+                    // and the "节点与评分" first row matches the active node.
+                    AppRepository.demoteNodes(subscriptionId, profileId, failedKeys)
+                    val recorded = BackgroundUpdateManager.recordHealthFailover(
+                        subscriptionId = subscriptionId,
+                        profileId = profileId,
+                        failedKey = originalKey,
+                        successKey = key,
+                        failedKeys = failedKeys.toList(),
+                    )
+                    if (!recorded) {
+                        BackgroundUpdateManager.emitDiagnostic(
+                            "health/1", "health_failover_record_failed",
+                            mapOf(
+                                "failedCount" to failedKeys.size,
+                                "successNodeId" to com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(key),
+                            ),
+                        )
+                    }
+                    AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
+                        syncActivePool(subscriptionId, profileId, remaining)
+                    }
+                    updateFlagged = false
+                    VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
+                    return key
+                }
+                failedKeys.add(key)
             }
-            failedKeys.add(key)
+            if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null &&
+                profileMatches(profileId)
+            ) {
+                switchToNodeKey(originalKey, profileId)
+            }
+            updateFlagged = false
+            VapkRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
+            return null
+        } finally {
+            if (updateFlagged) {
+                VapkRuntime.setUpdateState(false, "已取消备用节点切换")
+            }
         }
-        if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null &&
-            profileMatches(profileId)
-        ) {
-            switchToNodeKey(originalKey, profileId)
-        }
-        VapkRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
-        return null
     }
 
     private fun stopVpn() {

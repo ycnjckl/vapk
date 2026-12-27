@@ -486,17 +486,17 @@ object DesktopController {
         profileId: String,
         failedKey: String?,
         successKey: String,
-    ) {
-        runCatching {
-            schedulerCoordinator.recordHealthFailover(
-                subscriptionId = subscriptionId,
-                profileId = profileId,
-                failedKey = failedKey,
-                successKey = successKey,
-                nowMs = System.currentTimeMillis(),
-            )
-        }
-    }
+        failedKeys: List<String> = emptyList(),
+    ): Boolean = runCatching {
+        schedulerCoordinator.recordHealthFailover(
+            subscriptionId = subscriptionId,
+            profileId = profileId,
+            failedKey = failedKey,
+            successKey = successKey,
+            nowMs = System.currentTimeMillis(),
+            failedKeys = failedKeys,
+        )
+    }.getOrDefault(false)
 
     private fun refreshPreferences(): RefreshPreferences = DesktopStore.loadPrefs().let { prefs ->
         RefreshPreferences(
@@ -1381,16 +1381,18 @@ object DesktopController {
                     recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消", expectedGeneration)
                     return false
                 }
+                var recordOk = true
                 val committed = synchronized(lifecycleLock) {
                     if (!isLifecycleAlive(expectedGeneration)) {
                         false
                     } else {
                         DesktopStore.demoteNodes(subscriptionId, profileId, failedKeys)
-                        recordHealthFailover(
+                        recordOk = recordHealthFailover(
                             subscriptionId = subscriptionId,
                             profileId = profileId,
                             failedKey = originalKey,
                             successKey = key,
+                            failedKeys = failedKeys.toList(),
                         )
                         activePool = DesktopStore.loadProfilePool(subscriptionId, profileId) ?: pool
                         activePoolProfileId = profileId
@@ -1398,6 +1400,15 @@ object DesktopController {
                     }
                 }
                 if (!committed) return false
+                if (!recordOk) {
+                    emitDiagnostic(
+                        "health/1", "health_failover_record_failed",
+                        mapOf(
+                            "failedCount" to failedKeys.size,
+                            "successNodeId" to DiagnosticsPrivacy.stableShortHash(key),
+                        ),
+                    )
+                }
                 updateFlagged = false
                 DesktopRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
                 return true

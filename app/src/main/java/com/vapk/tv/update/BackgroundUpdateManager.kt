@@ -562,17 +562,17 @@ object BackgroundUpdateManager {
         profileId: String,
         failedKey: String?,
         successKey: String,
-    ) {
-        runCatching {
-            schedulerCoordinator.recordHealthFailover(
-                subscriptionId = subscriptionId,
-                profileId = profileId,
-                failedKey = failedKey,
-                successKey = successKey,
-                nowMs = System.currentTimeMillis(),
-            )
-        }
-    }
+        failedKeys: List<String> = emptyList(),
+    ): Boolean = runCatching {
+        schedulerCoordinator.recordHealthFailover(
+            subscriptionId = subscriptionId,
+            profileId = profileId,
+            failedKey = failedKey,
+            successKey = successKey,
+            nowMs = System.currentTimeMillis(),
+            failedKeys = failedKeys,
+        )
+    }.getOrDefault(false)
 
     fun recordManualSwitch(subscriptionId: String, nodeKey: String) {
         runCatching {

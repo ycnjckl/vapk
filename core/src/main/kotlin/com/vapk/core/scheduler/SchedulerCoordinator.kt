@@ -22,6 +22,11 @@ interface SchedulerStateStore {
     fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot?
     fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot)
     fun deleteSchedulerSnapshot(subscriptionId: String, profileId: String)
+
+    /** Deletion tombstone: late writes for a deleted subscription must never recreate data. */
+    fun isSubscriptionTombstoned(subscriptionId: String): Boolean = false
+    fun tombstoneSubscription(subscriptionId: String) {}
+    fun clearSubscriptionTombstone(subscriptionId: String) {}
 }
 
 /**
@@ -30,14 +35,18 @@ interface SchedulerStateStore {
  */
 class FileSchedulerStateStore(
     private val profilesDir: (subscriptionId: String) -> File,
+    private val tombstoneDir: (() -> File)? = null,
 ) : SchedulerStateStore {
     override fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot? {
+        if (isSubscriptionTombstoned(subscriptionId)) return null
         val file = snapshotFile(subscriptionId, profileId)
         if (!file.isFile) return null
         return runCatching { SchedulerSnapshotCodec.decode(file.readText()) }.getOrNull()
     }
 
     override fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot) {
+        // Tombstone check happens before mkdirs so a late writer cannot recreate a deleted dir.
+        if (isSubscriptionTombstoned(snapshot.subscriptionId)) return
         val file = snapshotFile(snapshot.subscriptionId, snapshot.profileId)
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, file.name + ".tmp")
@@ -67,6 +76,41 @@ class FileSchedulerStateStore(
         runCatching { snapshotFile(subscriptionId, profileId).delete() }
         runCatching { File(snapshotFile(subscriptionId, profileId).parentFile, "scheduler_$profileId.json.tmp").delete() }
     }
+
+    override fun isSubscriptionTombstoned(subscriptionId: String): Boolean {
+        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+        return File(dir, tombstoneName(subscriptionId)).isFile
+    }
+
+    override fun tombstoneSubscription(subscriptionId: String) {
+        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+        dir.mkdirs()
+        val file = File(dir, tombstoneName(subscriptionId))
+        val tmp = File(dir, file.name + ".tmp")
+        tmp.writeText("${subscriptionId}\n${System.currentTimeMillis()}\n")
+        runCatching {
+            java.nio.file.Files.move(
+                tmp.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        }.onFailure {
+            tmp.copyTo(file, overwrite = true)
+            tmp.delete()
+        }
+    }
+
+    override fun clearSubscriptionTombstone(subscriptionId: String) {
+        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+        runCatching { File(dir, tombstoneName(subscriptionId)).delete() }
+    }
+
+    private fun defaultTombstoneDir(subscriptionId: String): File {
+        val profileDir = profilesDir(subscriptionId)
+        return File(profileDir.parentFile ?: profileDir, "tombstones")
+    }
+
+    private fun tombstoneName(subscriptionId: String): String =
+        "deleted_${DiagnosticsPrivacy.stableShortHash(subscriptionId)}.tombstone"
 
     private fun snapshotFile(subscriptionId: String, profileId: String): File =
         File(profilesDir(subscriptionId), "scheduler_$profileId.json")
@@ -289,6 +333,10 @@ public class SchedulerCoordinator(
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
+        if (!stateAlive(input.subscriptionId)) {
+            stateStore.deleteSchedulerSnapshot(input.subscriptionId, input.profileId)
+            return SchedulerTickResult("subscription_deleted", message = "订阅已删除")
+        }
         snapshot.ownerSessionId = sessionId
         if (input.bootId.isNotEmpty()) snapshot.ownerBootId = input.bootId
         recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_refresh")
@@ -314,7 +362,7 @@ public class SchedulerCoordinator(
         successKey: String,
         nowMs: Long,
     ): Boolean {
-        if (!profileMatches(profileId)) return false
+        if (!profileMatches(profileId) || !stateAlive(subscriptionId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
             ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
@@ -358,7 +406,7 @@ public class SchedulerCoordinator(
         nodeKey: String,
         nowMs: Long,
     ): Boolean {
-        if (!profileMatches(profileId)) return false
+        if (!profileMatches(profileId) || !stateAlive(subscriptionId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
             ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
@@ -444,6 +492,7 @@ public class SchedulerCoordinator(
         } catch (t: Throwable) {
             return SchedulerTickResult("failed", message = "拉取订阅失败：${t.message ?: t.javaClass.simpleName}")
         }
+        if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
         val catalog = store.loadNodeCatalog(input.subscriptionId)
         val merged = NodeCatalog.merge(catalog, fetched.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)
@@ -604,6 +653,7 @@ public class SchedulerCoordinator(
         snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
         snapshot.lastFetchStartedAtMs = input.nowWallMs
         bestCand?.source = NodeSource.ACTIVE
+        if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
         if (!profileMatches(input.profileId)) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
@@ -811,6 +861,9 @@ public class SchedulerCoordinator(
                 message = result.message
             }
         }
+        if (!stateAlive(input.subscriptionId)) {
+            return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        }
         stateStore.saveSchedulerSnapshot(snapshot)
         return SchedulerTickResult(action, switched, message)
     }
@@ -873,7 +926,22 @@ public class SchedulerCoordinator(
         }
     }
 
-    private fun stateAlive(subscriptionId: String): Boolean = store.loadSubscription(subscriptionId) != null
+    private fun stateAlive(subscriptionId: String): Boolean =
+        store.loadSubscription(subscriptionId) != null && !stateStore.isSubscriptionTombstoned(subscriptionId)
+
+    private fun deletedResult(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String): SchedulerTickResult {
+        stateStore.deleteSchedulerSnapshot(subscriptionId, profileId)
+        emit(
+            "scheduler-events/1", "discarded_stale",
+            mapOf(
+                "reason" to "subscription_deleted",
+                "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(subscriptionId),
+                "profileId" to profileId,
+            ),
+        )
+        snapshot.inFlight = null
+        return SchedulerTickResult("subscription_deleted", message = "订阅已删除")
+    }
 
     private fun hydrateFromLegacySnapshot(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String) {
         val ownPool = store.loadProfilePool(subscriptionId, profileId)
@@ -958,6 +1026,7 @@ public class SchedulerCoordinator(
         }
         snapshot.fetchFailureCount = 0
         snapshot.fetchBackoffUntilMs = 0L
+        if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
         val catalog = store.loadNodeCatalog(input.subscriptionId)
         val merged = NodeCatalog.merge(catalog, result.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)
@@ -1118,6 +1187,9 @@ public class SchedulerCoordinator(
             if (activeSignal === signal) activeSignal = null
         }
         if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
+        if (!stateAlive(input.subscriptionId)) {
+            return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        }
 
         val autoSelect = store.loadAutoSelect()
         val decision = engine.decideSwitch(snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs)

@@ -344,6 +344,7 @@ class SubscriptionActivity : Activity() {
             .setMessage("确定删除 ${sub.name} 吗？")
             .setNegativeButton("取消", null)
             .setPositiveButton("删除") { _, _ ->
+                BackgroundUpdateManager.cancelScheduler("subscription_deleted")
                 AppRepository.deleteSubscription(sub.id)
                 BackgroundUpdateManager.clearProfileCooldowns(sub.id)
                 VapkRuntime.refreshSubscriptionInfo()

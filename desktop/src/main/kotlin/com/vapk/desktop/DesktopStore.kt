@@ -263,6 +263,7 @@ object DesktopStore {
 
     @Synchronized
     fun upsertSubscription(config: SubscriptionConfig) {
+        schedulerStateStore().clearSubscriptionTombstone(config.id)
         val list = loadSubscriptions().toMutableList()
         val idx = list.indexOfFirst { it.id == config.id }
         if (idx >= 0) list[idx] = config else list.add(config)
@@ -271,6 +272,7 @@ object DesktopStore {
 
     @Synchronized
     fun deleteSubscription(id: String) {
+        schedulerStateStore().tombstoneSubscription(id)
         val wasActive = getActiveSubscriptionId() == id
         saveSubscriptions(loadSubscriptions().filterNot { it.id == id })
         val st = loadProps(stateFile)
@@ -408,7 +410,7 @@ object DesktopStore {
 
     /** Shared atomic JSON store for incremental scheduler snapshots (per subscription/profile). */
     fun schedulerStateStore(): com.vapk.core.scheduler.SchedulerStateStore =
-        com.vapk.core.scheduler.FileSchedulerStateStore { profileDir(it) }
+        com.vapk.core.scheduler.FileSchedulerStateStore(profilesDir = { profileDir(it) })
     private fun profilePoolFile(subscriptionId: String, profileId: String): File =
         File(profileDir(subscriptionId), "pool_$profileId.bin")
     private fun profileScoresFile(subscriptionId: String, profileId: String): File =

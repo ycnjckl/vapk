@@ -138,16 +138,25 @@ class SchedulerCoordinatorTest {
 
     private class MemoryStateStore : SchedulerStateStore {
         val snapshots = HashMap<Pair<String, String>, SchedulerSnapshot>()
-        override fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot? =
-            snapshots[subscriptionId to profileId]
+        val tombstoned = HashSet<String>()
+
+        override fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot? {
+            if (subscriptionId in tombstoned) return null
+            return snapshots[subscriptionId to profileId]
+        }
 
         override fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot) {
+            if (snapshot.subscriptionId in tombstoned) return
             snapshots[snapshot.subscriptionId to snapshot.profileId] = snapshot
         }
 
         override fun deleteSchedulerSnapshot(subscriptionId: String, profileId: String) {
             snapshots.remove(subscriptionId to profileId)
         }
+
+        override fun isSubscriptionTombstoned(subscriptionId: String): Boolean = subscriptionId in tombstoned
+        override fun tombstoneSubscription(subscriptionId: String) { tombstoned.add(subscriptionId) }
+        override fun clearSubscriptionTombstone(subscriptionId: String) { tombstoned.remove(subscriptionId) }
     }
 
     private class FakeRuntime : RefreshRuntime {
@@ -350,6 +359,25 @@ class SchedulerCoordinatorTest {
         assertTrue(res.discarded)
         assertEquals(before, snapshot.candidates[nodeB.uniqueKey()]!!.failStreak)
         assertTrue(nodeB.uniqueKey() in snapshot.screenedPending)
+    }
+
+    @Test
+    fun tombstonedSubscriptionRejectsLateSnapshotWrites() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore().apply { tombstoneSubscription("s1") }
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val coord = coordinator(store, stateStore, runtime)
+
+        val tick = coord.tick(input(now, connected = true))
+        assertEquals("subscription_deleted", tick.action)
+        val manual = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+        assertEquals("subscription_deleted", manual.action)
+
+        val snap = SchedulerSnapshot.create("s1", "p", now)
+        stateStore.saveSchedulerSnapshot(snap)
+        assertTrue(stateStore.snapshots.isEmpty())
+        assertFalse(coord.recordManualSwitch("s1", "p", nodeA.uniqueKey(), now))
     }
 
     @Test

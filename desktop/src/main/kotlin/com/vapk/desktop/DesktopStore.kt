@@ -75,6 +75,17 @@ object DesktopStore {
 
     fun dataDir(): File = dataDir
 
+    /** Local-only salt for pseudonymous diagnostics HMAC ids; never exported or written to logs. */
+    @Synchronized
+    fun installSalt(): String {
+        val st = loadProps(stateFile)
+        st.getProperty("diagnosticsInstallSalt")?.takeIf { it.isNotBlank() }?.let { return it }
+        val salt = java.util.UUID.randomUUID().toString()
+        st.setProperty("diagnosticsInstallSalt", salt)
+        saveProps(stateFile, st)
+        return salt
+    }
+
     fun runtimeDir(): File {
         val override = System.getProperty("vapk.runtimeDir")?.takeIf { it.isNotBlank() }?.let(::File)
             ?: System.getenv("VAPK_DESKTOP_RUNTIME")?.takeIf { it.isNotBlank() }?.let(::File)

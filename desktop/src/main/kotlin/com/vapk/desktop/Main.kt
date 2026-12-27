@@ -371,7 +371,12 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
             val dir = File(DesktopStore.dataDir(), "diagnostics")
             val out = File(DesktopStore.dataDir(), "vapk-diagnostics-${System.currentTimeMillis()}.zip")
-            val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(dir, out)
+            val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(
+                diagnosticsDir = dir,
+                outFile = out,
+                platform = "windows",
+                appVersion = DesktopStore.APP_VERSION,
+            )
             JOptionPane.showMessageDialog(
                 this,
                 if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败",
@@ -386,12 +391,21 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         })
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("开始深度诊断（15分钟，仅当前节点）") {
-            JOptionPane.showMessageDialog(
+            val confirm = JOptionPane.showConfirmDialog(
                 this,
-                DesktopController.startDeepDiagnostics(),
-                "深度诊断",
-                JOptionPane.INFORMATION_MESSAGE,
+                "将在 15 分钟内每 2 分钟采样一次当前节点（约 256KB/次，预计最多约 2MB 流量），并自动停止。\n需要先开启“诊断日志”和“深度诊断抓取”。是否继续？",
+                "开始深度诊断",
+                JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.QUESTION_MESSAGE,
             )
+            if (confirm == JOptionPane.OK_OPTION) {
+                JOptionPane.showMessageDialog(
+                    this,
+                    DesktopController.startDeepDiagnostics(),
+                    "深度诊断",
+                    JOptionPane.INFORMATION_MESSAGE,
+                )
+            }
         })
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("停止深度诊断") {
@@ -522,6 +536,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             allowActiveCalibration = setAllowActiveCalibration.isSelected,
         )
         DesktopController.savePreferences(newPrefs)
+        if (!newPrefs.diagnosticsEnabled) DesktopController.stopDeepDiagnostics()
         settingsMessage.foreground = Ui.GREEN
         settingsMessage.text = "设置已保存"
         loadSettingsUi()

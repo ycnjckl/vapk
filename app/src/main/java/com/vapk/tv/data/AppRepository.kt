@@ -54,6 +54,7 @@ object AppRepository {
     private const val KEY_SUBS = "subscriptions"
     private const val KEY_ACTIVE_SUB = "active_subscription"
     private const val KEY_PREFS = "app_preferences"
+    private const val KEY_INSTALL_SALT = "diagnostics_install_salt"
     private const val KEY_POOL_PREFIX = "pool_"
     private const val KEY_SCORES_PREFIX = "scores_"
     private const val KEY_MANUAL_NODE_PREFIX = "manual_node_"
@@ -76,6 +77,15 @@ object AppRepository {
     }
 
     fun context(): Context = appContext
+
+    /** Local-only salt for pseudonymous diagnostics HMAC ids; never exported or written to logs. */
+    @Synchronized
+    fun installSalt(): String {
+        prefs.getString(KEY_INSTALL_SALT, null)?.takeIf { it.isNotBlank() }?.let { return it }
+        val salt = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_INSTALL_SALT, salt).apply()
+        return salt
+    }
 
     @Synchronized
     fun loadPreferences(): AppPreferences {

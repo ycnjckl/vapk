@@ -20,6 +20,7 @@ import com.vapk.core.refresh.RefreshRuntime
 import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.scheduler.DiagnosticsFileWriter
+import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.core.scheduler.DiagnosticsSink
 import com.vapk.core.scheduler.SchedulerCoordinator
 import com.vapk.core.scheduler.SchedulerTickInput
@@ -189,11 +190,26 @@ object BackgroundUpdateManager {
     private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-scheduler").apply { isDaemon = true }
     }
+    private fun appVersion(): String = runCatching {
+        val ctx = VapkRuntime.context()
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty()
+    }.getOrDefault("")
+
     private val diagnosticsWriter by lazy {
-        DiagnosticsFileWriter(File(VapkRuntime.context().filesDir, "diagnostics"))
+        DiagnosticsFileWriter(
+            dir = File(VapkRuntime.context().filesDir, "diagnostics"),
+            enabled = { AppRepository.loadPreferences().diagnosticsEnabled },
+            metaFields = mapOf(
+                "platform" to "android",
+                "appVersion" to appVersion(),
+                "deepWindowIncluded" to false,
+                "xrayIncluded" to false,
+            ),
+        )
     }
     private val diagnostics = DiagnosticsSink { schema, event, fields ->
         if (AppRepository.loadPreferences().diagnosticsEnabled) {
+            DiagnosticsPrivacy.configureInstallSalt(AppRepository.installSalt())
             diagnosticsWriter.emit(schema, event, fields)
         }
     }
@@ -207,6 +223,11 @@ object BackgroundUpdateManager {
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
             diagnostics = diagnostics,
             allowActiveCalibrationProvider = { AppRepository.loadPreferences().allowActiveCalibration },
+            diagnosticsEnabledProvider = { AppRepository.loadPreferences().diagnosticsEnabled },
+            deepDiagnosticsAllowedProvider = {
+                val prefs = AppRepository.loadPreferences()
+                prefs.diagnosticsEnabled && prefs.diagnosticsDeepEnabled
+            },
         )
     }
 
@@ -442,7 +463,14 @@ object BackgroundUpdateManager {
         val subId = state.subscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return "当前没有活动订阅"
         val nodeKey = state.activeNodeKey
         schedulerExecutor.execute {
-            runCatching { schedulerCoordinator.startDeepWindow(System.currentTimeMillis(), nodeKey) }
+            runCatching {
+                schedulerCoordinator.startDeepWindow(
+                    nowMs = System.currentTimeMillis(),
+                    nodeKey = nodeKey,
+                    nowElapsedMs = SystemClock.elapsedRealtime(),
+                    trigger = "manual",
+                )
+            }
         }
         schedulerTick(VapkRuntime.context(), subId)
         return "已开始 15 分钟深度诊断（每 2 分钟采样当前节点，自动停止）"

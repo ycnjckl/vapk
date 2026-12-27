@@ -123,7 +123,15 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(UiKit.actionButton(this, "导出诊断包（脱敏）") {
             val dir = java.io.File(filesDir, "diagnostics")
             val out = java.io.File(getExternalFilesDir(null) ?: filesDir, "vapk-diagnostics-${System.currentTimeMillis()}.zip")
-            val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(dir, out)
+            val appVersion = runCatching {
+                packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+            }.getOrDefault("")
+            val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(
+                diagnosticsDir = dir,
+                outFile = out,
+                platform = "android",
+                appVersion = appVersion,
+            )
             AlertDialog.Builder(this)
                 .setTitle("导出诊断包")
                 .setMessage(if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败")
@@ -135,11 +143,18 @@ class SettingsActivity : Activity() {
             Toast.makeText(this, "诊断数据已清除", Toast.LENGTH_SHORT).show()
         })
         advancedContainer.addView(UiKit.actionButton(this, "开始深度诊断（15分钟，仅当前节点）") {
-            Toast.makeText(
-                this,
-                com.vapk.tv.update.BackgroundUpdateManager.startDeepDiagnostics(),
-                Toast.LENGTH_LONG,
-            ).show()
+            AlertDialog.Builder(this)
+                .setTitle("开始深度诊断")
+                .setMessage("将在 15 分钟内每 2 分钟采样一次当前节点（约 256KB/次，预计最多约 2MB 流量），并自动停止。需要先开启“诊断日志”和“深度诊断抓取”。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开始") { _, _ ->
+                    Toast.makeText(
+                        this,
+                        com.vapk.tv.update.BackgroundUpdateManager.startDeepDiagnostics(),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                .show()
         })
         advancedContainer.addView(UiKit.actionButton(this, "停止深度诊断") {
             com.vapk.tv.update.BackgroundUpdateManager.stopDeepDiagnostics()
@@ -251,6 +266,9 @@ class SettingsActivity : Activity() {
             allowActiveCalibration = allowActiveCalibration.isChecked,
         )
         AppRepository.savePreferences(p)
+        if (!p.diagnosticsEnabled) {
+            com.vapk.tv.update.BackgroundUpdateManager.stopDeepDiagnostics()
+        }
     }
 
     private fun showXrayLogs() {

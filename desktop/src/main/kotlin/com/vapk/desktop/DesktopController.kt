@@ -20,6 +20,7 @@ import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.rules.GfwListParser
 import com.vapk.core.rules.RuleAssetUpdater
 import com.vapk.core.scheduler.DiagnosticsFileWriter
+import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.core.scheduler.DiagnosticsSink
 import com.vapk.core.scheduler.SchedulerCoordinator
 import com.vapk.core.scheduler.SchedulerTickInput
@@ -253,11 +254,22 @@ object DesktopController {
     private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-scheduler").apply { isDaemon = true }
     }
-    private val diagnosticsWriter by lazy {
-        DiagnosticsFileWriter(File(DesktopStore.dataDir(), "diagnostics"))
+    private val diagnosticsWriterLazy = lazy {
+        DiagnosticsFileWriter(
+            dir = File(DesktopStore.dataDir(), "diagnostics"),
+            enabled = { DesktopStore.loadPrefs().diagnosticsEnabled },
+            metaFields = mapOf(
+                "platform" to "windows",
+                "appVersion" to DesktopStore.APP_VERSION,
+                "deepWindowIncluded" to false,
+                "xrayIncluded" to false,
+            ),
+        )
     }
+    private val diagnosticsWriter: DiagnosticsFileWriter get() = diagnosticsWriterLazy.value
     private val diagnostics = DiagnosticsSink { schema, event, fields ->
         if (DesktopStore.loadPrefs().diagnosticsEnabled) {
+            DiagnosticsPrivacy.configureInstallSalt(DesktopStore.installSalt())
             diagnosticsWriter.emit(schema, event, fields)
         }
     }
@@ -271,6 +283,11 @@ object DesktopController {
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
             diagnostics = diagnostics,
             allowActiveCalibrationProvider = { DesktopStore.loadPrefs().allowActiveCalibration },
+            diagnosticsEnabledProvider = { DesktopStore.loadPrefs().diagnosticsEnabled },
+            deepDiagnosticsAllowedProvider = {
+                val prefs = DesktopStore.loadPrefs()
+                prefs.diagnosticsEnabled && prefs.diagnosticsDeepEnabled
+            },
         )
     }
 
@@ -334,7 +351,14 @@ object DesktopController {
         if (!state.running) return "请先连接 Vapk 后再开始深度诊断"
         val nodeKey = state.activeNodeKey ?: return "当前没有活动节点"
         schedulerExecutor.execute {
-            runCatching { schedulerCoordinator.startDeepWindow(System.currentTimeMillis(), nodeKey) }
+            runCatching {
+                schedulerCoordinator.startDeepWindow(
+                    nowMs = System.currentTimeMillis(),
+                    nodeKey = nodeKey,
+                    nowElapsedMs = System.nanoTime() / 1_000_000L,
+                    trigger = "manual",
+                )
+            }
         }
         val sub = DesktopStore.activeSubscription()
         if (sub != null) schedulerTick(sub.id)
@@ -423,6 +447,7 @@ object DesktopController {
         runCatching { if (DesktopRuntime.state().systemProxyEnabled) WindowsProxyManager.disable() }
         xrayProcess?.let { XrayProcess.stop(it) }
         xrayProcess = null
+        if (diagnosticsWriterLazy.isInitialized()) runCatching { diagnosticsWriter.close() }
         refreshExecutor.shutdownNow()
         controlExecutor.shutdownNow()
         retryScheduler.shutdownNow()

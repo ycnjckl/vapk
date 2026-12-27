@@ -88,7 +88,7 @@ class SharedProbeSession(
             emitDiagnostic(
                 node, -1L, -1, 0L, 0L, 0L, 0L, "节点未在测速池中", score.label, score.eligible, score.speedMbps,
             )
-            return ProbeResult(node, metrics, score)
+            return ProbeResult(node, metrics, score, status = -1, errorClass = ErrorClass.OTHER, complete = false)
         }
 
         val latencyMs = probeLatency(port, signal)
@@ -97,10 +97,12 @@ class SharedProbeSession(
         var totalMs = 0L
         var bodyMs = 0L
         var responseMs = 0L
+        var errorClass = ErrorClass.NONE
         var error: String? = null
         val metrics: NodeTestMetrics
         if (latencyMs < 0L) {
-            error = "latency timeout"
+            error = if (signal?.isCancelled == true) "cancelled" else "latency timeout"
+            errorClass = if (signal?.isCancelled == true) ErrorClass.CANCELLED else ErrorClass.TIMEOUT_LATENCY
             metrics = ProbeCalculator.fromTransferResult(-1L, 0L, false, 0L)
         } else {
             var speedOk = false
@@ -129,9 +131,11 @@ class SharedProbeSession(
                             responseDurationMs = res.responseDurationMs,
                         )
                         speedOk = true
+                        errorClass = ErrorClass.NONE
                         error = null
                         break
                     }
+                    errorClass = if (res.status !in 200..299) ErrorClass.PROXY_HTTP_STATUS else ErrorClass.TRUNCATED_BODY
                     error = "speed status=$status bytes=$bytesRead bodyMs=$bodyMs responseMs=$responseMs"
                 } catch (t: Throwable) {
                     status = -1
@@ -139,9 +143,14 @@ class SharedProbeSession(
                     totalMs = 0L
                     bodyMs = 0L
                     responseMs = 0L
+                    errorClass = when {
+                        t is ProbeCancelledException || signal?.isCancelled == true -> ErrorClass.CANCELLED
+                        t is SocketTimeoutException -> ErrorClass.TIMEOUT_TRANSFER
+                        else -> ErrorClass.CONNECTION_RESET
+                    }
                     error = "${t.javaClass.simpleName}: ${t.message ?: ""}"
                     // A real timeout usually repeats; don't double the wait. Cancellation stops immediately.
-                    if (t is SocketTimeoutException || t is ProbeCancelledException) break
+                    if (t is SocketTimeoutException || t is ProbeCancelledException || signal?.isCancelled == true) break
                 }
             }
             metrics = if (speedOk) {
@@ -155,7 +164,20 @@ class SharedProbeSession(
             node, latencyMs, status, bytesRead, totalMs, bodyMs, responseMs,
             error, score.label, score.eligible, score.speedMbps,
         )
-        return ProbeResult(node, metrics, score)
+        val complete = status in 200..299 && bytesRead > 0L && errorClass == ErrorClass.NONE
+        return ProbeResult(
+            node = node,
+            metrics = metrics,
+            score = score,
+            status = status,
+            bytesRead = bytesRead,
+            totalMs = totalMs,
+            bodyDurationMs = bodyMs,
+            responseDurationMs = responseMs,
+            errorClass = errorClass,
+            environment = SampleEnvironment.OK,
+            complete = complete,
+        )
     }
 
     /**

@@ -37,6 +37,8 @@ object SchedulerSnapshotCodec {
         out["screenedPending"] = s.screenedPending
         out["admittedKeys"] = s.admittedKeys
         out["lastFetchStartedAtMs"] = s.lastFetchStartedAtMs
+        out["fetchFailureCount"] = s.fetchFailureCount
+        out["fetchBackoffUntilMs"] = s.fetchBackoffUntilMs
         out["lastSlotStartedAtMs"] = s.lastSlotStartedAtMs
         out["nextSlotDueAtMs"] = s.nextSlotDueAtMs
         out["slotCounter"] = s.slotCounter
@@ -181,6 +183,8 @@ object SchedulerSnapshotCodec {
             screenedPending = strList(m["screenedPending"]).toMutableList(),
             admittedKeys = strList(m["admittedKeys"]).toMutableList(),
             lastFetchStartedAtMs = long(m, "lastFetchStartedAtMs") ?: 0L,
+            fetchFailureCount = int(m, "fetchFailureCount") ?: 0,
+            fetchBackoffUntilMs = long(m, "fetchBackoffUntilMs") ?: 0L,
             lastSlotStartedAtMs = long(m, "lastSlotStartedAtMs") ?: 0L,
             nextSlotDueAtMs = long(m, "nextSlotDueAtMs") ?: 0L,
             slotCounter = long(m, "slotCounter") ?: 0L,

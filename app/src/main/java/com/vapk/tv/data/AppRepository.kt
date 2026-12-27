@@ -248,6 +248,10 @@ object AppRepository {
 
     private fun profileDir(subscriptionId: String): File = File(profilesRoot(), subscriptionId)
 
+    /** Shared atomic JSON store for incremental scheduler snapshots (per subscription/profile). */
+    fun schedulerStateStore(): com.vapk.core.scheduler.SchedulerStateStore =
+        com.vapk.core.scheduler.FileSchedulerStateStore { profileDir(it) }
+
     private fun profilePoolFile(subscriptionId: String, profileId: String): File =
         File(profileDir(subscriptionId), "pool_$profileId.json")
 
@@ -332,6 +336,7 @@ object AppRepository {
     fun clearProfile(subscriptionId: String, profileId: String) {
         val id = normalizedProfileId(profileId)
         profilePoolFile(subscriptionId, id).delete()
+        File(profileDir(subscriptionId), "scheduler_$id.json").delete()
         prefs.edit()
             .remove(profileScoresKey(subscriptionId, id))
             .remove(profileLastUpdateKey(subscriptionId, id))
@@ -454,6 +459,7 @@ object AppRepository {
         val editor = prefs.edit()
         expired.forEach { pid ->
             File(dir, "pool_$pid.json").delete()
+            File(dir, "scheduler_$pid.json").delete()
             editor.remove(profileScoresKey(subscriptionId, pid))
             editor.remove(profileLastUpdateKey(subscriptionId, pid))
         }

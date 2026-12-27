@@ -263,6 +263,8 @@ data class SchedulerSnapshot(
     /** Logical subset of screenedPending admitted for the current round (newQueue). */
     var admittedKeys: MutableList<String> = ArrayList(),
     var lastFetchStartedAtMs: Long = 0L,
+    var fetchFailureCount: Int = 0,
+    var fetchBackoffUntilMs: Long = 0L,
     var lastSlotStartedAtMs: Long = 0L,
     var nextSlotDueAtMs: Long = 0L,
     var slotCounter: Long = 0L,

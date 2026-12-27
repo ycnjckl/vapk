@@ -396,6 +396,10 @@ object DesktopStore {
     private fun scoresFile(id: String) = File(dataDir, "scores_$id.bin")
     private fun profilesRoot(): File = File(dataDir, "profiles")
     private fun profileDir(subscriptionId: String): File = File(profilesRoot(), subscriptionId)
+
+    /** Shared atomic JSON store for incremental scheduler snapshots (per subscription/profile). */
+    fun schedulerStateStore(): com.vapk.core.scheduler.SchedulerStateStore =
+        com.vapk.core.scheduler.FileSchedulerStateStore { profileDir(it) }
     private fun profilePoolFile(subscriptionId: String, profileId: String): File =
         File(profileDir(subscriptionId), "pool_$profileId.bin")
     private fun profileScoresFile(subscriptionId: String, profileId: String): File =
@@ -625,6 +629,7 @@ object DesktopStore {
         val id = normalizedProfileId(profileId)
         profilePoolFile(subscriptionId, id).delete()
         profileScoresFile(subscriptionId, id).delete()
+        File(profileDir(subscriptionId), "scheduler_$id.json").delete()
         val st = loadProps(stateFile)
         st.remove(profileLastUpdateKey(subscriptionId, id))
         saveProps(stateFile, st)
@@ -726,6 +731,7 @@ object DesktopStore {
         expired.forEach { pid ->
             File(dir, "pool_$pid.bin").delete()
             File(dir, "scores_$pid.bin").delete()
+            File(dir, "scheduler_$pid.json").delete()
             st.remove(profileLastUpdateKey(subscriptionId, pid))
         }
         saveProps(stateFile, st)

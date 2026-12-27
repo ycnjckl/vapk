@@ -1,0 +1,507 @@
+package com.vapk.core.scheduler
+
+import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.NodeScoreRecord
+import com.vapk.core.probe.CancellationSignal
+import com.vapk.core.probe.ProbeResult
+import com.vapk.core.refresh.ProbeSessionFactory
+import com.vapk.core.refresh.RefreshPreferences
+import com.vapk.core.refresh.RefreshRuntime
+import com.vapk.core.refresh.RefreshStore
+import com.vapk.core.subscription.NodeCatalog
+import com.vapk.core.subscription.SubscriptionRefreshService
+import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** Platform file storage for per-(subscription, profile) scheduler snapshots. */
+interface SchedulerStateStore {
+    fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot?
+    fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot)
+    fun deleteSchedulerSnapshot(subscriptionId: String, profileId: String)
+}
+
+/**
+ * Simple atomic JSON file store shared by Android and Windows. Each profile has a single
+ * `scheduler_<profileId>.json` snapshot written via temp file + rename.
+ */
+class FileSchedulerStateStore(
+    private val profilesDir: (subscriptionId: String) -> File,
+) : SchedulerStateStore {
+    override fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot? {
+        val file = snapshotFile(subscriptionId, profileId)
+        if (!file.isFile) return null
+        return runCatching { SchedulerSnapshotCodec.decode(file.readText()) }.getOrNull()
+    }
+
+    override fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot) {
+        val file = snapshotFile(snapshot.subscriptionId, snapshot.profileId)
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(SchedulerSnapshotCodec.encode(snapshot))
+        try {
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                file.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Throwable) {
+            runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }.onFailure {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    override fun deleteSchedulerSnapshot(subscriptionId: String, profileId: String) {
+        runCatching { snapshotFile(subscriptionId, profileId).delete() }
+        runCatching { File(snapshotFile(subscriptionId, profileId).parentFile, "scheduler_$profileId.json.tmp").delete() }
+    }
+
+    private fun snapshotFile(subscriptionId: String, profileId: String): File =
+        File(profilesDir(subscriptionId), "scheduler_$profileId.json")
+}
+
+data class SchedulerTickInput(
+    val subscriptionId: String,
+    val profileId: String,
+    val connected: Boolean,
+    val isMetered: Boolean = false,
+    val isRoaming: Boolean = false,
+    val nowWallMs: Long,
+    val nowElapsedMs: Long,
+    val localDayKey: String,
+    val bootId: String = "",
+    val manualRefresh: Boolean = false,
+    val currentHealthy: Boolean = true,
+)
+
+data class SchedulerTickResult(
+    val action: String,
+    val switched: Boolean = false,
+    val message: String = "",
+)
+
+interface SchedulerProbeAdapter : ProbeSessionFactory
+
+/**
+ * Incremental scheduler coordinator shared by Android and Windows. It drives fetch, screening,
+ * single-flight ROUTINE/CONFIRM slots, switching and diagnostics; platform layers only provide
+ * timers, network state, storage and runtime switching.
+ */
+class SchedulerCoordinator(
+    private val store: RefreshStore,
+    private val stateStore: SchedulerStateStore,
+    private val runtime: RefreshRuntime,
+    private val probeFactory: ProbeSessionFactory,
+    private val preferencesProvider: () -> RefreshPreferences,
+    private val subscriptionServiceFactory: () -> SubscriptionRefreshService = {
+        SubscriptionRefreshService(com.vapk.core.subscription.HttpSubscriptionFetcher())
+    },
+    private val policy: SchedulerPolicy = SchedulerPolicy(),
+    private val engine: SchedulerEngine = SchedulerEngine(policy),
+    private val diagnostics: DiagnosticsSink? = null,
+    private val subscriptionService: String = "sub",
+) {
+    @Volatile
+    private var activeSignal: CancellationSignal? = null
+
+    fun cancelCurrent(reason: String) {
+        activeSignal?.cancel()
+        emit("scheduler-events/1", "slot_cancelled", mapOf("reason" to reason))
+    }
+
+    @Synchronized
+    fun tick(input: SchedulerTickInput): SchedulerTickResult {
+        val sub = store.loadSubscription(input.subscriptionId)
+            ?: return SchedulerTickResult("no_subscription", message = "subscription not found")
+        if (!stateAlive(input.subscriptionId)) {
+            stateStore.deleteSchedulerSnapshot(input.subscriptionId, input.profileId)
+            return SchedulerTickResult("subscription_deleted")
+        }
+        val snapshot = stateStore.loadSchedulerSnapshot(input.subscriptionId, input.profileId)
+            ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
+        if (!input.connected) {
+            engine.updateState(snapshot, SchedulerState.IDLE, null, input.nowWallMs)
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("idle_disconnected")
+        }
+        engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+        if (input.isRoaming) {
+            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.ROAMING_LIMIT, input.nowWallMs)
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("hold_roaming")
+        }
+        if (snapshot.state == SchedulerState.PAUSED && snapshot.holdReason != HoldReason.USER_PAUSED) {
+            snapshot.holdReason = null
+            snapshot.state = if (snapshot.activeNodeKey != null) SchedulerState.PROBING else SchedulerState.IDLE_NO_CANDIDATES
+        }
+        if (sub.quotaLimited && !engine.canAfford(
+                snapshot,
+                quotaLimited = true,
+                dailyBudgetMb = sub.dailyTestBudgetMb,
+                reserveBytes = 0L,
+                nowWallMs = input.nowWallMs,
+                nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey,
+                bootId = input.bootId,
+            )
+        ) {
+            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs)
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("hold_quota")
+        }
+
+        val prefs = preferencesProvider()
+        val profileOk = store.currentProfileId() == input.profileId
+        if (!profileOk) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("profile_mismatch")
+        }
+
+        var action = "idle"
+        var switched = false
+        var message = ""
+
+        val fetchIntervalMs = prefs.refreshIntervalMinutes.coerceAtLeast(1) * 60_000L
+        val fetchDue = input.manualRefresh ||
+            (input.nowWallMs >= snapshot.fetchBackoffUntilMs &&
+                (snapshot.lastFetchStartedAtMs <= 0L || input.nowWallMs - snapshot.lastFetchStartedAtMs >= fetchIntervalMs))
+        if (fetchDue) {
+            val fetchResult = fetchAndScreen(snapshot, sub, prefs, input)
+            action = fetchResult.action
+            message = fetchResult.message
+        }
+
+        val canRunSlot = snapshot.state == SchedulerState.PROBING ||
+            snapshot.state == SchedulerState.WARMUP ||
+            snapshot.state == SchedulerState.IDLE_NO_CANDIDATES ||
+            snapshot.state == SchedulerState.IDLE ||
+            snapshot.state == SchedulerState.SCREENING
+        if (canRunSlot && store.currentProfileId() == input.profileId) {
+            val jitter = ((input.nowWallMs / 1000L) % 31L - 15L) * 1000L
+            val plan = engine.planNextSlot(
+                snapshot = snapshot,
+                activeNodeKey = runtime.activeNodeKey() ?: snapshot.activeNodeKey,
+                nowMs = input.nowWallMs,
+                isConnected = true,
+                isMetered = input.isMetered,
+                isRoaming = false,
+                jitterMs = jitter,
+            )
+            if (plan != null) {
+                val result = executeSlot(snapshot, plan, sub, prefs, input, jitter)
+                if (result.switched) {
+                    action = "switched"
+                    switched = true
+                } else if (action == "idle") {
+                    action = result.action
+                }
+                message = result.message
+            }
+        }
+        stateStore.saveSchedulerSnapshot(snapshot)
+        return SchedulerTickResult(action, switched, message)
+    }
+
+    private fun stateAlive(subscriptionId: String): Boolean = store.loadSubscription(subscriptionId) != null
+
+    private fun fetchAndScreen(
+        snapshot: SchedulerSnapshot,
+        sub: com.vapk.core.model.SubscriptionConfig,
+        prefs: RefreshPreferences,
+        input: SchedulerTickInput,
+    ): SchedulerTickResult {
+        snapshot.lastFetchStartedAtMs = input.nowWallMs
+        emit("scheduler-events/1", "fetch_started", mapOf("subscriptionId" to input.subscriptionId, "profileId" to input.profileId))
+        val result = try {
+            subscriptionServiceFactory().refresh(sub, 1)
+        } catch (t: Throwable) {
+            snapshot.fetchFailureCount += 1
+            val backoff = minOf(policy.fetchBackoffMaxMs, policy.fetchBackoffInitialMs * (1L shl minOf(snapshot.fetchFailureCount - 1, 5)))
+            snapshot.fetchBackoffUntilMs = input.nowWallMs + backoff
+            emit(
+                "scheduler-events/1", "fetch_finished",
+                mapOf("error" to (t.javaClass.simpleName), "failureCount" to snapshot.fetchFailureCount, "backoffMs" to backoff),
+            )
+            return SchedulerTickResult("fetch_failed", message = "fetch failed: ${t.javaClass.simpleName}")
+        }
+        snapshot.fetchFailureCount = 0
+        snapshot.fetchBackoffUntilMs = 0L
+        val catalog = store.loadNodeCatalog(input.subscriptionId)
+        val merged = NodeCatalog.merge(catalog, result.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
+        store.saveNodeCatalog(input.subscriptionId, merged)
+        store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
+        emit(
+            "scheduler-events/1", "fetch_finished",
+            mapOf("nodeCount" to result.pool.nodes.size, "catalogCount" to merged.nodes.size),
+        )
+
+        val candidates = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
+        if (candidates.isEmpty()) return SchedulerTickResult("fetch_only", message = "fetched ${result.pool.nodes.size} nodes")
+        val latencies = LinkedHashMap<String, Long?>()
+        val signal = CancellationSignal()
+        activeSignal = signal
+        val session = try {
+            probeFactory.open(candidates, prefs)
+        } catch (t: Throwable) {
+            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
+            return SchedulerTickResult("screen_core_failed", message = "screen core failed: ${t.javaClass.simpleName}")
+        }
+        try {
+            val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
+                Thread(r, "vapk-screen").apply { isDaemon = true }
+            }
+            try {
+                val futures = candidates.map { node ->
+                    pool.submit(Callable {
+                        val ms = runCatching { session.probeLatency(node, signal) }.getOrNull()
+                        node.uniqueKey() to ms
+                    })
+                }
+                val deadline = System.nanoTime() + policy.screenWallDeadlineMs * 1_000_000L
+                for (f in futures) {
+                    val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                    val pair = runCatching { f.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull()
+                    if (pair != null) latencies[pair.first] = pair.second
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        } catch (t: Throwable) {
+            emit("scheduler-events/1", "screen_failed", mapOf("error" to t.javaClass.simpleName))
+        } finally {
+            runCatching { session.close() }
+            if (activeSignal === signal) activeSignal = null
+        }
+        val apply = engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
+        for (key in candidates.map { it.uniqueKey() }) {
+            engine.chargeBudget(snapshot, 0L, wasRequestSent = latencies.containsKey(key), nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs, localDayKey = input.localDayKey, bootId = input.bootId)
+        }
+        snapshot.state = SchedulerState.PROBING
+        emit(
+            "scheduler-events/1", "queue_admitted",
+            mapOf("candidateCount" to candidates.size, "qualified" to apply.keptKeys.size, "admitted" to apply.admittedKeys.size, "timedOut" to apply.timedOutKeys.size),
+        )
+        return SchedulerTickResult("screened", message = "screened ${apply.admittedKeys.size}/${candidates.size}")
+    }
+
+    private fun executeSlot(
+        snapshot: SchedulerSnapshot,
+        plan: SlotPlan,
+        sub: com.vapk.core.model.SubscriptionConfig,
+        prefs: RefreshPreferences,
+        input: SchedulerTickInput,
+        jitter: Long,
+    ): SchedulerTickResult {
+        val candidate = snapshot.candidates[plan.nodeKey]
+            ?: run {
+                engine.completeSlot(snapshot, input.nowWallMs, jitter)
+                return SchedulerTickResult("slot_missing_node")
+            }
+        val reserve = policy.latencyReserveBytes + policy.routineReserveBytes
+        if (!engine.canAfford(snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, reserve, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)) {
+            engine.completeSlot(snapshot, input.nowWallMs, jitter)
+            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs)
+            return SchedulerTickResult("slot_deferred_budget")
+        }
+        emit(
+            "scheduler-events/1", "slot_scheduled",
+            mapOf("slotId" to plan.slotId, "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey), "nodeName" to plan.nodeName, "role" to plan.role.name, "jitterMs" to jitter),
+        )
+        val signal = CancellationSignal()
+        activeSignal = signal
+        val session = try {
+            probeFactory.open(listOf(candidate.node), prefs)
+        } catch (t: Throwable) {
+            engine.completeSlot(snapshot, input.nowWallMs, jitter)
+            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "slot", "error" to t.javaClass.simpleName))
+            if (activeSignal === signal) activeSignal = null
+            return SchedulerTickResult("probe_core_failed", message = "probe core failed: ${t.javaClass.simpleName}")
+        }
+        var switched = false
+        try {
+            val routine = session.probeRoutine(candidate.node, signal)
+            val routineSample = toSample(snapshot, plan, routine, SampleKind.ROUTINE, policy.routineSampleBytes, candidate, input.nowWallMs)
+            engine.chargeBudget(snapshot, routine.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            val canConfirm = engine.canAfford(snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, policy.confirmReserveBytes, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            val routineResult = engine.recordSample(
+                snapshot,
+                routineSample,
+                input.nowWallMs,
+                input.nowElapsedMs,
+                jitter,
+                canAffordConfirm = canConfirm,
+                currentHealthy = input.currentHealthy,
+                autoSelect = store.loadAutoSelect(),
+            )
+            emit(
+                "probe-samples/1", "probe_sample",
+                mapOf(
+                    "slotId" to plan.slotId, "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                    "nodeName" to plan.nodeName, "testKind" to "ROUTINE",
+                    "speedMbps" to routine.score.speedMbps, "latencyMs" to routineSample.latencyMs,
+                    "bytesRead" to routineSample.bytesRead, "status" to routineSample.status,
+                    "environment" to routineSample.environment.name, "outcome" to routineSample.outcome.name,
+                ),
+            )
+            if (routineResult.awaitingConfirm) {
+                val confirm = session.probeConfirm(candidate.node, signal)
+                val confirmSample = toSample(snapshot, plan, confirm, SampleKind.CONFIRM, prefs.speedTestBytes.toLong(), candidate, input.nowWallMs)
+                engine.chargeBudget(snapshot, confirm.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+                engine.recordSample(
+                    snapshot,
+                    confirmSample,
+                    input.nowWallMs,
+                    input.nowElapsedMs,
+                    jitter,
+                    canAffordConfirm = false,
+                    currentHealthy = input.currentHealthy,
+                    autoSelect = store.loadAutoSelect(),
+                )
+                emit(
+                    "probe-samples/1", "probe_sample",
+                    mapOf(
+                        "slotId" to plan.slotId, "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                        "nodeName" to plan.nodeName, "testKind" to "CONFIRM",
+                        "speedMbps" to confirm.score.speedMbps, "latencyMs" to confirmSample.latencyMs,
+                        "bytesRead" to confirmSample.bytesRead, "status" to confirmSample.status,
+                    ),
+                )
+            }
+        } finally {
+            runCatching { session.close() }
+            if (activeSignal === signal) activeSignal = null
+        }
+        if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
+
+        val autoSelect = store.loadAutoSelect()
+        val decision = engine.decideSwitch(snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs)
+        emit(
+            "decisions/1", "switch_decision",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey), "nodeName" to plan.nodeName,
+                "decision" to if (decision.accepted) "ACCEPTED" else "REJECTED",
+                "decisionCode" to decision.decisionCode.name, "reason" to decision.reason,
+                "currentEffectiveScore" to decision.currentEffectiveScore,
+            ),
+        )
+        if (decision.accepted) {
+            val pool = buildPool(snapshot, input.subscriptionId, input.profileId)
+            val ok = runCatching { runtime.switchToNode(input.subscriptionId, input.profileId, pool, plan.nodeKey) }.getOrDefault(false)
+            engine.recordSwitchResult(snapshot, plan.nodeKey, ok, input.nowWallMs, reason = "auto")
+            if (ok) {
+                savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+                runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+                switched = true
+            } else {
+                emit("decisions/1", "switch_result", mapOf("result" to "FAILED", "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey)))
+            }
+        }
+        return SchedulerTickResult(if (switched) "switched" else "slot_done", switched)
+    }
+
+    private fun toSample(
+        snapshot: SchedulerSnapshot,
+        plan: SlotPlan,
+        result: ProbeResult,
+        kind: SampleKind,
+        sampleBytes: Long,
+        candidate: NodeCandidateState,
+        nowWallMs: Long,
+    ): NodeSample {
+        val ok = result.complete
+        val speed = if (ok) result.score.speedMbps else 0.0
+        val bytes = if (ok) result.bytesRead else 0L
+        val duration = result.metrics.downloadDurationMs
+        val latency = result.metrics.latencyMs.takeIf { it > 0L } ?: -1L
+        return NodeSample(
+            sampleId = "${plan.slotId}-${kind.name.lowercase()}",
+            slotId = plan.slotId,
+            subscriptionId = snapshot.subscriptionId,
+            profileId = snapshot.profileId,
+            nodeKey = candidate.nodeKey,
+            generation = snapshot.profileGeneration,
+            slotToken = plan.token,
+            configVersion = snapshot.configVersion,
+            testKind = kind,
+            sampleBytes = sampleBytes,
+            latencyMs = latency,
+            status = result.status,
+            bytesRead = bytes,
+            speedMbps = speed,
+            downloadDurationMs = duration,
+            bodyDurationMs = result.bodyDurationMs,
+            responseDurationMs = result.responseDurationMs,
+            totalMs = result.totalMs,
+            environment = result.environment,
+            outcome = SampleOutcome.COMMITTED,
+            errorClass = result.errorClass,
+            timestampMs = nowWallMs,
+            complete = ok,
+            expectedBytes = sampleBytes,
+        )
+    }
+
+    private fun buildPool(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String): CandidatePool {
+        val existing = store.loadProfilePool(subscriptionId, profileId)
+        val catalog = store.loadNodeCatalog(subscriptionId)
+        val activeKey = snapshot.activeNodeKey
+        val ranked = snapshot.candidates.values
+            .filter { it.node.port > 0 && it.node.server.isNotBlank() }
+            .sortedWith(
+                compareByDescending<NodeCandidateState> { it.nodeKey == activeKey }
+                    .thenByDescending { it.lastEligible }
+                    .thenByDescending { it.lastDecisionScore }
+                    .thenByDescending { it.routineMedianSpeedMbps }
+                    .thenBy { it.lastDecisionAtMs }
+            )
+            .take(policy.poolMax)
+            .map { it.node }
+        val groups = existing?.groups?.takeIf { it.isNotEmpty() } ?: catalog.groups
+        val rules = existing?.rules?.takeIf { it.isNotEmpty() } ?: catalog.rules
+        return CandidatePool(nodes = ranked, groups = groups, rules = rules)
+    }
+
+    private fun savePoolAndScores(snapshot: SchedulerSnapshot, pool: CandidatePool, subscriptionId: String, profileId: String) {
+        store.saveProfilePool(subscriptionId, profileId, pool)
+        val scores = snapshot.candidates.values.mapNotNull { c ->
+            if (c.nodeKey !in pool.nodes.map { it.uniqueKey() }) return@mapNotNull null
+            NodeScoreRecord(
+                nodeKey = c.nodeKey,
+                nodeName = c.node.name,
+                speedMbps = c.lastDecisionSpeedMbps,
+                latencyMs = c.routineMedianLatencyMs.coerceAtLeast(-1L),
+                successRate = c.successRateRecent,
+                score = c.lastDecisionScore,
+                label = c.lastLabel,
+                speedGrade = c.lastLabel.firstOrNull()?.toString().orEmpty(),
+                latencyGrade = c.lastLabel.getOrNull(1)?.toString().orEmpty(),
+                eligible = c.lastEligible,
+                reason = if (c.quarantineUntilMs > 0L) "quarantined" else "ok",
+                timestamp = c.lastDecisionAtMs,
+                stable = c.lastStable,
+            )
+        }
+        store.saveProfileScores(subscriptionId, profileId, scores)
+    }
+
+    private fun emit(schema: String, event: String, fields: Map<String, Any?>) {
+        val sink = diagnostics ?: return
+        runCatching {
+            sink.emit(
+                schema,
+                event,
+                fields + mapOf("source" to "scheduler"),
+            )
+        }
+    }
+}

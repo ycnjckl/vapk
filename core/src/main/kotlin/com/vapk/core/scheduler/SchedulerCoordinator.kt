@@ -1103,12 +1103,15 @@ public class SchedulerCoordinator(
         input: SchedulerTickInput,
     ): SchedulerTickResult {
         snapshot.lastFetchStartedAtMs = input.nowWallMs
+        snapshot.fetchGeneration += 1L
+        val fetchGeneration = snapshot.fetchGeneration
         val fetchStartedNs = System.nanoTime()
         emit(
             "scheduler-events/1", "fetch_started",
             mapOf(
                 "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
                 "profileId" to input.profileId,
+                "fetchGeneration" to fetchGeneration,
                 "minIntervalMs" to maxOf(preferencesProvider().refreshIntervalMinutes * 60_000L, policy.minFetchIntervalMs),
             ),
         )
@@ -1130,6 +1133,7 @@ public class SchedulerCoordinator(
                     "errorClass" to t.javaClass.simpleName,
                     "failureCount" to snapshot.fetchFailureCount,
                     "backoffMs" to backoff,
+                    "fetchGeneration" to fetchGeneration,
                     "durationMs" to ((System.nanoTime() - fetchStartedNs) / 1_000_000L),
                 ),
             )
@@ -1148,6 +1152,7 @@ public class SchedulerCoordinator(
                 "nodeCount" to result.pool.nodes.size,
                 "catalogCount" to merged.nodes.size,
                 "attempts" to result.attempts,
+                "fetchGeneration" to fetchGeneration,
                 "newCount" to result.pool.nodes.count { node -> catalog.nodes.none { it.uniqueKey() == node.uniqueKey() } },
                 "durationMs" to ((System.nanoTime() - fetchStartedNs) / 1_000_000L),
             ),

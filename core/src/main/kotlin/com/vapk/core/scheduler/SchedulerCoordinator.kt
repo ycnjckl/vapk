@@ -617,20 +617,30 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
-        snapshot.screenedPending.clear()
-        snapshot.admittedKeys.clear()
-        for (node in freshNodes) {
+        // Full refresh scans the newly fetched subscription nodes AND the existing optimized pool
+        // (including quarantined pool members so a good node can recover) plus current/manual/last-good
+        // anchors. Existing candidates are never discarded and pending rolling queues are preserved.
+        val existingPool = store.loadProfilePool(input.subscriptionId, input.profileId)
+        val scanMap = LinkedHashMap<String, com.vapk.core.model.ProxyNode>()
+        freshNodes.forEach { scanMap[it.uniqueKey()] = it }
+        existingPool?.nodes?.forEach { scanMap.putIfAbsent(it.uniqueKey(), it) }
+        for (anchorKey in listOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey)) {
+            snapshot.candidates[anchorKey]?.node?.let { scanMap.putIfAbsent(anchorKey, it) }
+        }
+        val scanNodes = scanMap.values.toList()
+        val freshKeySet = freshNodes.map { it.uniqueKey() }.toSet()
+        for (node in scanNodes) {
             val key = node.uniqueKey()
             if (snapshot.candidates[key] == null) {
                 snapshot.candidates[key] = NodeCandidateState(
                     node = node,
                     nodeKey = key,
-                    source = NodeSource.FRESH,
+                    source = if (key in freshKeySet) NodeSource.FRESH else NodeSource.HISTORICAL,
                 )
             }
         }
         val waveSize = prefs.testConcurrency.coerceIn(1, 3)
-        val nodesByKey = freshNodes.associateBy { it.uniqueKey() }
+        val nodesByKey = scanNodes.associateBy { it.uniqueKey() }
         var testedCount = 0
         var usableCount = 0
         val testedKeys = ArrayList<String>()
@@ -639,14 +649,16 @@ public class SchedulerCoordinator(
         emit(
             "scheduler-events/1", "full_refresh_started",
             mapOf(
-                "nodeCount" to freshNodes.size,
+                "nodeCount" to scanNodes.size,
+                "freshCount" to freshNodes.size,
+                "existingPoolCount" to (existingPool?.nodes?.size ?: 0),
                 "concurrency" to waveSize,
                 "fetchGeneration" to fetchGeneration,
                 "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
             ),
         )
-        runCatching { runtime.setUpdateState(true, "正在全量刷新 0/${freshNodes.size}...") }
-        for (chunk in freshNodes.chunked(waveSize)) {
+        runCatching { runtime.setUpdateState(true, "正在全量刷新 0/${scanNodes.size}...") }
+        for (chunk in scanNodes.chunked(waveSize)) {
             if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
             if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
                 return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
@@ -722,7 +734,7 @@ public class SchedulerCoordinator(
                     mapOf(
                         "status" to "cancelled",
                         "tested" to testedCount,
-                        "total" to freshNodes.size,
+                        "total" to scanNodes.size,
                         "usable" to usableCount,
                     ),
                 )
@@ -771,10 +783,10 @@ public class SchedulerCoordinator(
                     },
                 )
             }
-            runCatching { runtime.setUpdateState(true, "正在全量刷新 $testedCount/${freshNodes.size}...") }
+            runCatching { runtime.setUpdateState(true, "正在全量刷新 $testedCount/${scanNodes.size}...") }
             emit(
                 "scheduler-events/1", "full_refresh_progress",
-                mapOf("tested" to testedCount, "total" to freshNodes.size, "usable" to usableCount),
+                mapOf("tested" to testedCount, "total" to scanNodes.size, "usable" to usableCount),
             )
         }
         if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
@@ -801,8 +813,6 @@ public class SchedulerCoordinator(
                 ?: best?.nodeKey
         }
         snapshot.inFlight = null
-        snapshot.screenedPending.clear()
-        snapshot.admittedKeys.clear()
         snapshot.lastUpdatedAtMs = input.nowWallMs
         val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L)
         if (chosenKey == null) {
@@ -813,7 +823,7 @@ public class SchedulerCoordinator(
             emit(
                 "scheduler-events/1", "full_refresh_finished",
                 mapOf(
-                    "status" to "failed", "tested" to testedCount, "total" to freshNodes.size,
+                    "status" to "failed", "tested" to testedCount, "total" to scanNodes.size,
                     "usable" to usableCount, "durationMs" to elapsedMs,
                     "budgetStopped" to budgetStopped, "coreFailures" to coreFailures,
                     "fullRefresh" to true,
@@ -832,7 +842,7 @@ public class SchedulerCoordinator(
         snapshot.holdReason = null
         snapshot.warmupSlotsRemaining = 0
         snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
-        var pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
+        var pool = buildFullRefreshPool(snapshot, input.subscriptionId, input.profileId, existingPool, input.nowWallMs)
         var switched = false
         if (pool.nodes.isNotEmpty()) {
             savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
@@ -851,7 +861,7 @@ public class SchedulerCoordinator(
                         snapshot.lastGoodNodeKey = current
                         store.setAutoSelectedNodeKey(input.subscriptionId, current)
                         store.setLastGoodNodeKey(input.subscriptionId, current)
-                        pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
+                        pool = buildFullRefreshPool(snapshot, input.subscriptionId, input.profileId, existingPool, input.nowWallMs)
                         if (pool.nodes.isNotEmpty()) {
                             savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
                             runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
@@ -870,7 +880,7 @@ public class SchedulerCoordinator(
             mapOf(
                 "status" to if (budgetStopped) "partial" else "done",
                 "tested" to testedCount,
-                "total" to freshNodes.size,
+                "total" to scanNodes.size,
                 "usable" to usableCount,
                 "switched" to switched,
                 "bestNodeId" to DiagnosticsPrivacy.stableShortHash(snapshot.activeNodeKey ?: chosenKey),
@@ -890,7 +900,7 @@ public class SchedulerCoordinator(
         return SchedulerTickResult(
             action = "full_refresh_done",
             switched = switched,
-            message = "全量刷新完成：测速 $testedCount/${freshNodes.size} 个，可用 $usableCount 个，当前 ${finalCand?.node?.name ?: "-"}（$speedText Mbps）$notes",
+            message = "全量刷新完成：测速 $testedCount/${scanNodes.size} 个，可用 $usableCount 个，当前 ${finalCand?.node?.name ?: "-"}（$speedText Mbps）$notes",
         )
     }
 
@@ -2224,6 +2234,48 @@ public class SchedulerCoordinator(
             truncatedByServer = result.truncatedByServer,
             truncatedByLimit = result.truncatedByLimit,
         )
+    }
+
+    /**
+     * Full-refresh merge: preserve every still-valid member of the existing optimized pool, add
+     * the current chosen active node, then fill remaining slots from the freshly ranked candidates.
+     * This prevents a single routine sample from wiping the previously proven pool.
+     */
+    private fun buildFullRefreshPool(
+        snapshot: SchedulerSnapshot,
+        subscriptionId: String,
+        profileId: String,
+        existingPool: CandidatePool?,
+        nowMs: Long,
+    ): CandidatePool {
+        val base = buildPool(snapshot, subscriptionId, profileId, nowMs, allowRoutineEntries = true)
+        val selected = LinkedHashSet<String>()
+        snapshot.activeNodeKey?.let { selected.add(it) }
+        existingPool?.nodes?.forEach { node ->
+            val c = snapshot.candidates[node.uniqueKey()] ?: return@forEach
+            if (c.node.port > 0 && c.node.server.isNotBlank() && !c.isQuarantined(nowMs)) {
+                selected.add(node.uniqueKey())
+            }
+        }
+        base.nodes.forEach { node ->
+            if (selected.size < policy.poolMax) selected.add(node.uniqueKey())
+        }
+        val ordered = selected
+            .mapNotNull { snapshot.candidates[it] }
+            .filter { it.node.port > 0 && it.node.server.isNotBlank() }
+            .sortedWith(
+                compareByDescending<NodeCandidateState> { it.nodeKey == snapshot.activeNodeKey }
+                    .thenByDescending { it.lastEligible }
+                    .thenByDescending { it.lastDecisionScore }
+                    .thenByDescending { it.lastStable }
+                    .thenByDescending { it.routineMedianSpeedMbps }
+                    .thenByDescending { it.lastDecisionAtMs },
+            )
+            .take(policy.poolMax)
+            .map { it.node }
+        val groups = existingPool?.groups?.takeIf { it.isNotEmpty() } ?: base.groups
+        val rules = existingPool?.rules?.takeIf { it.isNotEmpty() } ?: base.rules
+        return CandidatePool(nodes = ordered, groups = groups, rules = rules)
     }
 
     private fun buildPool(

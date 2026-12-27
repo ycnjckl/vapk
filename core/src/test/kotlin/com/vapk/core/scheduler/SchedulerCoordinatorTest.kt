@@ -488,6 +488,68 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun fullRefreshRetestsExistingPoolRecoversQuarantinedAndPreservesQueue() {
+        val now = 100_000_000L
+        val nodeC = ProxyNode(
+            name = "C", type = "vless", server = "c.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val nodeD = ProxyNode(
+            name = "D", type = "vless", server = "d.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val nodeE = ProxyNode(
+            name = "E", type = "vless", server = "e.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeC, nodeD))
+        val snapshot = SchedulerSnapshot.create("s1", "p", now)
+        snapshot.activeNodeKey = nodeC.uniqueKey()
+        snapshot.candidates[nodeC.uniqueKey()] = NodeCandidateState(
+            node = nodeC, nodeKey = nodeC.uniqueKey(), source = NodeSource.LEGACY,
+            lastEligible = true, lastDecisionScore = 30.0, lastDecisionAtMs = now - 1_000L,
+            lastTestedAtMs = now - 1_000L,
+        )
+        snapshot.candidates[nodeD.uniqueKey()] = NodeCandidateState(
+            node = nodeD, nodeKey = nodeD.uniqueKey(), source = NodeSource.LEGACY,
+            lastEligible = true, lastDecisionScore = 28.0, lastDecisionAtMs = now - 1_000L,
+            lastTestedAtMs = now - 1_000L, quarantineUntilMs = now + 60_000L, quarantineCount = 1,
+        )
+        snapshot.candidates[nodeE.uniqueKey()] = NodeCandidateState(
+            node = nodeE, nodeKey = nodeE.uniqueKey(), source = NodeSource.FRESH,
+        )
+        snapshot.screenedPending.add(nodeE.uniqueKey())
+        snapshot.admittedKeys.add(nodeE.uniqueKey())
+        stateStore.snapshots["s1" to "p"] = snapshot
+        val speeds = mapOf("A" to 5.0, "B" to 8.0, "C" to 20.0, "D" to 18.0)
+        var routineCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node ->
+                routineCalls++
+                probeResult(node, speeds.getValue(node.name))
+            },
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false, manual = true), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertEquals(4, routineCalls)
+        assertTrue(result.message, result.message.contains("测速 4/4 个"))
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        val poolKeys = store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() }.toSet()
+        assertEquals(setOf(nodeA.uniqueKey(), nodeB.uniqueKey(), nodeC.uniqueKey(), nodeD.uniqueKey()), poolKeys)
+        assertTrue(nodeD.uniqueKey() in poolKeys)
+        assertEquals(0L, saved.candidates[nodeD.uniqueKey()]!!.quarantineUntilMs)
+        assertEquals(nodeC.uniqueKey(), saved.activeNodeKey)
+        assertTrue(nodeE.uniqueKey() in saved.screenedPending)
+        assertTrue(nodeE.uniqueKey() in saved.admittedKeys)
+    }
+
+    @Test
     fun disconnectedManualFullRefreshFillsPoolWithoutSwitching() {
         val now = 100_000_000L
         val store = FakeStore(config())

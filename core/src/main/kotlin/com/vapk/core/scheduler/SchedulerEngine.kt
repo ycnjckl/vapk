@@ -97,10 +97,16 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             )
             val protectedOld = oldPending.filter { it in protectedKeys }
             val evictableOld = oldPending.filter { it !in protectedKeys }
-            val maxOld = (policy.screenedPendingMax - freshQualified.size - protectedOld.size).coerceAtLeast(0)
+            val freshKeys = freshQualified.map { it.first }.filter { it !in protectedOld }
+            val inFlightFresh = snapshot.inFlight?.nodeKey?.takeIf { it in freshKeys }
+            val orderedFresh = listOfNotNull(inFlightFresh) + freshKeys.filter { it != inFlightFresh }
+            val maxFresh = (policy.screenedPendingMax - protectedOld.size - (if (inFlightFresh != null) 1 else 0))
+                .coerceAtLeast(0)
+            val freshOrderAll = (listOfNotNull(inFlightFresh) + orderedFresh.drop(if (inFlightFresh != null) 1 else 0))
+                .take((if (inFlightFresh != null) 1 else 0) + maxFresh)
+            val maxOld = (policy.screenedPendingMax - freshOrderAll.size - protectedOld.size).coerceAtLeast(0)
             val keepOld = protectedOld + evictableOld.take(maxOld)
             evictedKeys.addAll(evictableOld.drop(maxOld))
-            val freshOrderAll = freshQualified.map { it.first }.take(policy.screenedPendingMax)
             pending.clear()
             pending.addAll(freshOrderAll)
             pending.addAll(keepOld)
@@ -506,7 +512,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                     candidate.lastStable = false
                     if (candidate.failStreakSlots.addDistinct(liveSlot.slotId)) candidate.failStreak += 1
                     if (candidate.failStreak >= policy.lowSpeedStreakDemote) {
-                        quarantine(candidate, nowMs)
+                        quarantine(candidate, nowMs, "probe_failure")
                         candidate.failStreak = 0
                         candidate.failStreakSlots.clear()
                     }
@@ -730,8 +736,13 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                 snapshot.candidates[oldKey]?.let { old ->
                     old.retestAfterMs = nowMs + 15 * 60_000L
                     if (reason.contains("health", ignoreCase = true) || reason.contains("failover", ignoreCase = true)) {
-                        old.quarantineUntilMs = max(old.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
-                        old.quarantineCount += 1
+                        if (!old.isQuarantined(nowMs)) {
+                            old.quarantineUntilMs = max(old.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
+                            old.quarantineCount += 1
+                            old.lastQuarantineReason = "health_failover"
+                            old.lastQuarantineLowStreak = old.lowStreak
+                            old.lastQuarantineFailStreak = old.failStreak
+                        }
                     }
                 }
                 snapshot.admittedKeys.remove(oldKey)
@@ -1000,7 +1011,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         if (low) {
             if (candidate.lowStreakSlots.addDistinct(slot.slotId)) candidate.lowStreak += 1
             if (candidate.lowStreak >= policy.lowSpeedStreakDemote || retryingQuarantine) {
-                quarantine(candidate, nowMs)
+                quarantine(candidate, nowMs, if (retryingQuarantine) "quarantine_retry_low" else "low_speed")
                 candidate.lowStreak = 0
                 candidate.lowStreakSlots.clear()
             }
@@ -1053,9 +1064,12 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         return if (sorted.size <= 2) sorted.first() else medianDouble(sorted)
     }
 
-    private fun quarantine(candidate: NodeCandidateState, nowMs: Long) {
+    private fun quarantine(candidate: NodeCandidateState, nowMs: Long, reason: String) {
         val base = if (candidate.quarantineCount <= 0) policy.quarantineInitialMs
         else min(policy.quarantineMaxMs, policy.quarantineInitialMs * (1L shl candidate.quarantineCount.coerceAtMost(3)))
+        candidate.lastQuarantineReason = reason
+        candidate.lastQuarantineLowStreak = candidate.lowStreak
+        candidate.lastQuarantineFailStreak = candidate.failStreak
         candidate.quarantineCount += 1
         candidate.quarantineUntilMs = nowMs + base
     }

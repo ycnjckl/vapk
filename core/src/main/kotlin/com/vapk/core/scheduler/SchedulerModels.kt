@@ -197,6 +197,10 @@ data class NodeCandidateState(
     var switchCooldownUntilMs: Long = 0L,
     var lastSwitchSuccessAtMs: Long = 0L,
     var retestAfterMs: Long = 0L,
+    /** Transient diagnostics for the most recent quarantine transition (not persisted). */
+    var lastQuarantineReason: String = "",
+    var lastQuarantineLowStreak: Int = 0,
+    var lastQuarantineFailStreak: Int = 0,
 ) {
     val lowSuspect: Boolean
         get() = lowStreak > 0 && quarantineUntilMs <= lastTestedAtMs

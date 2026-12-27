@@ -1099,6 +1099,87 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun quarantinedRetestSuccessEmitsNodeRestoredEvent() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 30.0, lastDecisionSpeedMbps = 5.0,
+                lastDecisionAtMs = now - 1_000L, lastEligible = true, lastStable = true,
+                lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.ACTIVE,
+                lastTestedAtMs = now - 5_000L, quarantineUntilMs = now - 1_000L,
+                quarantineCount = 1, lastEligible = false,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val events = ArrayList<Pair<String, Map<String, Any?>>>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, 12.0) },
+            probeConfirm = { node -> probeResult(node, 12.0) },
+            diagnostics = DiagnosticsSink { _, event, fields -> events.add(event to fields) },
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        assertTrue(events.any { it.first == "node_restored" })
+        val restored = events.first { it.first == "node_restored" }.second
+        assertEquals("retest_success", restored["reason"])
+        assertTrue(restored["eligible"] == true)
+    }
+
+    @Test
+    fun expiredQuarantineRetestFailureStillEmitsQuarantinedWithReason() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 30.0, lastDecisionSpeedMbps = 5.0,
+                lastDecisionAtMs = now - 1_000L, lastEligible = true, lastStable = true,
+                lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.ACTIVE,
+                lastTestedAtMs = now - 5_000L, quarantineUntilMs = now - 1_000L,
+                quarantineCount = 1, failStreak = 1, lastEligible = false,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val events = ArrayList<Pair<String, Map<String, Any?>>>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, 1.0, complete = false) },
+            diagnostics = DiagnosticsSink { _, event, fields -> events.add(event to fields) },
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        assertTrue(events.any { it.first == "node_quarantined" })
+        val q = events.first { it.first == "node_quarantined" }.second
+        assertEquals("probe_failure", q["reason"])
+        assertEquals(2, q["failStreak"])
+    }
+
+    @Test
     fun decisionCodeUsesRejectNotEligibleWhenConfirmWasNotRequestedOrFailed() {
         fun runCase(
             probeRoutineSpeed: Double,

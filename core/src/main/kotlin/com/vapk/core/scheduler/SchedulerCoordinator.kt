@@ -438,9 +438,10 @@ public class SchedulerCoordinator(
         result: ProbeResult,
         input: SchedulerTickInput,
     ) {
-        // Charge actual bytes plus one overhead unit per request attempt (latency + each speed try).
+        // Charge actual bytes plus one overhead unit per request attempt: one latency request
+        // plus each speed download attempt, plus redirects.
         val extraOverhead = policy.requestOverheadBytes *
-            (result.attempts.coerceAtLeast(1) + result.redirectCount.coerceAtLeast(0)).toLong()
+            (result.attempts.coerceAtLeast(0) + 1L + result.redirectCount.coerceAtLeast(0)).toLong()
         engine.chargeBudget(
             snapshot,
             result.bytesRead + extraOverhead,
@@ -489,7 +490,7 @@ public class SchedulerCoordinator(
             val bytes = res.bytesRead.coerceAtLeast(0L)
             chargeProbeResult(snapshot, res, input)
             deepBytes += bytes + policy.requestOverheadBytes *
-                (res.attempts.coerceAtLeast(1) + res.redirectCount.coerceAtLeast(0) + 1).toLong()
+                (res.attempts.coerceAtLeast(0) + res.redirectCount.coerceAtLeast(0) + 1).toLong()
             emit(
                 "probe-samples/1", "probe_sample",
                 mapOf(
@@ -1063,22 +1064,42 @@ public class SchedulerCoordinator(
         }
         snapshot.ownerSessionId = sessionId
         snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
+        val failedCandidateKeys = (failedKeys + listOfNotNull(previous)).filter { it != successKey }.distinct()
+        val wasQuarantinedBefore = failedCandidateKeys.associateWith { key ->
+            snapshot.candidates[key]?.isQuarantined(nowMs) == true
+        }
         engine.recordFailoverResult(snapshot, successKey, true, nowMs)
         // Quarantine every failed node from a multi-step fallback so buildPool cannot re-add an
         // intermediate failure once the platform demotes it from the persisted pool.
-        val extraFailed = (failedKeys + listOfNotNull(previous))
-            .filter { it != successKey && it != previous }
-            .distinct()
+        val extraFailed = failedCandidateKeys.filter { it != previous }
+        val newlyQuarantined = LinkedHashSet<String>()
+        if (previous != null && wasQuarantinedBefore[previous] != true) {
+            val pc = snapshot.candidates[previous]
+            if (pc != null && pc.isQuarantined(nowMs)) newlyQuarantined.add(previous)
+        }
         for (key in extraFailed) {
             val c = snapshot.candidates[key] ?: continue
             if (!c.isQuarantined(nowMs)) {
+                c.lastQuarantineReason = "health_failover"
+                c.lastQuarantineLowStreak = c.lowStreak
+                c.lastQuarantineFailStreak = c.failStreak
                 c.quarantineUntilMs = maxOf(c.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
                 c.quarantineCount += 1
+                if (wasQuarantinedBefore[key] != true) newlyQuarantined.add(key)
             }
             c.retestAfterMs = nowMs
             snapshot.admittedKeys.remove(key)
             snapshot.screenedPending.remove(key)
             c.admittedInCycle = false
+        }
+        for (key in newlyQuarantined) {
+            val c = snapshot.candidates[key] ?: continue
+            if (c.isQuarantined(nowMs)) {
+                emitQuarantineTransition(
+                    key, c.node.name, wasActiveQuarantine = false, hadQurantineMarker = false,
+                    candidate = c, nowMs = nowMs,
+                )
+            }
         }
         snapshot.state = SchedulerState.PROBING
         snapshot.holdReason = null
@@ -2511,7 +2532,8 @@ public class SchedulerCoordinator(
         var confirmRequested = false
         var confirmAttempted = false
         try {
-            val wasQuarantined = candidate.isQuarantined(input.nowWallMs)
+            val hadMarkerBefore = candidate.quarantineUntilMs != 0L
+            val wasActiveBefore = candidate.isQuarantined(input.nowWallMs)
             val routine = session.probeRoutine(candidate.node, signal)
             val routineSample = toSample(snapshot, plan, routine, SampleKind.ROUTINE, policy.routineSampleBytes, candidate, input.nowWallMs)
             chargeProbeResult(snapshot, routine, input)
@@ -2542,7 +2564,9 @@ public class SchedulerCoordinator(
                     ),
                 ),
             )
-            emitQuarantineTransition(plan.nodeKey, plan.nodeName, wasQuarantined, candidate.isQuarantined(input.nowWallMs), candidate)
+            emitQuarantineTransition(
+                plan.nodeKey, plan.nodeName, wasActiveBefore, hadMarkerBefore, candidate, input.nowWallMs,
+            )
             if (signal.isCancelled || routineSample.outcome != SampleOutcome.COMMITTED || routineResult.discarded) {
                 engine.invalidateConfirm(snapshot, plan.nodeKey)
                 if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
@@ -2553,7 +2577,8 @@ public class SchedulerCoordinator(
             if (routineResult.awaitingConfirm) {
                 confirmAttempted = true
                 publishTaskRunning("正在确认 ${plan.nodeName}（CONFIRM）...", snapshot)
-                val confirmWasQuarantined = candidate.isQuarantined(input.nowWallMs)
+                val confirmHadMarker = candidate.quarantineUntilMs != 0L
+                val confirmWasActive = candidate.isQuarantined(input.nowWallMs)
                 val confirm = session.probeConfirm(candidate.node, signal)
                 val confirmSample = toSample(snapshot, plan, confirm, SampleKind.CONFIRM, policy.confirmSampleBytes, candidate, input.nowWallMs)
                 chargeProbeResult(snapshot, confirm, input)
@@ -2582,7 +2607,9 @@ public class SchedulerCoordinator(
                         ),
                     ),
                 )
-                emitQuarantineTransition(plan.nodeKey, plan.nodeName, confirmWasQuarantined, candidate.isQuarantined(input.nowWallMs), candidate)
+                emitQuarantineTransition(
+                    plan.nodeKey, plan.nodeName, confirmWasActive, confirmHadMarker, candidate, input.nowWallMs,
+                )
                 if (signal.isCancelled || confirmSample.outcome != SampleOutcome.COMMITTED || confirmResult.discarded) {
                     engine.invalidateConfirm(snapshot, plan.nodeKey)
                     if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
@@ -2768,11 +2795,13 @@ public class SchedulerCoordinator(
     private fun emitQuarantineTransition(
         nodeKey: String,
         nodeName: String,
-        wasQuarantined: Boolean,
-        isQuarantined: Boolean,
+        wasActiveQuarantine: Boolean,
+        hadQurantineMarker: Boolean,
         candidate: NodeCandidateState,
+        nowMs: Long,
     ) {
-        if (!wasQuarantined && isQuarantined) {
+        val quarantinedNow = candidate.isQuarantined(nowMs)
+        if (!wasActiveQuarantine && quarantinedNow) {
             emit(
                 "scheduler-events/1", "node_quarantined",
                 mapOf(
@@ -2780,11 +2809,14 @@ public class SchedulerCoordinator(
                     "nodeName" to nodeName,
                     "quarantineUntilMs" to candidate.quarantineUntilMs,
                     "quarantineCount" to candidate.quarantineCount,
-                    "lowStreak" to candidate.lowStreak,
-                    "failStreak" to candidate.failStreak,
+                    "reason" to candidate.lastQuarantineReason.ifBlank { "unknown" },
+                    "lowStreak" to candidate.lastQuarantineLowStreak,
+                    "failStreak" to candidate.lastQuarantineFailStreak,
                 ),
             )
-        } else if (wasQuarantined && !isQuarantined) {
+        } else if (hadQurantineMarker && candidate.quarantineUntilMs == 0L) {
+            // Restored only after a successful retest that actually cleared the quarantine marker
+            // (merely crossing quarantineUntilMs does not count as restored).
             emit(
                 "scheduler-events/1", "node_restored",
                 mapOf(
@@ -2792,6 +2824,8 @@ public class SchedulerCoordinator(
                     "nodeName" to nodeName,
                     "score" to candidate.lastDecisionScore,
                     "eligible" to candidate.lastEligible,
+                    "stable" to candidate.lastStable,
+                    "reason" to "retest_success",
                 ),
             )
         }
@@ -3027,7 +3061,6 @@ public class SchedulerCoordinator(
         val raw = listOf(
             prefs.latencyTestUrl,
             prefs.speedTestUrl,
-            prefs.speedTestBytes.toString(),
             policy.routineSampleBytes.toString(),
             policy.confirmSampleBytes.toString(),
         ).joinToString("|")

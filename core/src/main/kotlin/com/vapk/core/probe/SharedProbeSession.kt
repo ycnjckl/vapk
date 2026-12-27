@@ -136,7 +136,7 @@ class SharedProbeSession(
         var contentLength = -1L
         var truncatedByServer = false
         var truncatedByLimit = false
-        var attemptsUsed = 1
+        var attemptsUsed = 0
         var redirects = 0
         var errorClass = ErrorClass.NONE
         var error: String? = null

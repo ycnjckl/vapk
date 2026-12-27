@@ -34,7 +34,7 @@ object DiagnosticsExporter {
                             val map = SimpleJson.parseObject(line) ?: return@mapNotNull null
                             val sanitized = DiagnosticsPrivacy.sanitize(map, redactEndpoints)
                             JsonlDiagnosticsSink.toJson(sanitized)
-                        }
+                        }.toList()
                     }
                     redacted.forEach { line ->
                         zip.write(line.toByteArray(Charsets.UTF_8))

@@ -123,6 +123,8 @@ object DesktopController {
     private var retryGeneration = 0L
     private var retryFuture: java.util.concurrent.ScheduledFuture<*>? = null
     private var initialized = false
+    private val desktopBootId: String =
+        "desktop-" + runCatching { ProcessHandle.current().pid() }.getOrDefault(0L) + "-" + System.currentTimeMillis()
     private const val PROFILE_REFRESH_COOLDOWN_MS = 5 * 60_000L
     private val refreshCooldown = ProfileRefreshCooldown(PROFILE_REFRESH_COOLDOWN_MS)
 
@@ -308,7 +310,7 @@ object DesktopController {
         nowWallMs = System.currentTimeMillis(),
         nowElapsedMs = System.nanoTime() / 1_000_000L,
         localDayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()),
-        bootId = "desktop",
+        bootId = desktopBootId,
         manualRefresh = manualRefresh,
         currentHealthy = true,
     )
@@ -425,6 +427,10 @@ object DesktopController {
         if (initialized) return
         initialized = true
         DesktopStore.init()
+        emitDiagnostic(
+            "scheduler-events/1", "lifecycle_event",
+            mapOf("action" to "desktop_initialized", "sessionId" to desktopBootId),
+        )
         WindowsProxyManager.recoverStaleBackup()
         refreshSubscriptionInfo()
         val prefs = DesktopStore.loadPrefs()
@@ -448,6 +454,10 @@ object DesktopController {
     fun shutdown() {
         if (shuttingDown) return
         shuttingDown = true
+        emitDiagnostic(
+            "scheduler-events/1", "lifecycle_event",
+            mapOf("action" to "desktop_shutdown", "sessionId" to desktopBootId),
+        )
         pendingConnect = false
         cancelPendingRetry()
         stopPeriodic()
@@ -1034,6 +1044,13 @@ object DesktopController {
             ?: DesktopStore.loadProfilePool(subscriptionId, profileId)
             ?: return false
         val originalKey = DesktopRuntime.state().activeNodeKey ?: failedKey
+        emitDiagnostic(
+            "scheduler-events/1", "failover_attempt",
+            mapOf(
+                "fromNodeId" to (originalKey?.let { DiagnosticsPrivacy.stableShortHash(it) } ?: ""),
+                "poolSize" to pool.nodes.size,
+            ),
+        )
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
         val failedKeys = LinkedHashSet<String>()
         originalKey?.let { failedKeys.add(it) }

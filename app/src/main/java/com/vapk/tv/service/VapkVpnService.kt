@@ -319,6 +319,10 @@ class VapkVpnService : VpnService() {
             startStartupHealthTask(sub.id, profileId, pool, selectedKey, startupPlan, activeNode?.name ?: "")
             startPeriodicTasks(sub.id)
             registerNetworkCallback()
+            BackgroundUpdateManager.emitDiagnostic(
+                "scheduler-events/1", "lifecycle_event",
+                mapOf("action" to "vpn_started"),
+            )
         } catch (e: Throwable) {
             Log.e(TAG, "startVpnInternal failed: ${e.message}", e)
             releaseCore()
@@ -760,6 +764,15 @@ class VapkVpnService : VpnService() {
             ?: AppRepository.loadProfilePool(subscriptionId, profileId)
             ?: return null
         val originalKey = activeNodeKey ?: failedKey
+        BackgroundUpdateManager.emitDiagnostic(
+            "scheduler-events/1", "failover_attempt",
+            mapOf(
+                "fromNodeId" to (originalKey?.let {
+                    com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(it)
+                } ?: ""),
+                "poolSize" to pool.nodes.size,
+            ),
+        )
         val candidates = pool.nodes.map { it.uniqueKey() }.filter { it != originalKey }
         val failedKeys = LinkedHashSet<String>()
         originalKey?.let { failedKeys.add(it) }
@@ -809,6 +822,10 @@ class VapkVpnService : VpnService() {
 
     private fun stopVpn() {
         unregisterNetworkCallback()
+        BackgroundUpdateManager.emitDiagnostic(
+            "scheduler-events/1", "lifecycle_event",
+            mapOf("action" to "vpn_stopped"),
+        )
         BackgroundUpdateManager.cancelScheduler("vpn_stop")
         stopPeriodicTasks()
         stopping = true

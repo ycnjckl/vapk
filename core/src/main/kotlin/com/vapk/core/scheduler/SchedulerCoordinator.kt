@@ -705,11 +705,14 @@ public class SchedulerCoordinator(
         val results = LinkedHashMap<String, ProbeResult>()
         val signal = CancellationSignal()
         activeSignal = signal
+        val bootstrapCoreMs = System.nanoTime() / 1_000_000L
+        emitProbeCore("probe_core_started", "bootstrap", probeNodes.size, bootstrapCoreMs)
         val session = try {
             probeFactory.open(probeNodes, prefs)
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "bootstrap", "error" to t.javaClass.simpleName))
+            emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs, t.javaClass.simpleName)
             return SchedulerTickResult("failed", message = "测速核心启动失败：${t.javaClass.simpleName}")
         }
         var earlyStopped = false
@@ -749,6 +752,7 @@ public class SchedulerCoordinator(
             }
         } finally {
             runCatching { session.close() }
+            emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs)
             if (activeSignal === signal) activeSignal = null
             if (signal.isCancelled && !earlyStopped) {
                 stateStore.saveSchedulerSnapshot(snapshot)
@@ -907,14 +911,14 @@ public class SchedulerCoordinator(
         snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
         if (!input.connected) {
             stopDeepWindow("vpn_disconnected")
-            engine.updateState(snapshot, SchedulerState.IDLE, null, input.nowWallMs)
+            transitionState(snapshot, SchedulerState.IDLE, null, input.nowWallMs, "disconnected")
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("idle_disconnected")
         }
         if (resolution !is ProfileResolution.Resolved) {
             val wasPaused = snapshot.state == SchedulerState.PAUSED && snapshot.holdReason == HoldReason.NO_NETWORK
             stopDeepWindow("network_unresolved")
-            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.NO_NETWORK, input.nowWallMs)
+            transitionState(snapshot, SchedulerState.PAUSED, HoldReason.NO_NETWORK, input.nowWallMs, "network_unresolved")
             stateStore.saveSchedulerSnapshot(snapshot)
             emit(
                 "scheduler-events/1", "network_hold",
@@ -957,7 +961,7 @@ public class SchedulerCoordinator(
         }
         if (input.isRoaming) {
             val wasPaused = snapshot.state == SchedulerState.PAUSED && snapshot.holdReason == HoldReason.ROAMING_LIMIT
-            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.ROAMING_LIMIT, input.nowWallMs)
+            transitionState(snapshot, SchedulerState.PAUSED, HoldReason.ROAMING_LIMIT, input.nowWallMs, "roaming")
             stateStore.saveSchedulerSnapshot(snapshot)
             if (!wasPaused) {
                 emit("scheduler-events/1", "paused", mapOf("holdReason" to HoldReason.ROAMING_LIMIT.name))
@@ -982,7 +986,7 @@ public class SchedulerCoordinator(
             )
         ) {
             val wasPaused = snapshot.state == SchedulerState.PAUSED && snapshot.holdReason == HoldReason.QUOTA_EXHAUSTED
-            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs)
+            transitionState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs, "quota_exhausted")
             stateStore.saveSchedulerSnapshot(snapshot)
             emit(
                 "scheduler-events/1", "quota_state",
@@ -1147,6 +1151,42 @@ public class SchedulerCoordinator(
         return SchedulerTickResult("subscription_changed", message = "订阅内容已变更，旧结果已丢弃")
     }
 
+    private fun transitionState(
+        snapshot: SchedulerSnapshot,
+        state: SchedulerState,
+        holdReason: HoldReason?,
+        nowMs: Long,
+        reason: String,
+    ) {
+        val previous = snapshot.state
+        val previousHold = snapshot.holdReason
+        engine.updateState(snapshot, state, holdReason, nowMs)
+        if (previous != state || previousHold != holdReason) {
+            emit(
+                "scheduler-events/1", "scheduler_state_changed",
+                mapOf(
+                    "previousState" to previous.name,
+                    "newState" to state.name,
+                    "previousHoldReason" to previousHold?.name.orEmpty(),
+                    "holdReason" to (if (state == SchedulerState.PAUSED) holdReason?.name.orEmpty() else ""),
+                    "reason" to reason,
+                ),
+            )
+        }
+    }
+
+    private fun emitProbeCore(event: String, phase: String, nodeCount: Int, startedAtMs: Long, error: String? = null) {
+        val fields = linkedMapOf<String, Any?>(
+            "phase" to phase,
+            "nodeCount" to nodeCount,
+        )
+        if (event == "probe_core_closed") {
+            fields["durationMs"] = (System.nanoTime() / 1_000_000L - startedAtMs).coerceAtLeast(0L)
+        }
+        if (error != null) fields["error"] = error
+        emit("scheduler-events/1", event, fields)
+    }
+
     private fun deletedResult(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String): SchedulerTickResult {
         stateStore.deleteSchedulerSnapshot(subscriptionId, profileId)
         emit(
@@ -1294,15 +1334,19 @@ public class SchedulerCoordinator(
             )
         ) {
             emit("scheduler-events/1", "screening_skipped", mapOf("reason" to "budget"))
+            emit("scheduler-events/1", "queue_deferred", mapOf("reason" to "budget", "candidateCount" to candidates.size))
             return SchedulerTickResult("fetch_only", message = "预算不足，已跳过本轮延迟筛选")
         }
         val latencies = LinkedHashMap<String, Long?>()
         val signal = CancellationSignal()
         activeSignal = signal
+        val screenCoreMs = System.nanoTime() / 1_000_000L
+        emitProbeCore("probe_core_started", "screen", candidates.size, screenCoreMs)
         val session = try {
             probeFactory.open(candidates, prefs)
         } catch (t: Throwable) {
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
+            emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs, t.javaClass.simpleName)
             return SchedulerTickResult("screen_core_failed", message = "screen core failed: ${t.javaClass.simpleName}")
         }
         try {
@@ -1329,6 +1373,7 @@ public class SchedulerCoordinator(
             emit("scheduler-events/1", "screen_failed", mapOf("error" to t.javaClass.simpleName))
         } finally {
             runCatching { session.close() }
+            emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs)
             if (activeSignal === signal) activeSignal = null
         }
         val apply = engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
@@ -1375,7 +1420,7 @@ public class SchedulerCoordinator(
         val reserve = policy.latencyReserveBytes + policy.routineReserveBytes
         if (!engine.canAfford(snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, reserve, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)) {
             engine.completeSlot(snapshot, input.nowWallMs, jitter)
-            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs)
+            transitionState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs, "quota_exhausted")
             emit(
                 "scheduler-events/1", "slot_deferred",
                 mapOf(
@@ -1415,11 +1460,14 @@ public class SchedulerCoordinator(
         )
         val signal = CancellationSignal()
         activeSignal = signal
+        val probeCoreStartedMs = System.nanoTime() / 1_000_000L
+        emitProbeCore("probe_core_started", "slot", 1, probeCoreStartedMs)
         val session = try {
             probeFactory.open(listOf(candidate.node), prefs)
         } catch (t: Throwable) {
             engine.completeSlot(snapshot, input.nowWallMs, jitter)
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "slot", "error" to t.javaClass.simpleName))
+            emitProbeCore("probe_core_closed", "slot", 1, probeCoreStartedMs, t.javaClass.simpleName)
             if (activeSignal === signal) activeSignal = null
             return SchedulerTickResult("probe_core_failed", message = "probe core failed: ${t.javaClass.simpleName}")
         }
@@ -1493,6 +1541,7 @@ public class SchedulerCoordinator(
             }
         } finally {
             runCatching { session.close() }
+            emitProbeCore("probe_core_closed", "slot", 1, probeCoreStartedMs)
             if (activeSignal === signal) activeSignal = null
         }
         if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
@@ -1797,6 +1846,11 @@ public class SchedulerCoordinator(
             c.routineEligible = false
             c.lastDecisionKind = null
             c.lastDecisionAtMs = 0L
+            c.lastDecisionSpeedMbps = 0.0
+            c.lastEligible = false
+            c.lastStable = false
+            c.lastLabel = ""
+            c.provisional = false
             if (c.source != NodeSource.SEED && c.source != NodeSource.HISTORICAL) {
                 c.source = if (c.lastScore > 0.0) NodeSource.LEGACY else NodeSource.FRESH
             }

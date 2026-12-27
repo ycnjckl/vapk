@@ -2399,6 +2399,8 @@ public class SchedulerCoordinator(
         var switched = false
         var decisionOutcome = "SKIPPED"
         var lastSampleOutcome = "NONE"
+        var confirmRequested = false
+        var confirmAttempted = false
         try {
             val wasQuarantined = candidate.isQuarantined(input.nowWallMs)
             val routine = session.probeRoutine(candidate.node, signal)
@@ -2438,7 +2440,9 @@ public class SchedulerCoordinator(
                 publishTaskCompleted("槽位已取消 ${plan.nodeName}", snapshot)
                 return SchedulerTickResult("slot_cancelled", message = "槽位已取消")
             }
+            confirmRequested = routineResult.awaitingConfirm
             if (routineResult.awaitingConfirm) {
+                confirmAttempted = true
                 publishTaskRunning("正在确认 ${plan.nodeName}（CONFIRM）...", snapshot)
                 val confirmWasQuarantined = candidate.isQuarantined(input.nowWallMs)
                 val confirm = session.probeConfirm(candidate.node, signal)
@@ -2493,7 +2497,26 @@ public class SchedulerCoordinator(
         }
 
         val autoSelect = store.loadAutoSelect()
-        val decision = engine.decideSwitch(snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs)
+        val rawDecision = engine.decideSwitch(snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs)
+        // CONFIRM_REQUIRED is only truthful when the routine qualified for CONFIRM and the slot
+        // stopped before a confirm result. A routine that never qualified, or a confirm that was
+        // actually attempted and failed, is REJECT_NOT_ELIGIBLE instead of a misleading
+        // "needs CONFIRM" code.
+        val decision = if (!rawDecision.accepted &&
+            rawDecision.decisionCode == DecisionCode.CONFIRM_REQUIRED &&
+            (!confirmRequested || confirmAttempted)
+        ) {
+            rawDecision.copy(
+                decisionCode = DecisionCode.REJECT_NOT_ELIGIBLE,
+                reason = if (confirmAttempted) {
+                    "CONFIRM sample did not produce a valid eligible confirmation"
+                } else {
+                    "routine sample did not qualify for CONFIRM"
+                },
+            )
+        } else {
+            rawDecision
+        }
         emit(
             "decisions/1", "switch_decision",
             mapOf(

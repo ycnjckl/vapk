@@ -976,6 +976,72 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun decisionCodeUsesRejectNotEligibleWhenConfirmWasNotRequestedOrFailed() {
+        fun runCase(
+            probeRoutineSpeed: Double,
+            confirmComplete: Boolean,
+            activeScore: Double,
+            activeSpeed: Double,
+        ): List<String> {
+            val now = 100_000_000L
+            val store = FakeStore(config())
+            val stateStore = MemoryStateStore()
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+            val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+                state = SchedulerState.PROBING
+                activeNodeKey = nodeA.uniqueKey()
+                lastFetchStartedAtMs = now
+                nextSlotDueAtMs = 0L
+                candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                    node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                    lastDecisionScore = activeScore, lastDecisionSpeedMbps = activeSpeed,
+                    lastDecisionAtMs = now - 1_000L, lastDecisionKind = SampleKind.ROUTINE,
+                    lastEligible = true, lastStable = true, lastTestedAtMs = now - 1_000L,
+                )
+                candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                    node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.FRESH,
+                    admittedInCycle = true, screenedLatencyMs = 800L,
+                )
+                screenedPending.add(nodeB.uniqueKey())
+                admittedKeys.add(nodeB.uniqueKey())
+            }
+            stateStore.saveSchedulerSnapshot(snap)
+            val codes = ArrayList<String>()
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node -> probeResult(node, probeRoutineSpeed) },
+                probeConfirm = { node -> probeResult(node, 6.0, complete = confirmComplete) },
+                diagnostics = DiagnosticsSink { schema, event, fields ->
+                    if (schema == "decisions/1" && event == "switch_decision") {
+                        codes.add(fields["decisionCode"].toString())
+                    }
+                },
+            )
+            coord.tick(input(now + 1_000L, connected = true))
+            return codes
+        }
+
+        val lowCodes = runCase(
+            probeRoutineSpeed = 1.5,
+            confirmComplete = false,
+            activeScore = 30.0,
+            activeSpeed = 5.0,
+        )
+        assertTrue(DecisionCode.REJECT_NOT_ELIGIBLE.name in lowCodes)
+        assertFalse(DecisionCode.CONFIRM_REQUIRED.name in lowCodes)
+
+        val failedConfirmCodes = runCase(
+            probeRoutineSpeed = 9.0,
+            confirmComplete = false,
+            activeScore = 20.0,
+            activeSpeed = 3.0,
+        )
+        assertTrue(DecisionCode.REJECT_NOT_ELIGIBLE.name in failedConfirmCodes)
+        assertFalse(DecisionCode.CONFIRM_REQUIRED.name in failedConfirmCodes)
+    }
+
+    @Test
     fun cancelledRoutineSlotDoesNotProceedToDecisionOrSwitch() {
         val now = 100_000_000L
         val store = FakeStore(config())

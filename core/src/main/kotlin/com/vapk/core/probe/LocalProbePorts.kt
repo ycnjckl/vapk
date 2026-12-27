@@ -7,17 +7,27 @@ import java.net.Socket
 
 /** Shared helpers for temporary per-node SOCKS probe cores on Android and Windows. */
 object LocalProbePorts {
+    /**
+     * Allocates a contiguous free local port block away from common ephemeral ranges
+     * (Linux/Android 32768-60999, Windows 49152-65535) and Windows reserved/excluded ranges.
+     */
     fun allocate(
         count: Int,
-        minPort: Int = 24_000,
-        maxPort: Int = 60_000,
+        minPort: Int = 20_000,
+        maxPort: Int = 32_000,
+        reservedRanges: List<IntRange> = emptyList(),
+        excludeBases: Set<Int> = emptySet(),
     ): Int {
         require(count in 1..(maxPort - minPort)) { "invalid probe port count: $count" }
         val slots = maxPort - minPort - count + 1
         val first = ((System.nanoTime() ushr 8) % slots).toInt()
-        val attempts = minOf(slots, 400)
+        // Bounded scan: typical systems find a free block immediately; worst-case scan still
+        // covers a large fraction of the safe 12000-port range before reporting exhaustion.
+        val attempts = minOf(slots, 4_000)
         for (attempt in 0 until attempts) {
             val base = minPort + ((first + attempt * count) % slots)
+            if (base in excludeBases) continue
+            if ((base until base + count).any { port -> reservedRanges.any { port in it } }) continue
             var ok = true
             for (port in base until base + count) {
                 try {

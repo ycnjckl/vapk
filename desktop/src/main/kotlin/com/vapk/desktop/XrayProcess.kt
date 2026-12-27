@@ -30,9 +30,12 @@ object XrayProcess {
         try {
             if (!process.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                 runCatching { process.destroyForcibly() }
+                // Wait for forcible termination so Windows can delete config/temp files promptly.
+                runCatching { process.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
             }
         } catch (_: Throwable) {
             runCatching { process.destroyForcibly() }
+            runCatching { process.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
         }
     }
 

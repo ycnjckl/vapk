@@ -478,7 +478,10 @@ public class SchedulerCoordinator(
             probeFactory.open(listOf(node), probePreferences(prefs))
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
-            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "deep", "error" to t.javaClass.simpleName))
+            emit(
+                "scheduler-events/1", "probe_core_failed",
+                mapOf("phase" to "deep", "error" to errorDetail(t), "errorClass" to t.javaClass.simpleName),
+            )
             return false
         }
         return try {
@@ -515,7 +518,10 @@ public class SchedulerCoordinator(
             )
             res.complete
         } catch (t: Throwable) {
-            emit("scheduler-events/1", "deep_sample_failed", mapOf("error" to t.javaClass.simpleName))
+            emit(
+                "scheduler-events/1", "deep_sample_failed",
+                mapOf("error" to errorDetail(t), "errorClass" to t.javaClass.simpleName),
+            )
             false
         } finally {
             runCatching { session.close() }
@@ -755,8 +761,14 @@ public class SchedulerCoordinator(
                 probeFactory.open(waveNodes, probePreferences(prefs))
             } catch (t: Throwable) {
                 if (activeSignal === signal) activeSignal = null
-                emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "full_refresh", "error" to t.javaClass.simpleName))
-                emitProbeCore("probe_core_closed", "full_refresh", waveNodes.size, coreStartedMs, t.javaClass.simpleName)
+                emit(
+                    "scheduler-events/1", "probe_core_failed",
+                    mapOf(
+                        "phase" to "full_refresh", "error" to errorDetail(t),
+                        "errorClass" to t.javaClass.simpleName, "nodeCount" to waveNodes.size,
+                    ),
+                )
+                emitProbeCore("probe_core_closed", "full_refresh", waveNodes.size, coreStartedMs, errorDetail(t))
                 coreFailures += 1
                 if (coreFailures >= 2) break else continue
             }
@@ -1305,8 +1317,14 @@ public class SchedulerCoordinator(
             probeFactory.open(probeNodes, probePreferences(prefs))
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
-            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "bootstrap", "error" to t.javaClass.simpleName))
-            emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs, t.javaClass.simpleName)
+            emit(
+                "scheduler-events/1", "probe_core_failed",
+                mapOf(
+                    "phase" to "bootstrap", "error" to errorDetail(t),
+                    "errorClass" to t.javaClass.simpleName, "nodeCount" to probeNodes.size,
+                ),
+            )
+            emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs, errorDetail(t))
             publishTaskCompleted("测速核心启动失败：${t.javaClass.simpleName}", snapshot)
             return SchedulerTickResult("failed", message = "测速核心启动失败：${t.javaClass.simpleName}")
         }
@@ -1478,8 +1496,14 @@ public class SchedulerCoordinator(
             probeFactory.open(candidates, probePreferences(prefs))
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
-            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to phase, "error" to t.javaClass.simpleName))
-            emitProbeCore("probe_core_closed", phase, candidates.size, coreStartedMs, t.javaClass.simpleName)
+            emit(
+                "scheduler-events/1", "probe_core_failed",
+                mapOf(
+                    "phase" to phase, "error" to errorDetail(t),
+                    "errorClass" to t.javaClass.simpleName, "nodeCount" to candidates.size,
+                ),
+            )
+            emitProbeCore("probe_core_closed", phase, candidates.size, coreStartedMs, errorDetail(t))
             return ScreeningProbeOutcome(latencies, started = false, errorClass = t.javaClass.simpleName)
         }
         try {
@@ -1531,7 +1555,10 @@ public class SchedulerCoordinator(
                 probeStartedCount = startedProbes.get(),
             )
         } catch (t: Throwable) {
-            emit("scheduler-events/1", "screen_failed", mapOf("error" to t.javaClass.simpleName))
+            emit(
+                "scheduler-events/1", "screen_failed",
+                mapOf("error" to errorDetail(t), "errorClass" to t.javaClass.simpleName),
+            )
         } finally {
             runCatching { session.close() }
             emitProbeCore("probe_core_closed", phase, candidates.size, coreStartedMs)
@@ -1867,6 +1894,10 @@ public class SchedulerCoordinator(
             )
         }
     }
+
+    private fun errorDetail(t: Throwable): String = DiagnosticsPrivacy.sanitizeText(
+        t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName,
+    )
 
     private fun emitProbeCore(event: String, phase: String, nodeCount: Int, startedAtMs: Long, error: String? = null) {
         val fields = linkedMapOf<String, Any?>(
@@ -2293,8 +2324,11 @@ public class SchedulerCoordinator(
             probeFactory.open(listOf(candidate.node), probePreferences(prefs))
         } catch (t: Throwable) {
             engine.completeSlot(snapshot, input.nowWallMs, jitter)
-            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "slot", "error" to t.javaClass.simpleName))
-            emitProbeCore("probe_core_closed", "slot", 1, probeCoreStartedMs, t.javaClass.simpleName)
+            emit(
+                "scheduler-events/1", "probe_core_failed",
+                mapOf("phase" to "slot", "error" to errorDetail(t), "errorClass" to t.javaClass.simpleName),
+            )
+            emitProbeCore("probe_core_closed", "slot", 1, probeCoreStartedMs, errorDetail(t))
             if (activeSignal === signal) activeSignal = null
             publishTaskCompleted("测速失败 ${plan.nodeName}：核心启动失败", snapshot)
             return SchedulerTickResult("probe_core_failed", message = "probe core failed: ${t.javaClass.simpleName}")

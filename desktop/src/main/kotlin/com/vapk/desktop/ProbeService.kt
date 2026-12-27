@@ -21,11 +21,13 @@ class DesktopProbeSession(
     nodes: List<ProxyNode>,
     preferences: RefreshPreferences,
 ) : ProbeSession {
+    private data class Started(val process: Process, val portsByKey: Map<String, Int>, val configFile: File)
+
     private val process: Process
     val portsByKey: Map<String, Int>
     private val configFile: File
-    private val logFile: File
-    private val resultLogFile: File
+    private val logFile: File = File(DesktopStore.dataDir(), "probe-xray.log")
+    private val resultLogFile: File = File(DesktopStore.dataDir(), "probe-results.log")
     private val delegate: SharedProbeSession
 
     @Volatile private var lockHeld = false
@@ -34,47 +36,83 @@ class DesktopProbeSession(
         require(nodes.isNotEmpty()) { "没有可测试的节点" }
         ProbeCoreMutex.acquire()
         lockHeld = true
+        var startedSession: Started? = null
         try {
-            val basePort = LocalProbePorts.allocate(nodes.size)
-            val config = XrayConfigBuilder().buildProbePoolConfig(nodes, basePort)
-            portsByKey = config.portsByNodeKey
-            val id = java.util.UUID.randomUUID().toString().take(8)
-            configFile = File(DesktopStore.dataDir(), "probe-$id.json")
-            logFile = File(DesktopStore.dataDir(), "probe-xray.log")
             logFile.writeText("")
-            resultLogFile = File(DesktopStore.dataDir(), "probe-results.log")
             resultLogFile.appendText("--- probe session ${System.currentTimeMillis()} (${nodes.size} nodes) ---\n")
-            process = try {
-                XrayProcess.start(config.json, configFile, logFile)
-            } catch (e: Throwable) {
-                configFile.delete()
-                throw e
-            }
-            try {
-                LocalProbePorts.awaitListening(portsByKey.values, 8_000) { process.isAlive }
-            } catch (e: Throwable) {
-                XrayProcess.stop(process)
-                configFile.delete()
-                val tail = XrayProcess.logTail(logFile)
-                val reason = if (!process.isAlive) {
-                    "测速核心提前退出（exit=${runCatching { process.exitValue() }.getOrDefault(-1)}）"
-                } else {
-                    e.message ?: "测速核心启动失败"
-                }
-                throw IOException(reason + if (tail.isBlank()) "" else "\n$tail")
-            }
+            val started = startWithRetry(nodes)
+            startedSession = started
+            process = started.process
+            portsByKey = started.portsByKey
+            configFile = started.configFile
             delegate = SharedProbeSession(
                 portsByKey = portsByKey,
                 preferences = preferences,
                 onDiagnostic = ::logProbeDiagnostic,
             )
         } catch (t: Throwable) {
+            startedSession?.let { s ->
+                XrayProcess.stop(s.process)
+                deleteConfigFile(s.configFile)
+            }
             if (lockHeld) {
                 lockHeld = false
                 ProbeCoreMutex.release()
             }
             throw t
         }
+    }
+
+    private fun deleteConfigFile(file: File) {
+        val deleted = runCatching { file.delete() }.getOrDefault(false)
+        if (!deleted && file.exists()) {
+            runCatching { file.deleteOnExit() }
+        }
+    }
+
+    private fun startWithRetry(nodes: List<ProxyNode>): Started {
+        var lastError: Throwable? = null
+        val usedBases = HashSet<Int>()
+        for (attempt in 1..2) {
+            var basePort = -1
+            var configFile: File? = null
+            var process: Process? = null
+            try {
+                basePort = LocalProbePorts.allocate(nodes.size, excludeBases = usedBases)
+                usedBases.add(basePort)
+                val config = XrayConfigBuilder().buildProbePoolConfig(nodes, basePort)
+                val id = java.util.UUID.randomUUID().toString().take(8)
+                val cfgFile = File(DesktopStore.dataDir(), "probe-$id.json")
+                configFile = cfgFile
+                // Truncate per attempt so a failed attempt's tail reflects only the current process.
+                logFile.writeText("--- probe attempt $attempt basePort=$basePort ---\n")
+                val startedProcess = XrayProcess.start(config.json, cfgFile, logFile)
+                process = startedProcess
+                LocalProbePorts.awaitListening(
+                    config.portsByNodeKey.values,
+                    if (attempt == 1) 8_000L else 10_000L,
+                ) { startedProcess.isAlive }
+                return Started(startedProcess, config.portsByNodeKey, cfgFile)
+            } catch (e: Throwable) {
+                val proc = process
+                var reason = e.message ?: "测速核心启动失败"
+                if (proc != null) {
+                    val wasAlive = runCatching { proc.isAlive }.getOrDefault(false)
+                    val exitCode = if (!wasAlive) runCatching { proc.exitValue() }.getOrDefault(-1) else -1
+                    XrayProcess.stop(proc)
+                    if (!wasAlive) reason = "测速核心提前退出（exit=$exitCode）"
+                }
+                val tail = if (proc != null) XrayProcess.logTail(logFile) else ""
+                configFile?.let(::deleteConfigFile)
+                val portText = if (basePort > 0) " basePort=$basePort" else ""
+                lastError = IOException(
+                    "测速核心启动失败(attempt=$attempt$portText): $reason" +
+                        if (tail.isBlank()) "" else "\n$tail",
+                    e,
+                )
+            }
+        }
+        throw lastError ?: IOException("测速核心启动失败")
     }
 
     override fun probeQuick(node: ProxyNode): ProbeResult = delegate.probeQuick(node)
@@ -115,7 +153,7 @@ class DesktopProbeSession(
 
     override fun close() {
         runCatching { XrayProcess.stop(process) }
-        runCatching { configFile.delete() }
+        deleteConfigFile(configFile)
         if (lockHeld) {
             lockHeld = false
             ProbeCoreMutex.release()

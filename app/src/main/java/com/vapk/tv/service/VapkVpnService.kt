@@ -59,9 +59,10 @@ class VapkVpnService : VpnService() {
     private var activeBuildResult: XrayBuildResult? = null
     @Volatile private var stopping = false
     private val networkCallbackRegistered = AtomicBoolean(false)
+    @Volatile private var lastNetworkFingerprint: Int? = null
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            notifyNetworkChanged()
+            notifyNetworkChanged(network, capabilitiesOrNull(network))
         }
 
         override fun onLost(network: Network) {
@@ -69,34 +70,58 @@ class VapkVpnService : VpnService() {
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            // Only react to metered/validated changes; capability spam from our own VPN should
-            // not repeatedly schedule probes.
-            notifyNetworkChanged()
+            notifyNetworkChanged(network, networkCapabilities)
         }
     }
 
-    private fun notifyNetworkChanged() {
+    private fun capabilitiesOrNull(network: Network): NetworkCapabilities? {
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        return runCatching { cm?.getNetworkCapabilities(network) }.getOrNull()
+    }
+
+    private fun notifyNetworkChanged(network: Network, caps: NetworkCapabilities?) {
+        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+        // Only a validated, non-VPN default network should schedule probes. Unvalidated flapping
+        // cancels the in-flight slot instead of burning quota on a dead network.
+        if (caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            BackgroundUpdateManager.cancelScheduler("network_unvalidated")
+            return
+        }
+        if (caps != null) {
+            val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val roaming = if (Build.VERSION.SDK_INT >= 28) {
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
+            } else false
+            val fingerprint = (metered.hashCode() shl 1) xor roaming.hashCode()
+            if (fingerprint == lastNetworkFingerprint) return
+            lastNetworkFingerprint = fingerprint
+            if (metered || roaming) BackgroundUpdateManager.cancelScheduler("network_changed")
+        }
         val subId = activeSubscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return
         if (stopping || !isConnected()) return
         BackgroundUpdateManager.schedulerTick(applicationContext, subId)
     }
 
     private fun notifyNetworkLost() {
-        val subId = activeSubscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return
+        lastNetworkFingerprint = null
         if (stopping || !isConnected()) return
         BackgroundUpdateManager.cancelScheduler("network_lost")
-        BackgroundUpdateManager.schedulerTick(applicationContext, subId)
     }
 
     private fun registerNetworkCallback() {
         if (!networkCallbackRegistered.compareAndSet(false, true)) return
+        lastNetworkFingerprint = null
         runCatching {
             val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             cm.registerDefaultNetworkCallback(networkCallback)
-        }.onFailure { networkCallbackRegistered.set(false) }
+        }.onFailure {
+            networkCallbackRegistered.set(false)
+            lastNetworkFingerprint = null
+        }
     }
 
     private fun unregisterNetworkCallback() {
+        lastNetworkFingerprint = null
         if (!networkCallbackRegistered.compareAndSet(true, false)) return
         runCatching {
             val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

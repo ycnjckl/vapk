@@ -298,6 +298,11 @@ public class SchedulerCoordinator(
     private fun runBootstrap(input: SchedulerTickInput, snapshot: SchedulerSnapshot): SchedulerTickResult {
         val sub = store.loadSubscription(input.subscriptionId)
             ?: return SchedulerTickResult("failed", message = "未找到订阅")
+        if ((input.isRoaming && !policy.bootstrapAllowedOnRoaming) ||
+            (input.isMetered && !policy.bootstrapAllowedOnMetered)
+        ) {
+            return SchedulerTickResult("failed", message = "当前网络下已暂停节点测速")
+        }
         val prefs = preferencesProvider()
         val fetched = try {
             subscriptionServiceFactory().refresh(sub, 1)
@@ -313,11 +318,12 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
+        val singleReserve = policy.routineSampleBytes + policy.requestOverheadBytes * 2L + policy.latencyReserveBytes
         if (sub.quotaLimited && !engine.canAfford(
                 snapshot,
                 quotaLimited = true,
                 dailyBudgetMb = sub.dailyTestBudgetMb,
-                reserveBytes = policy.bootstrapMinReserveBytes,
+                reserveBytes = singleReserve,
                 nowWallMs = input.nowWallMs,
                 nowElapsedMs = input.nowElapsedMs,
                 localDayKey = input.localDayKey,
@@ -331,12 +337,34 @@ public class SchedulerCoordinator(
         val latencies = runScreeningPhase(candidates, prefs)
         engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
         engine.promoteNewQueue(snapshot, snapshot.activeNodeKey, input.nowWallMs)
-        val probeNodes = snapshot.admittedKeys.take(policy.bootstrapWaveSize).mapNotNull { key ->
+        val waveLimit = if (input.isRoaming || input.connected) 1 else policy.bootstrapWaveSize
+        var probeNodes = snapshot.admittedKeys.take(waveLimit).mapNotNull { key ->
             snapshot.candidates[key]?.node
         }
         if (probeNodes.isEmpty()) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "节点延迟筛选后均不可用")
+        }
+        var waveConcurrency = if (probeNodes.size == 1 || input.isRoaming || input.connected) {
+            1
+        } else {
+            policy.bootstrapWaveConcurrency
+        }
+        if (sub.quotaLimited && probeNodes.size > 1 && !engine.canAfford(
+                snapshot,
+                quotaLimited = true,
+                dailyBudgetMb = sub.dailyTestBudgetMb,
+                reserveBytes = policy.bootstrapMinReserveBytes,
+                nowWallMs = input.nowWallMs,
+                nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey,
+                bootId = input.bootId,
+            )
+        ) {
+            // Not enough budget for a 2-route wave: degrade to one route rather than skip.
+            probeNodes = probeNodes.take(1)
+            waveConcurrency = 1
+            emit("scheduler-events/1", "bootstrap_wave", mapOf("degraded" to "single_route"))
         }
         val results = LinkedHashMap<String, ProbeResult>()
         val signal = CancellationSignal()
@@ -349,7 +377,7 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "测速核心启动失败：${t.javaClass.simpleName}")
         }
         try {
-            val pool = Executors.newFixedThreadPool(minOf(policy.bootstrapWaveConcurrency, probeNodes.size.coerceAtLeast(1))) { r ->
+            val pool = Executors.newFixedThreadPool(minOf(waveConcurrency, probeNodes.size.coerceAtLeast(1))) { r ->
                 Thread(r, "vapk-bootstrap").apply { isDaemon = true }
             }
             try {
@@ -510,10 +538,6 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return deepResult
         }
-        runActiveCalibrationIfDue(input, sub)?.let { calResult ->
-            stateStore.saveSchedulerSnapshot(snapshot)
-            return calResult
-        }
         if (input.isRoaming) {
             engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.ROAMING_LIMIT, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
@@ -537,6 +561,13 @@ public class SchedulerCoordinator(
             engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.QUOTA_EXHAUSTED, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("hold_quota")
+        }
+        when (snapshot.state) {
+            SchedulerState.PAUSED, SchedulerState.BOOTSTRAP, SchedulerState.BOOTSTRAP_FAILED -> Unit
+            else -> runActiveCalibrationIfDue(input, sub)?.let { calResult ->
+                stateStore.saveSchedulerSnapshot(snapshot)
+                return calResult
+            }
         }
 
         val prefs = preferencesProvider()
@@ -593,7 +624,7 @@ public class SchedulerCoordinator(
 
     private fun runActiveCalibrationIfDue(input: SchedulerTickInput, sub: com.vapk.core.model.SubscriptionConfig): SchedulerTickResult? {
         if (!allowActiveCalibrationProvider()) return null
-        if (!input.currentHealthy) return null
+        if (input.manualRefresh || !input.currentHealthy || input.isRoaming || input.isMetered) return null
         val snapshot = lastLoadedSnapshot ?: return null
         val activeKey = runtime.activeNodeKey() ?: snapshot.activeNodeKey ?: return null
         val cand = snapshot.candidates[activeKey] ?: return null
@@ -630,7 +661,7 @@ public class SchedulerCoordinator(
                 autoSelect = store.loadAutoSelect(), allowActiveCalibration = true,
             )
             if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
-            if (!res.complete) cand.lastTestedAtMs = input.nowWallMs
+            if (!res.complete && res.errorClass != ErrorClass.CANCELLED) cand.lastTestedAtMs = input.nowWallMs
             emit(
                 "probe-samples/1", "probe_sample",
                 mapOf(
@@ -890,8 +921,9 @@ public class SchedulerCoordinator(
         nowWallMs: Long,
     ): NodeSample {
         val ok = result.complete
+        val aborted = !ok && result.errorClass == ErrorClass.CANCELLED
         val speed = if (ok) result.score.speedMbps else 0.0
-        val bytes = if (ok) result.bytesRead else 0L
+        val bytes = result.bytesRead.coerceAtLeast(0L)
         val duration = result.metrics.downloadDurationMs
         val latency = result.metrics.latencyMs.takeIf { it > 0L } ?: -1L
         return NodeSample(
@@ -914,7 +946,7 @@ public class SchedulerCoordinator(
             responseDurationMs = result.responseDurationMs,
             totalMs = result.totalMs,
             environment = result.environment,
-            outcome = if (ok) SampleOutcome.COMMITTED else SampleOutcome.DISCARDED_ABORTED,
+            outcome = if (aborted) SampleOutcome.DISCARDED_ABORTED else SampleOutcome.COMMITTED,
             errorClass = result.errorClass,
             timestampMs = nowWallMs,
             complete = ok,

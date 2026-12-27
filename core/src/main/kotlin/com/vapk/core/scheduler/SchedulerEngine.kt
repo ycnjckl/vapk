@@ -535,7 +535,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         }
         val lastEligible = activeState?.lastEligible ?: false
         val lastStable = activeState?.lastStable ?: false
-        val manualLocked = snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
+        val manualLocked = !autoSelect && snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
         val inDwell = (activeState?.lastSwitchSuccessAtMs ?: 0L) > 0L &&
             nowMs - activeState!!.lastSwitchSuccessAtMs < policy.minDwellMs
         val inCooldown = candidate.switchCooldownUntilMs > nowMs
@@ -752,7 +752,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             else -> activeState.lastScore
         }
         val lastSpeed = activeState?.lastDecisionSpeedMbps ?: 0.0
-        val manualLocked = snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
+        val manualLocked = !autoSelect && snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
         val sample = candidate.validSamples.lastOrNull { it.testKind == SampleKind.ROUTINE }
         val speed = sample?.speedMbps ?: 0.0
         val score = sample?.let { candidate.routineScore } ?: 0.0

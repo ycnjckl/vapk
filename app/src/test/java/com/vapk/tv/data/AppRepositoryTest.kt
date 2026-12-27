@@ -338,7 +338,8 @@ class AppRepositoryTest {
         assertNull(AppRepository.getManualNodeKey(sub))
         assertNull(AppRepository.getLastGoodNodeKey(sub))
         assertEquals(0L, AppRepository.getTestBytesUsedToday(sub))
-        assertEquals("keep-key", AppRepository.getManualNodeKey("sub-test-2"))
+        assertNull(AppRepository.getManualNodeKey("sub-test-2"))
+        assertEquals("keep-key", AppRepository.getAutoSelectedNodeKey("sub-test-2"))
         assertEquals(55L, AppRepository.getProfileLastUpdate("sub-test-2", pidA))
 
         AppRepository.setActiveSubscriptionId(sub)
@@ -368,6 +369,20 @@ class AppRepositoryTest {
         AppRepository.saveProfileScores(sub, pidA, listOf(score(nodeA)))
         AppRepository.saveNodeCatalog(sub, NodeCatalogSnapshot(nodes = listOf(nodeA)))
         assertFalse("late writes must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
+    }
+
+    @Test
+    fun legacyManualKeyMigratesToAutoSelectedAndManualLockIsSeparate() {
+        AppRepository.setManualNodeKey(sub, "legacy-auto-key")
+        assertNull(AppRepository.getManualNodeKey(sub))
+        assertEquals("legacy-auto-key", AppRepository.getAutoSelectedNodeKey(sub))
+        assertFalse(prefs.data.keys.contains("manual_node_$sub"))
+
+        val prefsNow = AppRepository.loadPreferences()
+        AppRepository.savePreferences(prefsNow.copy(autoSelect = false))
+        AppRepository.setManualNodeKey(sub, "manual-lock-key")
+        assertEquals("manual-lock-key", AppRepository.getManualNodeKey(sub))
+        assertEquals("legacy-auto-key", AppRepository.getAutoSelectedNodeKey(sub))
     }
 
     @Test

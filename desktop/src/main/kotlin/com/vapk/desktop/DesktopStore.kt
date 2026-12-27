@@ -294,6 +294,7 @@ object DesktopStore {
             val k = key.toString()
             when {
                 k == "manual_$id" -> st.remove(key)
+                k == "autoSelected_$id" -> st.remove(key)
                 k == "lastGood_$id" -> st.remove(key)
                 k == "testDate_$id" -> st.remove(key)
                 k == "testBytes_$id" -> st.remove(key)
@@ -317,6 +318,7 @@ object DesktopStore {
             val k = key.toString()
             when {
                 k == "manual_$id" -> st.remove(key)
+                k == "autoSelected_$id" -> st.remove(key)
                 k == "lastGood_$id" -> st.remove(key)
                 k == "testDate_$id" -> st.remove(key)
                 k == "testBytes_$id" -> st.remove(key)
@@ -360,9 +362,31 @@ object DesktopStore {
     }
 
     @Synchronized
-    fun getManualNodeKey(subId: String): String? = stateGet("manual_$subId")
+    fun getManualNodeKey(subId: String): String? {
+        migrateLegacyManualIfAuto(subId)
+        return stateGet("manual_$subId")
+    }
+
     @Synchronized
     fun setManualNodeKey(subId: String, key: String?) = stateSet("manual_$subId", key)
+
+    @Synchronized
+    fun getAutoSelectedNodeKey(subId: String): String? {
+        migrateLegacyManualIfAuto(subId)
+        return stateGet("autoSelected_$subId")
+    }
+
+    @Synchronized
+    fun setAutoSelectedNodeKey(subId: String, key: String?) = stateSet("autoSelected_$subId", key)
+
+    private fun migrateLegacyManualIfAuto(subId: String) {
+        val st = loadProps(stateFile)
+        val manual = st.getProperty("manual_$subId") ?: return
+        if (!loadPrefs().autoSelect) return
+        st.remove("manual_$subId")
+        st.setProperty("autoSelected_$subId", manual)
+        saveProps(stateFile, st)
+    }
     @Synchronized
     fun getLastGoodNodeKey(subId: String): String? = stateGet("lastGood_$subId")
     @Synchronized

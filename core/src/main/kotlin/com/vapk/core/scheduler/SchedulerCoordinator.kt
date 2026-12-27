@@ -239,13 +239,22 @@ public class SchedulerCoordinator(
             return false
         }
         val key = nodeKey ?: runtime.activeNodeKey() ?: return false
-        val snapshot = lastLoadedSnapshot
-        if (snapshot != null) {
-            val sub = store.loadSubscription(snapshot.subscriptionId)
+        val activeSubId = lastLoadedSnapshot?.subscriptionId ?: store.getActiveSubscriptionId()
+        val snapshot = lastLoadedSnapshot ?: run {
+            val pid = (store.currentProfileResolution() as? ProfileResolution.Resolved)?.profileId
+            if (activeSubId != null && pid != null) stateStore.loadSchedulerSnapshot(activeSubId, pid) else null
+        }
+        if (activeSubId != null) {
+            val sub = store.loadSubscription(activeSubId)
             if (sub != null && sub.quotaLimited) {
                 val budgetBytes = sub.dailyTestBudgetMb.coerceAtLeast(0).toLong() * 1024L * 1024L
-                if (budgetBytes <= 0L || snapshot.budget.usedBytes + policy.deepWindowReserveBytes > budgetBytes) {
-                    emit("scheduler-events/1", "deep_window_rejected", mapOf("reason" to "budget", "reserveBytes" to policy.deepWindowReserveBytes))
+                val usedBytes = snapshot?.takeIf { it.budget.dayKey.isNotEmpty() }?.budget?.usedBytes
+                    ?: store.getTestBytesUsedToday(activeSubId)
+                if (budgetBytes <= 0L || usedBytes + policy.deepWindowReserveBytes > budgetBytes) {
+                    emit(
+                        "scheduler-events/1", "deep_window_rejected",
+                        mapOf("reason" to "budget", "reserveBytes" to policy.deepWindowReserveBytes, "usedBytes" to usedBytes),
+                    )
                     return false
                 }
             }
@@ -343,7 +352,9 @@ public class SchedulerCoordinator(
             }
             val ok = runDeepSample(node, key, snapshot, sub, input)
             if (!ok) {
-                stopDeepWindow("probe_failed")
+                // A single failed diagnostic sample does not end the explicit window; wait for the
+                // next 2-minute sample or another stop condition (budget/network/switch/expiry).
+                deepLastSampleAtMs = now
                 return SchedulerTickResult("deep_probe_failed")
             }
             deepLastSampleAtMs = now
@@ -404,10 +415,11 @@ public class SchedulerCoordinator(
             return false
         }
         return try {
-            val res = session.probeRoutine(node, signal)
+            val res = session.probeDeep(node, signal)
             val bytes = res.bytesRead.coerceAtLeast(0L)
             chargeProbeResult(snapshot, res, input)
-            deepBytes += res.bytesRead.coerceAtLeast(0L) + policy.requestOverheadBytes
+            deepBytes += bytes + policy.requestOverheadBytes *
+                (res.attempts.coerceAtLeast(1) + res.redirectCount.coerceAtLeast(0) + 1).toLong()
             emit(
                 "probe-samples/1", "probe_sample",
                 mapOf(
@@ -637,6 +649,7 @@ public class SchedulerCoordinator(
         // user cleared or changed the manual key outside the node-switch path.
         val manualKey = store.getManualNodeKey(input.subscriptionId)
         snapshot.manualNodeKey = manualKey
+        store.getAutoSelectedNodeKey(input.subscriptionId)?.let { snapshot.autoSelectedNodeKey = it }
         val autoSelect = store.loadAutoSelect()
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
         val selected = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
@@ -909,6 +922,7 @@ public class SchedulerCoordinator(
         snapshot.ownerSessionId = sessionId
         snapshot.ownerBootId = input.bootId
         snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
+        store.getAutoSelectedNodeKey(input.subscriptionId)?.let { snapshot.autoSelectedNodeKey = it }
         if (!input.connected) {
             stopDeepWindow("vpn_disconnected")
             transitionState(snapshot, SchedulerState.IDLE, null, input.nowWallMs, "disconnected")

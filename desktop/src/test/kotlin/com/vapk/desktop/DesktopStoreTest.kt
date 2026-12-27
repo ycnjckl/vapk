@@ -334,7 +334,8 @@ class DesktopStoreTest {
         assertNull(DesktopStore.getManualNodeKey(sub))
         assertNull(DesktopStore.getLastGoodNodeKey(sub))
         assertEquals(0L, DesktopStore.getTestBytesUsedToday(sub))
-        assertEquals("keep-key", DesktopStore.getManualNodeKey("sub-test-2"))
+        assertNull(DesktopStore.getManualNodeKey("sub-test-2"))
+        assertEquals("keep-key", DesktopStore.getAutoSelectedNodeKey("sub-test-2"))
         assertEquals(55L, DesktopStore.getProfileLastUpdate("sub-test-2", pidA))
 
         // Deleting the active subscription does clear active state.
@@ -365,6 +366,22 @@ class DesktopStoreTest {
         DesktopStore.saveProfileScores(sub, pidA, listOf(score(nodeA)))
         DesktopStore.saveNodeCatalog(sub, NodeCatalogSnapshot(nodes = listOf(nodeA)))
         assertFalse("late writes must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
+    }
+
+    @Test
+    fun legacyManualKeyMigratesToAutoSelectedAndManualLockIsSeparate() {
+        DesktopStore.setManualNodeKey(sub, "legacy-auto-key")
+        assertNull(DesktopStore.getManualNodeKey(sub))
+        assertEquals("legacy-auto-key", DesktopStore.getAutoSelectedNodeKey(sub))
+        val props = java.util.Properties()
+        java.io.FileInputStream(File(dir, "state.properties")).use { props.load(it) }
+        assertFalse(props.containsKey("manual_$sub"))
+
+        val prefsNow = DesktopStore.loadPrefs()
+        DesktopStore.savePrefs(prefsNow.copy(autoSelect = false))
+        DesktopStore.setManualNodeKey(sub, "manual-lock-key")
+        assertEquals("manual-lock-key", DesktopStore.getManualNodeKey(sub))
+        assertEquals("legacy-auto-key", DesktopStore.getAutoSelectedNodeKey(sub))
     }
 
     @Test

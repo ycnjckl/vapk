@@ -58,6 +58,7 @@ object AppRepository {
     private const val KEY_POOL_PREFIX = "pool_"
     private const val KEY_SCORES_PREFIX = "scores_"
     private const val KEY_MANUAL_NODE_PREFIX = "manual_node_"
+    private const val KEY_AUTO_NODE_PREFIX = "auto_node_"
     private const val KEY_RULE_UPDATED = "rule_updated_at"
     private const val KEY_LAST_UPDATE_PREFIX = "last_update_"
     private const val KEY_LAST_GOOD_PREFIX = "last_good_"
@@ -225,6 +226,7 @@ object AppRepository {
             .remove(KEY_POOL_PREFIX + id)
             .remove(KEY_SCORES_PREFIX + id)
             .remove(KEY_MANUAL_NODE_PREFIX + id)
+            .remove(KEY_AUTO_NODE_PREFIX + id)
             .remove(KEY_LAST_UPDATE_PREFIX + id)
             .remove(KEY_LAST_GOOD_PREFIX + id)
             .remove("test_date_$id")
@@ -249,6 +251,7 @@ object AppRepository {
             .remove(KEY_POOL_PREFIX + id)
             .remove(KEY_SCORES_PREFIX + id)
             .remove(KEY_MANUAL_NODE_PREFIX + id)
+            .remove(KEY_AUTO_NODE_PREFIX + id)
             .remove(KEY_LAST_UPDATE_PREFIX + id)
             .remove(KEY_LAST_GOOD_PREFIX + id)
             .remove("test_date_$id")
@@ -615,7 +618,33 @@ object AppRepository {
     }
 
     @Synchronized
-    fun getManualNodeKey(subscriptionId: String): String? = prefs.getString(KEY_MANUAL_NODE_PREFIX + subscriptionId, null)
+    fun getManualNodeKey(subscriptionId: String): String? {
+        migrateLegacyManualIfAuto(subscriptionId)
+        return prefs.getString(KEY_MANUAL_NODE_PREFIX + subscriptionId, null)
+    }
+
+    fun getAutoSelectedNodeKey(subscriptionId: String): String? {
+        migrateLegacyManualIfAuto(subscriptionId)
+        return prefs.getString(KEY_AUTO_NODE_PREFIX + subscriptionId, null)
+    }
+
+    fun setAutoSelectedNodeKey(subscriptionId: String, key: String?) {
+        val editor = prefs.edit()
+        if (key == null) editor.remove(KEY_AUTO_NODE_PREFIX + subscriptionId)
+        else editor.putString(KEY_AUTO_NODE_PREFIX + subscriptionId, key)
+        editor.apply()
+    }
+
+    /** Legacy single manual_node_* was written by auto mode; split it on first access. */
+    private fun migrateLegacyManualIfAuto(subscriptionId: String) {
+        val manualKey = KEY_MANUAL_NODE_PREFIX + subscriptionId
+        val legacy = prefs.getString(manualKey, null) ?: return
+        if (!loadPreferences().autoSelect) return
+        prefs.edit()
+            .putString(KEY_AUTO_NODE_PREFIX + subscriptionId, legacy)
+            .remove(manualKey)
+            .apply()
+    }
 
     @Synchronized
     fun setManualNodeKey(subscriptionId: String, key: String?) {

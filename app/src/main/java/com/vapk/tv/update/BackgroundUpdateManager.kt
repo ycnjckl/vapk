@@ -103,6 +103,12 @@ object BackgroundUpdateManager {
         override fun setManualNodeKey(subscriptionId: String, key: String?) =
             AppRepository.setManualNodeKey(subscriptionId, key)
 
+        override fun getAutoSelectedNodeKey(subscriptionId: String): String? =
+            AppRepository.getAutoSelectedNodeKey(subscriptionId)
+
+        override fun setAutoSelectedNodeKey(subscriptionId: String, key: String?) =
+            AppRepository.setAutoSelectedNodeKey(subscriptionId, key)
+
         override fun getLastGoodNodeKey(subscriptionId: String): String? =
             AppRepository.getLastGoodNodeKey(subscriptionId)
 
@@ -195,7 +201,7 @@ object BackgroundUpdateManager {
         ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty()
     }.getOrDefault("")
 
-    private val diagnosticsWriter by lazy {
+    private val diagnosticsWriterLazy = lazy {
         DiagnosticsFileWriter(
             dir = File(VapkRuntime.context().filesDir, "diagnostics"),
             enabled = { AppRepository.loadPreferences().diagnosticsEnabled },
@@ -209,6 +215,7 @@ object BackgroundUpdateManager {
             ),
         )
     }
+    private val diagnosticsWriter: DiagnosticsFileWriter get() = diagnosticsWriterLazy.value
     private val diagnostics = DiagnosticsSink { schema, event, fields ->
         if (AppRepository.loadPreferences().diagnosticsEnabled) {
             DiagnosticsPrivacy.configureInstallSalt(AppRepository.installSalt())
@@ -355,7 +362,11 @@ object BackgroundUpdateManager {
                     }
                 }
                 val pool = AppRepository.loadEffectivePool(subscriptionId)
-                val bestKey = AppRepository.getManualNodeKey(subscriptionId)
+                val bestKey = if (AppRepository.loadPreferences().autoSelect) {
+                    AppRepository.getAutoSelectedNodeKey(subscriptionId)
+                } else {
+                    AppRepository.getManualNodeKey(subscriptionId)
+                }
                 val outcome = RefreshOutcome(
                     subscriptionId = subscriptionId,
                     profileId = profileId,
@@ -454,6 +465,22 @@ object BackgroundUpdateManager {
                 schedulerQueued.set(false)
             }
         }
+    }
+
+    fun diagnosticsDir(): File = File(VapkRuntime.context().filesDir, "diagnostics")
+
+    fun flushDiagnostics() {
+        if (diagnosticsWriterLazy.isInitialized()) runCatching { diagnosticsWriter.flushPending() }
+    }
+
+    fun clearDiagnostics(): Boolean {
+        val ok = if (diagnosticsWriterLazy.isInitialized()) {
+            diagnosticsWriter.clearAll()
+        } else {
+            com.vapk.core.scheduler.DiagnosticsExporter.clearAll(diagnosticsDir())
+        }
+        emitDiagnostic("scheduler-events/1", "diagnostics_cleared", mapOf("cleared" to ok))
+        return ok
     }
 
     /** Structured local diagnostics (no-op unless the user enabled diagnostics). */

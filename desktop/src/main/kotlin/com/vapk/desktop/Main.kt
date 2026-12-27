@@ -369,6 +369,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
+            DesktopController.flushDiagnostics()
             val dir = File(DesktopStore.dataDir(), "diagnostics")
             val out = File(DesktopStore.dataDir(), "vapk-diagnostics-${System.currentTimeMillis()}.zip")
             val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(
@@ -392,8 +393,13 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         })
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("清除全部诊断数据") {
-            com.vapk.core.scheduler.DiagnosticsExporter.clearAll(File(DesktopStore.dataDir(), "diagnostics"))
-            JOptionPane.showMessageDialog(this, "诊断数据已清除", "诊断", JOptionPane.INFORMATION_MESSAGE)
+            val ok = DesktopController.clearDiagnostics()
+            JOptionPane.showMessageDialog(
+                this,
+                if (ok) "诊断数据已清除" else "清除失败：部分文件可能仍被占用",
+                "诊断",
+                JOptionPane.INFORMATION_MESSAGE,
+            )
         })
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("开始深度诊断（15分钟，仅当前节点）") {

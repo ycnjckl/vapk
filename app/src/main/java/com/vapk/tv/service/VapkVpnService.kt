@@ -469,7 +469,7 @@ class VapkVpnService : VpnService() {
     /** Only automatic selection may update the global manual lock / last-good keys. */
     private fun recordAutoSelection(subscriptionId: String, key: String) {
         if (!AppRepository.loadPreferences().autoSelect) return
-        AppRepository.setManualNodeKey(subscriptionId, key)
+        AppRepository.setAutoSelectedNodeKey(subscriptionId, key)
         AppRepository.setLastGoodNodeKey(subscriptionId, key)
     }
 
@@ -826,6 +826,7 @@ class VapkVpnService : VpnService() {
             "scheduler-events/1", "lifecycle_event",
             mapOf("action" to "vpn_stopped"),
         )
+        BackgroundUpdateManager.stopDeepDiagnostics()
         BackgroundUpdateManager.cancelScheduler("vpn_stop")
         stopPeriodicTasks()
         stopping = true

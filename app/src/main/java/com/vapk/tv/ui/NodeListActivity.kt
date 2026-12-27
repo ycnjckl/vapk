@@ -74,6 +74,12 @@ class NodeListActivity : Activity() {
                 Toast.makeText(this, "已切换为手动锁定模式", Toast.LENGTH_SHORT).show()
             } else {
                 AppRepository.savePreferences(p.copy(autoSelect = true))
+                if (sub != null) {
+                    AppRepository.setManualNodeKey(sub.id, null)
+                    VapkRuntime.state().activeNodeKey?.let { key ->
+                        BackgroundUpdateManager.recordManualSwitch(sub.id, key)
+                    }
+                }
                 Toast.makeText(this, "已恢复自动选择，刷新/重连后按测速结果自动切换", Toast.LENGTH_SHORT).show()
             }
             reload()

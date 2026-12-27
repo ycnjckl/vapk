@@ -233,6 +233,33 @@ class SharedProbeSessionTest {
     }
 
     @Test
+    fun deepProbeUses256kTenSecondSingleAttempt() {
+        var calls = 0
+        var seenTimeout = -1
+        var seenMaxBytes = -1L
+        val session = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39010),
+            preferences = prefs,
+            request = { _, _, readBody, maxBytes, timeoutMs, _ ->
+                if (!readBody) {
+                    HttpProbeResult(status = 204, bytesRead = 0, totalMs = 800, responseDurationMs = 150)
+                } else {
+                    calls++
+                    seenTimeout = timeoutMs
+                    seenMaxBytes = maxBytes
+                    throw IOException("reset")
+                }
+            },
+        )
+        val result = session.probeDeep(node)
+        assertEquals(1, calls)
+        assertEquals(10_000, seenTimeout)
+        assertEquals(256_000L, seenMaxBytes)
+        assertFalse(result.complete)
+        assertEquals(com.vapk.core.scheduler.ErrorClass.CONNECTION_RESET, result.errorClass)
+    }
+
+    @Test
     fun serverTruncatedBodyFailsWithoutRetryAndClientCapSucceeds() {
         var calls = 0
         val truncated = SharedProbeSession(

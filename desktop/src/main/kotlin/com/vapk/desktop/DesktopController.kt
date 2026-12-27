@@ -175,6 +175,12 @@ object DesktopController {
         override fun setManualNodeKey(subscriptionId: String, key: String?) =
             DesktopStore.setManualNodeKey(subscriptionId, key)
 
+        override fun getAutoSelectedNodeKey(subscriptionId: String): String? =
+            DesktopStore.getAutoSelectedNodeKey(subscriptionId)
+
+        override fun setAutoSelectedNodeKey(subscriptionId: String, key: String?) =
+            DesktopStore.setAutoSelectedNodeKey(subscriptionId, key)
+
         override fun getLastGoodNodeKey(subscriptionId: String): String? =
             DesktopStore.getLastGoodNodeKey(subscriptionId)
 
@@ -315,6 +321,20 @@ object DesktopController {
         currentHealthy = true,
     )
 
+    fun flushDiagnostics() {
+        if (diagnosticsWriterLazy.isInitialized()) runCatching { diagnosticsWriter.flushPending() }
+    }
+
+    fun clearDiagnostics(): Boolean {
+        val ok = if (diagnosticsWriterLazy.isInitialized()) {
+            diagnosticsWriter.clearAll()
+        } else {
+            com.vapk.core.scheduler.DiagnosticsExporter.clearAll(File(DesktopStore.dataDir(), "diagnostics"))
+        }
+        emitDiagnostic("scheduler-events/1", "diagnostics_cleared", mapOf("cleared" to ok))
+        return ok
+    }
+
     /** Structured local diagnostics (no-op unless the user enabled diagnostics). */
     fun emitDiagnostic(schema: String, event: String, fields: Map<String, Any?>) {
         runCatching { diagnostics.emit(schema, event, fields) }
@@ -378,6 +398,10 @@ object DesktopController {
         schedulerExecutor.execute {
             runCatching { schedulerCoordinator.stopDeepWindow("manual") }
         }
+    }
+
+    private fun stopDeepDiagnosticsNow(reason: String) {
+        runCatching { schedulerCoordinator.stopDeepWindow(reason) }
     }
 
     fun cancelScheduler(reason: String) {
@@ -454,6 +478,7 @@ object DesktopController {
     fun shutdown() {
         if (shuttingDown) return
         shuttingDown = true
+        runCatching { schedulerCoordinator.stopDeepWindow("shutdown") }
         emitDiagnostic(
             "scheduler-events/1", "lifecycle_event",
             mapOf("action" to "desktop_shutdown", "sessionId" to desktopBootId),
@@ -594,11 +619,9 @@ object DesktopController {
                     activeSubId = sub.id
                     activeProfileId = profileId
                     activePoolProfileId = profileId
-                    if (profileMatches(profileId)) {
-                        if (prefs.autoSelect) {
-                            DesktopStore.setManualNodeKey(sub.id, key)
-                            DesktopStore.setLastGoodNodeKey(sub.id, key)
-                        }
+                    if (profileMatches(profileId) && prefs.autoSelect) {
+                        DesktopStore.setAutoSelectedNodeKey(sub.id, key)
+                        DesktopStore.setLastGoodNodeKey(sub.id, key)
                     }
                     val score = scores.firstOrNull { it.nodeKey == key }
                     DesktopRuntime.update {
@@ -675,6 +698,7 @@ object DesktopController {
     }
 
     fun disconnect() {
+        runCatching { schedulerCoordinator.stopDeepWindow("vpn_disconnected") }
         pendingConnect = false
         activeProfileId = null
         activePoolProfileId = null
@@ -1023,7 +1047,7 @@ object DesktopController {
 
     private fun recordAutoSelection(subscriptionId: String, key: String) {
         if (!DesktopStore.loadPrefs().autoSelect) return
-        DesktopStore.setManualNodeKey(subscriptionId, key)
+        DesktopStore.setAutoSelectedNodeKey(subscriptionId, key)
         DesktopStore.setLastGoodNodeKey(subscriptionId, key)
     }
 
@@ -1190,7 +1214,11 @@ object DesktopController {
                     }
                 }
                 val pool = DesktopStore.loadEffectivePool(subscriptionId)
-                val bestKey = DesktopStore.getManualNodeKey(subscriptionId)
+                val bestKey = if (DesktopStore.loadPrefs().autoSelect) {
+                    DesktopStore.getAutoSelectedNodeKey(subscriptionId)
+                } else {
+                    DesktopStore.getManualNodeKey(subscriptionId)
+                }
                 val bestScore = bestKey?.let { key ->
                     DesktopStore.loadProfileScores(subscriptionId, profileId).firstOrNull { it.nodeKey == key }
                 }
@@ -1370,7 +1398,13 @@ object DesktopController {
                 activePoolProfileId = profileId
                 activeSubId = sub.id
                 activeProfileId = profileId
-                if (updateManualKey) DesktopStore.setManualNodeKey(subscriptionId, nodeKey)
+                if (updateManualKey) {
+                    if (DesktopStore.loadPrefs().autoSelect) {
+                        DesktopStore.setAutoSelectedNodeKey(subscriptionId, nodeKey)
+                    } else {
+                        DesktopStore.setManualNodeKey(subscriptionId, nodeKey)
+                    }
+                }
                 val score = DesktopStore.loadProfileScores(subscriptionId, profileId)
                     .firstOrNull { it.nodeKey == nodeKey }
                 DesktopRuntime.update {
@@ -1433,11 +1467,15 @@ object DesktopController {
         val prefs = DesktopStore.loadPrefs()
         val sub = DesktopStore.activeSubscription()
         if (!enabled && sub != null) {
-            val key = DesktopRuntime.state().activeNodeKey ?: DesktopStore.getManualNodeKey(sub.id)
+            val key = DesktopRuntime.state().activeNodeKey
+                ?: DesktopStore.getAutoSelectedNodeKey(sub.id)
+                ?: DesktopStore.getManualNodeKey(sub.id)
             if (key != null) {
                 DesktopStore.setManualNodeKey(sub.id, key)
                 recordManualSwitch(sub.id, DesktopStore.currentProfileId(), key)
             }
+        } else if (enabled && sub != null) {
+            DesktopStore.setManualNodeKey(sub.id, null)
         }
         DesktopStore.savePrefs(prefs.copy(autoSelect = enabled))
         DesktopRuntime.update { it.copy(lastError = null) }
@@ -1470,6 +1508,7 @@ object DesktopController {
     }
 
     fun deleteSubscription(id: String) {
+        stopDeepDiagnosticsNow("subscription_deleted")
         cancelScheduler("subscription_deleted")
         emitDiagnostic(
             "scheduler-events/1", "subscription_deleted",
@@ -1490,6 +1529,7 @@ object DesktopController {
 
     fun setActiveSubscription(id: String) {
         val previousId = DesktopStore.getActiveSubscriptionId()
+        stopDeepDiagnosticsNow("subscription_switch")
         cancelScheduler("subscription_switch")
         emitDiagnostic(
             "scheduler-events/1", "subscription_switch",
@@ -1550,6 +1590,15 @@ object DesktopController {
     fun savePreferences(newPrefs: DesktopPrefs) {
         val old = DesktopStore.loadPrefs()
         DesktopStore.savePrefs(newPrefs)
+        val activeSub = DesktopStore.activeSubscription()
+        if (activeSub != null && old.autoSelect != newPrefs.autoSelect) {
+            if (newPrefs.autoSelect) {
+                DesktopStore.setManualNodeKey(activeSub.id, null)
+            } else {
+                val key = DesktopRuntime.state().activeNodeKey ?: DesktopStore.getAutoSelectedNodeKey(activeSub.id)
+                if (key != null) DesktopStore.setManualNodeKey(activeSub.id, key)
+            }
+        }
         val changedKeys = ArrayList<String>()
         if (old.autoConnect != newPrefs.autoConnect) changedKeys.add("autoConnect")
         if (old.autoSelect != newPrefs.autoSelect) changedKeys.add("autoSelect")

@@ -13,6 +13,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.vapk.tv.data.AppRepository
 import com.vapk.core.config.PreferenceMigrations
+import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.xray.XrayNative
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,6 +122,7 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(allowActiveCalibration)
         advancedContainer.addView(helper("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
         advancedContainer.addView(UiKit.actionButton(this, "导出诊断包（脱敏）") {
+            com.vapk.tv.update.BackgroundUpdateManager.flushDiagnostics()
             val dir = java.io.File(filesDir, "diagnostics")
             val out = java.io.File(getExternalFilesDir(null) ?: filesDir, "vapk-diagnostics-${System.currentTimeMillis()}.zip")
             val appVersion = runCatching {
@@ -145,8 +147,12 @@ class SettingsActivity : Activity() {
                 .show()
         })
         advancedContainer.addView(UiKit.actionButton(this, "清除全部诊断数据") {
-            com.vapk.core.scheduler.DiagnosticsExporter.clearAll(java.io.File(filesDir, "diagnostics"))
-            Toast.makeText(this, "诊断数据已清除", Toast.LENGTH_SHORT).show()
+            val ok = com.vapk.tv.update.BackgroundUpdateManager.clearDiagnostics()
+            Toast.makeText(
+                this,
+                if (ok) "诊断数据已清除" else "清除失败：部分文件可能仍被占用",
+                Toast.LENGTH_SHORT,
+            ).show()
         })
         advancedContainer.addView(UiKit.actionButton(this, "开始深度诊断（15分钟，仅当前节点）") {
             AlertDialog.Builder(this)
@@ -272,6 +278,15 @@ class SettingsActivity : Activity() {
             allowActiveCalibration = allowActiveCalibration.isChecked,
         )
         AppRepository.savePreferences(p)
+        val activeSubId = AppRepository.getActiveSubscriptionId()
+        if (activeSubId != null && old.autoSelect != p.autoSelect) {
+            if (p.autoSelect) {
+                AppRepository.setManualNodeKey(activeSubId, null)
+            } else {
+                val key = VapkRuntime.state().activeNodeKey ?: AppRepository.getAutoSelectedNodeKey(activeSubId)
+                if (key != null) AppRepository.setManualNodeKey(activeSubId, key)
+            }
+        }
         val changedKeys = ArrayList<String>()
         if (old.autoStart != p.autoStart) changedKeys.add("autoStart")
         if (old.autoConnect != p.autoConnect) changedKeys.add("autoConnect")

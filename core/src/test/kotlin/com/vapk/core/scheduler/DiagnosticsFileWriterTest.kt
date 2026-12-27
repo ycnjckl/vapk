@@ -119,6 +119,50 @@ class DiagnosticsFileWriterTest {
     }
 
     @Test
+    fun activeWriterFlushesBeforeExportAndClearResetsHandlesAndFiles() {
+        val dir = tempDir()
+        val out = File(dir.parentFile, "active-export-${System.nanoTime()}.zip")
+        val writer = DiagnosticsFileWriter(dir = dir, clock = { 1_760_000_000_000L })
+        try {
+            writer.emit("scheduler-events/1", "before_export", mapOf("slotId" to "s1"))
+            writer.flushPending()
+            assertTrue(DiagnosticsExporter.exportZip(dir, out, platform = "android"))
+            ZipFile(out).use { zip ->
+                val text = zip.entries().asSequence()
+                    .filter { it.name.endsWith(".jsonl") }
+                    .joinToString("\n") { e -> zip.getInputStream(e).bufferedReader().readText() }
+                assertTrue(text.contains("before_export"))
+            }
+            assertTrue(writer.clearAll())
+            val leftover = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.size ?: 0
+            assertEquals(0, leftover)
+            writer.emit("scheduler-events/1", "after_clear", mapOf("slotId" to "s2"))
+            writer.flushPending()
+            val newText = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }!!
+                .joinToString("\n") { it.readText() }
+            assertTrue(newText.contains("after_clear"))
+            assertFalse(newText.contains("before_export"))
+            assertTrue(File(dir, "meta.json").isFile)
+        } finally {
+            writer.close()
+            out.delete()
+        }
+    }
+
+    @Test
+    fun exporterRefusesEmptyOrMissingDirectory() {
+        val dir = tempDir()
+        val out = File(dir.parentFile, "empty-export-${System.nanoTime()}.zip")
+        try {
+            assertFalse(DiagnosticsExporter.exportZip(dir, out))
+            assertFalse(out.exists())
+        } finally {
+            dir.deleteRecursively()
+            out.delete()
+        }
+    }
+
+    @Test
     fun disabledWriterCreatesNoDirectoryOrFilesAndSeesNoEvents() {
         val parent = tempDir()
         val dir = File(parent, "diagnostics")

@@ -70,6 +70,9 @@ class AndroidProbeSession(
     override fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
         delegate.probeConfirm(node, signal)
 
+    override fun probeDeep(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
+        delegate.probeDeep(node, signal)
+
     override fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): Long =
         delegate.probeLatency(node, signal)
 

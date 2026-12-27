@@ -31,7 +31,12 @@ class DiagnosticsFileWriter(
     private val metaFields: Map<String, Any?> = emptyMap(),
     private val onWriteError: ((Throwable) -> Unit)? = null,
 ) : DiagnosticsSink, Closeable {
-    private data class PendingEvent(val schema: String, val line: String)
+    private data class PendingEvent(
+        val schema: String,
+        val line: String,
+        val epoch: Long,
+        val barrier: java.util.concurrent.CountDownLatch? = null,
+    )
 
     private class StreamState {
         var day: String = ""
@@ -45,6 +50,7 @@ class DiagnosticsFileWriter(
     private val dropped = AtomicLong(0L)
     private val droppedTotal = AtomicLong(0L)
     private val writeErrors = AtomicLong(0L)
+    private val clearEpoch = AtomicLong(0L)
     private val running = AtomicBoolean(true)
     private val started = AtomicBoolean(false)
     private var worker: Thread? = null
@@ -58,16 +64,44 @@ class DiagnosticsFileWriter(
         if (!running.get() || !enabled()) return
         val line = formatLine(schema, event, fields)
         ensureWorker()
-        if (!queue.offer(PendingEvent(schema, line))) {
+        if (!queue.offer(PendingEvent(schema, line, clearEpoch.get()))) {
             dropped.incrementAndGet()
             droppedTotal.incrementAndGet()
         }
     }
 
-    /** Best-effort flush used before export; synchronized with the worker writer. */
+    /** Flush queued events and open writers before export; safe while the worker is active. */
     fun flush() {
-        val writerList = synchronized(writeLock) { streams.values.mapNotNull { it.writer } }
-        writerList.forEach { runCatching { it.flush() } }
+        synchronized(writeLock) {
+            streams.values.forEach { runCatching { it.writer?.flush() } }
+        }
+    }
+
+    /** Waits (bounded) for events already queued before flushing, so exports include them. */
+    fun flushPending(timeoutMs: Long = 1500L) {
+        if (running.get() && started.get()) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val barrier = PendingEvent("", "", clearEpoch.get(), latch)
+            if (queue.offer(barrier)) {
+                runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+            }
+        }
+        flush()
+    }
+
+    /** Clears every diagnostics file and resets open handles/queues; writer remains usable. */
+    fun clearAll(): Boolean {
+        clearEpoch.incrementAndGet()
+        queue.clear()
+        dropped.set(0L)
+        synchronized(writeLock) {
+            streams.values.forEach { runCatching { it.writer?.close() } }
+            streams.clear()
+            dir.listFiles()?.forEach { f -> runCatching { if (f.isFile) f.delete() else f.deleteRecursively() } }
+            metaWritten = false
+            lastPruneAtMs = clock()
+        }
+        return true
     }
 
     /** Total events dropped because the bounded queue was full (for tests/status). */
@@ -114,6 +148,7 @@ class DiagnosticsFileWriter(
                                 "scheduler-events/1", "diagnostics_dropped",
                                 mapOf("droppedCount" to drops, "droppedTotal" to droppedTotal.get()),
                             ),
+                            clearEpoch.get(),
                         ),
                     )
                 }
@@ -149,6 +184,7 @@ class DiagnosticsFileWriter(
                         "scheduler-events/1", "diagnostics_dropped",
                         mapOf("droppedCount" to drops, "droppedTotal" to droppedTotal.get()),
                     ),
+                    clearEpoch.get(),
                 ),
             )
         }
@@ -162,8 +198,14 @@ class DiagnosticsFileWriter(
     }
 
     private fun writePending(pending: PendingEvent) {
+        if (pending.barrier != null) {
+            pending.barrier.countDown()
+            return
+        }
         val bytes = pending.line.toByteArray(Charsets.UTF_8).size + 1
         synchronized(writeLock) {
+            if (pending.epoch != clearEpoch.get()) return
+            if (!metaWritten) writeMetaIfNeeded()
             val prefix = prefixForSchema(pending.schema)
             val state = streams.getOrPut(prefix) { StreamState() }
             val day = dayKey(clock())

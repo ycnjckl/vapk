@@ -89,6 +89,9 @@ interface RefreshStore {
     fun getActiveSubscriptionId(): String?
     fun getManualNodeKey(subscriptionId: String): String?
     fun setManualNodeKey(subscriptionId: String, key: String?)
+    /** Auto-selected node is persisted separately from the user's manual lock. */
+    fun getAutoSelectedNodeKey(subscriptionId: String): String? = null
+    fun setAutoSelectedNodeKey(subscriptionId: String, key: String?) {}
     fun getLastGoodNodeKey(subscriptionId: String): String?
     fun setLastGoodNodeKey(subscriptionId: String, key: String?)
     /** Read fresh selection mode after probes, so a manual toggle during refresh is respected. */
@@ -119,6 +122,8 @@ interface ProbeSession : Closeable {
     fun probeSustained(node: ProxyNode): ProbeResult
     fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeQuick(node)
     fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeSustained(node)
+    /** DEEP diagnostic sample: fixed 256KB, 10s single attempt without retry. */
+    fun probeDeep(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeRoutine(node, signal)
     fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): Long = -1L
     override fun close() {}
 }

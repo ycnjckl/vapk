@@ -23,6 +23,7 @@ object DiagnosticsExporter {
             val files = diagnosticsDir.listFiles { f -> f.isFile && (f.name.endsWith(".jsonl") || f.name == "meta.json") }
                 ?.sortedBy { it.name }
                 .orEmpty()
+            if (files.isEmpty()) return false
             val hasDeepWindow = files.any { f ->
                 f.name.endsWith(".jsonl") && runCatching {
                     f.useLines { lines -> lines.any { it.contains("\"event\":\"deep_window_started\"") } }

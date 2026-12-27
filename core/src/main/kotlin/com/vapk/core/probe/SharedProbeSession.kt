@@ -70,6 +70,15 @@ class SharedProbeSession(
         signal = signal,
     )
 
+    override fun probeDeep(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
+        node = node,
+        speedUrl = preferences.speedTestUrl,
+        downloadBytes = AppDefaults.DEEP_SAMPLE_BYTES,
+        timeoutMs = AppDefaults.DEEP_SAMPLE_TIMEOUT_MS.toInt(),
+        retryTimeoutMs = null,
+        signal = signal,
+    )
+
     override fun probeLatency(node: ProxyNode, signal: CancellationSignal?): Long {
         val port = portsByKey[node.uniqueKey()] ?: return -1L
         return probeLatency(port, signal)

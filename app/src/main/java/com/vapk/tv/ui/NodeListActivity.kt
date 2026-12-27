@@ -149,9 +149,8 @@ class NodeListActivity : Activity() {
                     AppRepository.savePreferences(AppRepository.loadPreferences().copy(autoSelect = false))
                 }
                 AppRepository.setManualNodeKey(sub.id, key)
-                BackgroundUpdateManager.cancelScheduler("manual_switch")
-                val switched = VapkVpnService.switchNode(key)
-                BackgroundUpdateManager.recordManualSwitch(sub.id, key)
+                val switched = BackgroundUpdateManager.switchManualNode(key)
+                if (switched) BackgroundUpdateManager.recordManualSwitch(sub.id, key)
                 val regionNow = IpLocationResolver.cached(node.server) ?: "属地加载中"
                 val exitNow = ExitRegionResolver.cached(node)?.label ?: "出口未检测"
                 val prefix = if (wasAuto) "已切换为手动锁定；" else ""

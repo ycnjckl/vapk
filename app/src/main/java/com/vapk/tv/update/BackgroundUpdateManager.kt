@@ -433,6 +433,29 @@ object BackgroundUpdateManager {
         }
     }
 
+    /**
+     * User-initiated hot switch from the node list: cancels any in-flight scheduler slot,
+     * verifies the new active path and rolls back when verification fails.
+     */
+    fun switchManualNode(nodeKey: String, profileId: String = currentProfileId()): Boolean {
+        cancelScheduler("manual_switch")
+        val previousKey = VapkRuntime.state().activeNodeKey
+        val previousPool = VapkRuntime.state().subscriptionId?.let { subId ->
+            AppRepository.loadProfilePool(subId, profileId)
+        }
+        val ok = VapkVpnService.switchNode(nodeKey, profileId)
+        if (!ok) return false
+        if (ActivePathChecker.check(3000)) return true
+        if (previousKey != null) {
+            val restored = VapkVpnService.switchNode(previousKey, profileId) ||
+                (previousPool != null && VapkRuntime.state().subscriptionId?.let { subId ->
+                    VapkVpnService.reloadWithPool(subId, profileId, previousPool, previousKey)
+                } == true)
+            if (restored) VapkRuntime.update { it.copy(activeNodeKey = previousKey) }
+        }
+        return false
+    }
+
     /** Shared tick entry used by connection startup, app foreground and the periodic timer. */
     fun maybeRefreshIfStale(subscriptionId: String) {
         schedulerTick(VapkRuntime.context(), subscriptionId)

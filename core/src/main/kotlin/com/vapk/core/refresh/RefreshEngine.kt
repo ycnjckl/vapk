@@ -109,6 +109,9 @@ interface RefreshRuntime {
 interface ProbeSession : Closeable {
     fun probeQuick(node: ProxyNode): ProbeResult
     fun probeSustained(node: ProxyNode): ProbeResult
+    fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeQuick(node)
+    fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeSustained(node)
+    fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): Long = -1L
     override fun close() {}
 }
 

@@ -39,7 +39,7 @@ class SharedProbeSessionTest {
             preferences = prefs,
             onDiagnostic = { diagnostics.add(it) },
             clock = { 1234L },
-            request = { _, url, readBody, _, _ ->
+            request = { _, url, readBody, _, _, _ ->
                 if (!readBody) {
                     HttpProbeResult(status = 204, bytesRead = 0, totalMs = 2500, responseDurationMs = 220)
                 } else {
@@ -74,7 +74,7 @@ class SharedProbeSessionTest {
         val session = SharedProbeSession(
             portsByKey = mapOf(node.uniqueKey() to 39001),
             preferences = prefs,
-            request = { _, url, readBody, maxBytes, _ ->
+            request = { _, url, readBody, maxBytes, _, _ ->
                 if (!readBody) {
                     HttpProbeResult(status = 204, bytesRead = 0, totalMs = 2500, responseDurationMs = 220)
                 } else {
@@ -107,7 +107,7 @@ class SharedProbeSessionTest {
             portsByKey = mapOf(node.uniqueKey() to 39002),
             preferences = prefs,
             onDiagnostic = { diagnostics.add(it) },
-            request = { _, _, readBody, _, _ ->
+            request = { _, _, readBody, _, _, _ ->
                 if (!readBody) throw SocketTimeoutException("timeout")
                 speedCalls++
                 throw AssertionError("speed probe should not run")
@@ -128,7 +128,7 @@ class SharedProbeSessionTest {
         val retrySession = SharedProbeSession(
             portsByKey = mapOf(node.uniqueKey() to 39003),
             preferences = prefs,
-            request = { _, _, readBody, _, _ ->
+            request = { _, _, readBody, _, _, _ ->
                 if (!readBody) {
                     HttpProbeResult(status = 204, bytesRead = 0, totalMs = 2000, responseDurationMs = 200)
                 } else {
@@ -153,7 +153,7 @@ class SharedProbeSessionTest {
         val timeoutSession = SharedProbeSession(
             portsByKey = mapOf(node.uniqueKey() to 39004),
             preferences = prefs,
-            request = { _, _, readBody, _, _ ->
+            request = { _, _, readBody, _, _, _ ->
                 if (!readBody) {
                     HttpProbeResult(status = 204, bytesRead = 0, totalMs = 2000, responseDurationMs = 200)
                 } else {
@@ -167,5 +167,88 @@ class SharedProbeSessionTest {
         assertEquals(1, timeoutResult.metrics.failures)
         assertNotNull(timeoutResult.score.speedGrade)
         assertEquals(0.0, timeoutResult.score.speedMbps, 0.0001)
+    }
+
+    @Test
+    fun routineUses256kSampleAndConfirmUses1MiBWithoutRetry() {
+        val requested = ArrayList<Triple<String, Long, Boolean>>()
+        val session = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39005),
+            preferences = prefs,
+            request = { _, _, readBody, maxBytes, _, _ ->
+                if (!readBody) {
+                    HttpProbeResult(status = 204, bytesRead = 0, totalMs = 1000, responseDurationMs = 200)
+                } else {
+                    requested.add(Triple("download", maxBytes, true))
+                    HttpProbeResult(
+                        status = 200,
+                        bytesRead = maxBytes,
+                        totalMs = 2_000,
+                        bodyDurationMs = 1_000,
+                        responseDurationMs = 1_200,
+                    )
+                }
+            },
+        )
+        val routine = session.probeRoutine(node)
+        assertEquals(256_000L, requested.single().second)
+        assertEquals(2.048, routine.score.speedMbps, 0.001)
+        requested.clear()
+        val confirm = session.probeConfirm(node)
+        assertEquals(1_048_576L, requested.single().second)
+        assertEquals(8.388608, confirm.score.speedMbps, 0.001)
+
+        // CONFIRM does not retry transient failures.
+        var confirmCalls = 0
+        val noRetry = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39006),
+            preferences = prefs,
+            request = { _, _, readBody, _, _, _ ->
+                if (!readBody) {
+                    HttpProbeResult(status = 204, bytesRead = 0, totalMs = 500, responseDurationMs = 100)
+                } else {
+                    confirmCalls++
+                    throw IOException("reset")
+                }
+            },
+        )
+        val failed = noRetry.probeConfirm(node)
+        assertEquals(1, confirmCalls)
+        assertFalse(failed.score.eligible)
+
+        // Cancellation before start prevents any request.
+        val cancelled = CancellationSignal().apply { cancel() }
+        val never = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39007),
+            preferences = prefs,
+            request = { _, _, _, _, _, signal ->
+                signal?.throwIfCancelled()
+                throw AssertionError("request must not run when cancelled")
+            },
+        )
+        val cancelledResult = never.probeRoutine(node, cancelled)
+        assertEquals(0.0, cancelledResult.score.speedMbps, 0.0001)
+        assertFalse(cancelledResult.score.eligible)
+        assertEquals(1, cancelledResult.metrics.failures)
+    }
+
+    @Test
+    fun cancellationSignalRunsListenersOnceAndRejectsAfterCancel() {
+        val signal = CancellationSignal()
+        var fired = 0
+        signal.onCancel { fired++ }
+        assertFalse(signal.isCancelled)
+        signal.cancel()
+        signal.cancel()
+        assertTrue(signal.isCancelled)
+        assertEquals(1, fired)
+        var after = 0
+        signal.onCancel { after++ }
+        assertEquals(1, after)
+        try {
+            signal.throwIfCancelled()
+            throw AssertionError("expected cancelled exception")
+        } catch (_: ProbeCancelledException) {
+        }
     }
 }

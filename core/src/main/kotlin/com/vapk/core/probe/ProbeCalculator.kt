@@ -9,19 +9,20 @@ import com.vapk.core.model.NodeTestMetrics
  *    connect/SOCKS/TLS setup);
  *  - throughput is measured from the real downloaded body, never by subtracting a latency
  *    probe measured against a different URL;
- *  - small responses use request->complete time because buffered headers/body make body-only
- *    timing collapse to 1-2 ms and explode the computed speed.
+ *  - legacy quick samples (< 256000 bytes) use request->complete response duration because
+ *    buffered headers/body make body-only timing collapse to 1-2 ms and explode the computed speed;
+ *  - routine (256KB) and confirm (1MiB) samples always use bodyDurationMs, even on very fast
+ *    links where the body completes in < 50ms.
  */
 object ProbeCalculator {
     const val SMALL_SAMPLE_THRESHOLD_BYTES = 256_000L
-    const val MIN_BODY_DURATION_MS = 50L
 
     /** Duration used to turn downloaded bytes into sustained throughput. */
     fun transferDurationMs(bytesRead: Long, bodyDurationMs: Long, responseDurationMs: Long): Long {
-        return when {
-            bytesRead < SMALL_SAMPLE_THRESHOLD_BYTES -> responseDurationMs.coerceAtLeast(1L)
-            bodyDurationMs >= MIN_BODY_DURATION_MS -> bodyDurationMs
-            else -> responseDurationMs.coerceAtLeast(1L)
+        return if (bytesRead < SMALL_SAMPLE_THRESHOLD_BYTES) {
+            responseDurationMs.coerceAtLeast(1L)
+        } else {
+            bodyDurationMs.coerceAtLeast(1L)
         }
     }
 

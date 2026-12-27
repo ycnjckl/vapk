@@ -1,0 +1,918 @@
+package com.vapk.core.scheduler
+
+import com.vapk.core.config.AppDefaults
+import com.vapk.core.model.NodeTestMetrics
+import com.vapk.core.model.ProxyNode
+import com.vapk.core.scoring.ScoringEngine
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Pure stateful scheduler rules shared by Android and Windows. Platform adapters own timers,
+ * probe core transport, persistence and UI; this class owns queue/budget/scoring/switch rules.
+ */
+class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
+
+    private val switchPolicy = IncrementalSwitchPolicy(policy)
+
+    fun selectCandidatesForScreening(
+        snapshot: SchedulerSnapshot,
+        catalogNodes: List<ProxyNode>,
+        nowMs: Long,
+        limit: Int = policy.batchFetchMaxNodes,
+    ): List<ProxyNode> {
+        val activeKey = snapshot.activeNodeKey
+        return catalogNodes
+            .asSequence()
+            .filter { it.uniqueKey() != activeKey }
+            .filter { it.uniqueKey() !in snapshot.screenedPending }
+            .filter { node ->
+                val c = snapshot.candidates[node.uniqueKey()]
+                c == null || c.lastTestedAtMs <= 0L || nowMs - c.lastTestedAtMs >= policy.nodeSampleTtlMs
+            }
+            .sortedWith(
+                compareBy<ProxyNode> { snapshot.candidates[it.uniqueKey()]?.lastScreenedAtMs ?: 0L }
+                    .thenBy { stableHash(it.uniqueKey()) }
+                    .thenBy { it.uniqueKey() }
+            )
+            .take(limit.coerceAtLeast(1))
+            .toList()
+    }
+
+    fun applyScreening(
+        snapshot: SchedulerSnapshot,
+        nodes: List<ProxyNode>,
+        latenciesMs: Map<String, Long?>,
+        nowMs: Long,
+    ): ScreeningResult {
+        if (nodes.isEmpty()) {
+            return ScreeningResult(emptyList(), emptyList(), emptyMap(), emptyList(), emptyList(), emptyList(), null)
+        }
+        val byKey = nodes.associateBy { it.uniqueKey() }
+        val timedOut = nodes.map { it.uniqueKey() }.filter { latenciesMs[it] == null || latenciesMs[it]!! < 0L }
+        val valid = latenciesMs.entries
+            .filter { it.key in byKey && it.value != null && it.value!! >= 0L }
+            .map { it.key to it.value!! }
+        if (valid.isEmpty()) {
+            return ScreeningResult(emptyList(), emptyList(), emptyMap(), timedOut, emptyList(), emptyList(), null)
+        }
+        val sortedValid = valid.sortedWith(compareBy<Pair<String, Long>> { it.second }.thenBy { it.first })
+        val median = medianLong(sortedValid.map { it.second }) ?: 0L
+        val threshold = max(3000L, median * 3L)
+        var accepted = sortedValid.filter { it.second <= threshold }
+        val minKeep = min(8, sortedValid.size)
+        if (accepted.size < minKeep) accepted = sortedValid.take(minKeep)
+        val qualified = accepted.map { it.first to it.second }
+        val qualifiedKeys = qualified.map { it.first }
+        val qualifiedMap = qualified.toMap()
+        val rejected = valid.filter { it.first !in qualifiedMap }.map { it.first }
+
+        val availableSlots = (policy.screenedPendingMax - snapshot.screenedPending.size).coerceAtLeast(0)
+        val toAdd = qualified.take(availableSlots)
+        val overflow = qualified.drop(availableSlots).map { it.first }
+        for ((key, latency) in toAdd) {
+            val node = byKey[key] ?: continue
+            val existing = snapshot.candidates[key]
+            if (existing == null) {
+                snapshot.candidates[key] = NodeCandidateState(
+                    node = node,
+                    source = NodeSource.SCREENED_PENDING,
+                    screenedLatencyMs = latency,
+                    lastScreenedAtMs = nowMs,
+                )
+            } else {
+                existing.screenedLatencyMs = latency
+                existing.lastScreenedAtMs = nowMs
+            }
+            if (key !in snapshot.screenedPending) snapshot.screenedPending.add(key)
+        }
+        // Overflow nodes never preempt admitted pending; record their screening timestamp so
+        // callers can persist it back to the catalog for fair rotation.
+        for (key in overflow) {
+            val existing = snapshot.candidates[key]
+            if (existing != null && key !in snapshot.screenedPending) {
+                existing.lastScreenedAtMs = nowMs
+            }
+        }
+        snapshot.screenedPending.sortWith(
+            compareBy<String> { snapshot.candidates[it]?.lastScreenedAtMs ?: 0L }
+                .thenBy { snapshot.candidates[it]?.screenedLatencyMs ?: Long.MAX_VALUE }
+                .thenBy { it }
+        )
+        snapshot.lastUpdatedAtMs = nowMs
+        return ScreeningResult(
+            keptKeys = qualifiedKeys,
+            admittedKeys = toAdd.map { it.first },
+            keptLatencyMs = qualifiedMap,
+            timedOutKeys = timedOut,
+            rejectedByLatencyKeys = rejected,
+            overflowKeys = overflow,
+            medianLatencyMs = median,
+        )
+    }
+
+    fun promoteNewQueue(snapshot: SchedulerSnapshot, activeNodeKey: String?, nowMs: Long): List<String> {
+        val active = activeNodeKey
+        if (active != null) {
+            snapshot.admittedKeys.remove(active)
+            snapshot.candidates[active]?.admittedInCycle = false
+        }
+        val alive = snapshot.admittedKeys.filter { key ->
+            key != active &&
+                key in snapshot.screenedPending &&
+                snapshot.candidates[key]?.let { !it.isQuarantined(nowMs) } == true
+        }.toMutableList()
+        if (alive.size <= policy.newQueueLowWater) {
+            for (key in snapshot.screenedPending) {
+                if (alive.size >= policy.newQueueMax) break
+                if (key in alive || key == active) continue
+                val c = snapshot.candidates[key] ?: continue
+                if (c.isQuarantined(nowMs)) continue
+                alive.add(key)
+            }
+        }
+        val aliveSet = alive.toSet()
+        for ((key, c) in snapshot.candidates) {
+            c.admittedInCycle = key in aliveSet
+        }
+        snapshot.admittedKeys = alive
+        return alive.toList()
+    }
+
+    fun planNextSlot(
+        snapshot: SchedulerSnapshot,
+        activeNodeKey: String?,
+        nowMs: Long,
+        isConnected: Boolean,
+        isMetered: Boolean,
+        isRoaming: Boolean,
+        jitterMs: Long = 0L,
+    ): SlotPlan? {
+        if (!isConnected) return null
+        if (isRoaming) {
+            if (snapshot.state != SchedulerState.PAUSED) {
+                snapshot.state = SchedulerState.PAUSED
+                snapshot.holdReason = HoldReason.ROAMING_LIMIT
+                snapshot.lastUpdatedAtMs = nowMs
+            }
+            return null
+        }
+        if (snapshot.state == SchedulerState.PAUSED) return null
+        if (snapshot.inFlight != null) return null
+        if (snapshot.nextSlotDueAtMs > 0L && nowMs < snapshot.nextSlotDueAtMs) return null
+        if (snapshot.state !in setOf(
+                SchedulerState.PROBING,
+                SchedulerState.WARMUP,
+                SchedulerState.IDLE_NO_CANDIDATES,
+                SchedulerState.IDLE,
+            )
+        ) {
+            return null
+        }
+        promoteNewQueue(snapshot, activeNodeKey, nowMs)
+
+        val pendingCandidates = snapshot.candidates.values.filter { c ->
+            val liveActive = activeNodeKey ?: snapshot.activeNodeKey
+            c.nodeKey != liveActive &&
+                !c.isQuarantined(nowMs) &&
+                snapshot.admittedKeys.contains(c.nodeKey)
+        }
+        val newKey = snapshot.admittedKeys.firstOrNull { key ->
+            key != activeNodeKey && key in snapshot.screenedPending &&
+                snapshot.candidates[key]?.let { !it.isQuarantined(nowMs) } == true
+        }
+
+        val quarantineCandidates = snapshot.candidates.values
+            .filter { it.nodeKey != activeNodeKey && it.quarantineRetestDue(nowMs) && it.retestAfterMs <= nowMs }
+        val lowSuspectCandidates = snapshot.candidates.values
+            .filter { c ->
+                c.nodeKey != activeNodeKey &&
+                    (c.lowSuspect || c.failStreak > 0) &&
+                    !c.isQuarantined(nowMs) &&
+                    !c.admittedInCycle &&
+                    c.retestAfterMs <= nowMs &&
+                    c.lastTestedAtMs > 0L
+            }
+        val overdueRetest = snapshot.candidates.values
+            .filter { c ->
+                c.nodeKey != activeNodeKey &&
+                    !c.isQuarantined(nowMs) &&
+                    !c.admittedInCycle &&
+                    c.retestAfterMs <= nowMs &&
+                    c.lastTestedAtMs > 0L &&
+                    nowMs - c.lastTestedAtMs >= policy.maxRetestAgeMs
+            }
+            .minByOrNull { it.lastTestedAtMs }
+        val retestCandidate = quarantineCandidates.minByOrNull { it.quarantineUntilMs }
+            ?: lowSuspectCandidates.maxByOrNull { it.lastTestedAtMs }
+            ?: overdueRetest
+            ?: snapshot.candidates.values
+                .filter { c ->
+                    c.nodeKey != activeNodeKey &&
+                        !c.isQuarantined(nowMs) &&
+                        !c.admittedInCycle &&
+                        c.retestAfterMs <= nowMs &&
+                        c.lastTestedAtMs > 0L &&
+                        nowMs - c.lastTestedAtMs >= policy.nodeSampleTtlMs
+                }
+                .minByOrNull { it.lastTestedAtMs }
+
+        val reserveRetestSlot = policy.retestReserveDenominator > 0 &&
+            snapshot.slotCounter % policy.retestReserveDenominator.toLong() == (policy.retestReserveDenominator - 1).toLong()
+        val useRetest = retestCandidate != null &&
+            (newKey == null || quarantineCandidates.isNotEmpty() || overdueRetest != null || reserveRetestSlot)
+        val chosen = if (useRetest) retestCandidate else newKey?.let { snapshot.candidates[it] } ?: retestCandidate
+        if (chosen == null) {
+            snapshot.state = SchedulerState.IDLE_NO_CANDIDATES
+            snapshot.lastUpdatedAtMs = nowMs
+            return null
+        }
+        val role = when {
+            chosen.quarantineRetestDue(nowMs) -> SlotRole.QUARANTINE_RETRY
+            chosen.admittedInCycle -> SlotRole.NEW
+            else -> SlotRole.RETEST
+        }
+        val interval = slotIntervalFor(snapshot, isMetered)
+        val token = snapshot.slotCounter + 1L
+        val slotId = "${snapshot.profileId.take(8)}-${token}"
+        val slot = InFlightSlot(
+            slotId = slotId,
+            nodeKey = chosen.nodeKey,
+            token = token,
+            kind = SampleKind.ROUTINE,
+            role = role,
+            startedAtMs = nowMs,
+            generation = snapshot.profileGeneration,
+            slotIntervalMs = interval,
+            isNewQueue = chosen.admittedInCycle,
+        )
+        snapshot.slotCounter = token
+        snapshot.lastSlotStartedAtMs = nowMs
+        snapshot.inFlight = slot
+        snapshot.state = if (snapshot.warmupSlotsRemaining > 0) SchedulerState.WARMUP else SchedulerState.PROBING
+        snapshot.lastUpdatedAtMs = nowMs
+        // jitter is applied when the slot completes in computeNextDue.
+        return SlotPlan(
+            slotId = slotId,
+            nodeKey = chosen.nodeKey,
+            nodeName = chosen.node.name,
+            role = role,
+            kind = SampleKind.ROUTINE,
+            token = token,
+            startedAtMs = nowMs,
+            slotIntervalMs = interval,
+        )
+    }
+
+    fun recordSample(
+        snapshot: SchedulerSnapshot,
+        sample: NodeSample,
+        nowMs: Long,
+        nowElapsedMs: Long,
+        jitterMs: Long = 0L,
+        canAffordConfirm: Boolean = true,
+        currentHealthy: Boolean = true,
+        autoSelect: Boolean = true,
+    ): SampleCommitResult {
+        val slot = snapshot.inFlight
+        val staleReason: String? = when {
+            sample.subscriptionId != snapshot.subscriptionId -> "subscription mismatch"
+            sample.profileId != snapshot.profileId -> "profile mismatch"
+            slot == null -> "no active slot"
+            slot.slotId != sample.slotId -> "slot mismatch"
+            slot.nodeKey != sample.nodeKey -> "slot node mismatch"
+            sample.slotToken != slot.token -> "slot token mismatch"
+            sample.generation != slot.generation || sample.generation != snapshot.profileGeneration -> "generation mismatch"
+            sample.configVersion != snapshot.configVersion -> "config version mismatch"
+            else -> null
+        }
+        if (staleReason != null) {
+            val activeSlot = snapshot.inFlight
+            if (activeSlot != null && sample.slotId == activeSlot.slotId) {
+                val terminal = sample.slotToken != activeSlot.token ||
+                    sample.generation != snapshot.profileGeneration ||
+                    sample.configVersion != snapshot.configVersion ||
+                    activeSlot.generation != snapshot.profileGeneration
+                if (terminal) finishSlot(snapshot, activeSlot, nowMs, jitterMs)
+            }
+            return SampleCommitResult(
+                committed = false,
+                updated = false,
+                discarded = true,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "DISCARDED_STALE: $staleReason",
+            )
+        }
+        val liveSlot = slot!!
+        val candidate = snapshot.candidates[sample.nodeKey]
+        if (candidate == null) {
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = false,
+                updated = false,
+                discarded = true,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "DISCARDED_STALE: unknown candidate",
+            )
+        }
+        if (sample.outcome != SampleOutcome.COMMITTED) {
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = false,
+                updated = false,
+                discarded = true,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "discarded:${sample.outcome}",
+            )
+        }
+
+        // DEEP diagnostics and (unless enabled) active calibration never touch candidate scores,
+        // test age, streaks or queues.
+        if (sample.testKind == SampleKind.DEEP_DIAGNOSTIC) {
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = true,
+                updated = false,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "deep diagnostic sample not scored",
+            )
+        }
+        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION && !policy.allowActiveCalibration) {
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = false,
+                updated = false,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "active calibration disabled",
+            )
+        }
+        // CONFIRM only valid after the same slot's ROUTINE committed and is awaiting confirm.
+        if (sample.testKind == SampleKind.CONFIRM && !liveSlot.routineAwaitingConfirm) {
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = false,
+                updated = false,
+                discarded = true,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "DISCARDED_STALE: CONFIRM without routine stage",
+            )
+        }
+        if (sample.testKind == SampleKind.ROUTINE && liveSlot.routineCommitted) {
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = false,
+                updated = false,
+                discarded = true,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "DISCARDED_STALE: duplicate routine for slot",
+            )
+        }
+        if (sample.environment != SampleEnvironment.OK) {
+            candidate.recentOutcomes.add(AttemptOutcome.DEGRADED)
+            candidate.recentOutcomes = candidate.recentOutcomes.takeLast(policy.recentOutcomesWindow).toMutableList()
+            finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+            return SampleCommitResult(
+                committed = true,
+                updated = false,
+                degraded = true,
+                nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                reason = "environment degraded; sample not scored",
+            )
+        }
+
+        if (sample.testKind == SampleKind.ROUTINE || sample.testKind == SampleKind.CONFIRM) {
+            val ok = sample.downloadSuccess
+            val ignorableFailure = sample.errorClass == ErrorClass.CANCELLED ||
+                sample.errorClass == ErrorClass.PROBE_CORE_START_FAIL
+            if (ok) {
+                commitSuccess(candidate, sample, liveSlot, nowMs, nowElapsedMs)
+            } else {
+                candidate.recentOutcomes.add(if (ignorableFailure) AttemptOutcome.DEGRADED else AttemptOutcome.FAILED)
+                candidate.recentOutcomes = candidate.recentOutcomes.takeLast(policy.recentOutcomesWindow).toMutableList()
+                candidate.provisional = false
+                if (!ignorableFailure) {
+                    candidate.lastTestedAtMs = nowMs
+                    candidate.lastTestedElapsedMs = nowElapsedMs
+                    if (sample.testKind == SampleKind.CONFIRM) {
+                        candidate.confirmSpeedMbps = null
+                        candidate.confirmScore = null
+                        candidate.confirmEligible = false
+                    }
+                    if (candidate.failStreakSlots.addDistinct(liveSlot.slotId)) candidate.failStreak += 1
+                    if (candidate.failStreak >= policy.lowSpeedStreakDemote) {
+                        quarantine(candidate, nowMs)
+                        candidate.failStreak = 0
+                        candidate.failStreakSlots.clear()
+                    }
+                }
+            }
+            if (sample.testKind == SampleKind.ROUTINE) {
+                if (!ignorableFailure) removeTestedFromQueues(snapshot, sample.nodeKey)
+                val trigger = if (ok && sample.downloadSuccess) {
+                    confirmTrigger(
+                        snapshot, candidate, liveSlot, nowMs, canAffordConfirm,
+                        currentHealthy = currentHealthy,
+                        autoSelect = autoSelect,
+                    )
+                } else null
+                if (trigger != null && trigger.requestConfirm) {
+                    // Keep the slot open for same-slot CONFIRM; do not compute next due yet.
+                    snapshot.inFlight = liveSlot.copy(
+                        kind = SampleKind.CONFIRM,
+                        routineCommitted = true,
+                        routineAwaitingConfirm = true,
+                    )
+                    snapshot.lastUpdatedAtMs = nowMs
+                    return SampleCommitResult(
+                        committed = true,
+                        updated = true,
+                        confirmTrigger = trigger,
+                        awaitingConfirm = true,
+                        nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                        reason = "routine committed; awaiting CONFIRM",
+                    )
+                }
+                finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+                return SampleCommitResult(
+                    committed = true,
+                    updated = true,
+                    confirmTrigger = trigger,
+                    awaitingConfirm = false,
+                    nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                    reason = if (ok) "routine committed" else "routine failure committed",
+                )
+            } else {
+                finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+                return SampleCommitResult(
+                    committed = true,
+                    updated = true,
+                    nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+                    reason = if (ok) "confirm committed" else "confirm failure committed",
+                )
+            }
+        }
+
+        // ACTIVE_CALIBRATION (only enabled by policy when allowActiveCalibration=true).
+        if (sample.downloadSuccess) {
+            commitSuccess(candidate, sample, liveSlot, nowMs, nowElapsedMs)
+        }
+        finishSlot(snapshot, liveSlot, nowMs, jitterMs)
+        return SampleCommitResult(
+            committed = true,
+            updated = sample.downloadSuccess,
+            nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+            reason = "active calibration committed",
+        )
+    }
+
+    /** Ends an open slot (e.g. platform decided not to run CONFIRM or aborted before second stage). */
+    fun completeSlot(snapshot: SchedulerSnapshot, nowMs: Long, jitterMs: Long = 0L): SampleCommitResult {
+        val slot = snapshot.inFlight ?: return SampleCommitResult(false, false, reason = "no active slot")
+        finishSlot(snapshot, slot, nowMs, jitterMs)
+        return SampleCommitResult(
+            committed = true,
+            updated = false,
+            nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
+            reason = "slot completed",
+        )
+    }
+
+    fun decideSwitch(
+        snapshot: SchedulerSnapshot,
+        candidateKey: String,
+        currentHealthy: Boolean,
+        autoSelect: Boolean,
+        nowMs: Long,
+    ): SwitchDecision {
+        val candidate = snapshot.candidates[candidateKey]
+            ?: return SwitchDecision(false, DecisionCode.REJECT_NOT_ELIGIBLE, "candidate missing")
+        val activeKey = snapshot.activeNodeKey
+        val activeState = activeKey?.let { snapshot.candidates[it] }
+        val source = when {
+            activeState == null -> CurrentScoreSource.NONE
+            activeState.lastDecisionAtMs > 0L && activeState.lastDecisionScore > 0.0 -> CurrentScoreSource.ACTIVE_HISTORY
+            activeState.source == NodeSource.SEED -> CurrentScoreSource.SEED
+            activeState.source == NodeSource.LEGACY -> CurrentScoreSource.LEGACY
+            activeState.lastScore > 0.0 -> CurrentScoreSource.LEGACY
+            else -> CurrentScoreSource.NONE
+        }
+        val ageMs = if (activeState?.lastDecisionAtMs ?: 0L > 0L) {
+            (nowMs - activeState!!.lastDecisionAtMs).coerceAtLeast(0L)
+        } else if (activeState?.lastTestedAtMs ?: 0L > 0L) {
+            (nowMs - activeState!!.lastTestedAtMs).coerceAtLeast(0L)
+        } else Long.MAX_VALUE
+        val lastScore = when {
+            activeState == null -> 0.0
+            activeState.lastDecisionAtMs > 0L -> activeState.lastDecisionScore
+            else -> activeState.lastScore
+        }
+        val lastSpeed = when {
+            activeState == null -> 0.0
+            activeState.lastDecisionAtMs > 0L -> activeState.lastDecisionSpeedMbps
+            else -> activeState.lastDecisionSpeedMbps
+        }
+        val lastEligible = activeState?.lastEligible ?: false
+        val lastStable = activeState?.lastStable ?: false
+        val manualLocked = snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
+        val inDwell = (activeState?.lastSwitchSuccessAtMs ?: 0L) > 0L &&
+            nowMs - activeState!!.lastSwitchSuccessAtMs < policy.minDwellMs
+        val inCooldown = candidate.switchCooldownUntilMs > nowMs
+        return switchPolicy.decide(
+            currentLastScore = lastScore,
+            currentLastSpeedMbps = lastSpeed,
+            scoreAgeMs = ageMs,
+            source = source,
+            currentHealthy = currentHealthy,
+            currentLastEligible = lastEligible,
+            currentLastStable = lastStable,
+            candidateRoutineScore = candidate.routineScore,
+            candidateRoutineEligible = candidate.routineEligible,
+            candidateConfirmScore = candidate.confirmScore,
+            candidateConfirmSpeedMbps = candidate.confirmSpeedMbps,
+            confirmValid = candidate.confirmSpeedMbps != null && candidate.confirmScore != null,
+            confirmEligible = candidate.confirmEligible,
+            temporalStable = candidate.lastStable,
+            manualLocked = manualLocked || !autoSelect && snapshot.manualNodeKey != null,
+            autoSelect = autoSelect,
+            inDwell = inDwell,
+            inCooldown = inCooldown,
+        )
+    }
+
+    fun recordSwitchResult(
+        snapshot: SchedulerSnapshot,
+        candidateKey: String,
+        success: Boolean,
+        nowMs: Long,
+        reason: String = "auto",
+    ) {
+        val candidate = snapshot.candidates[candidateKey] ?: return
+        if (success) {
+            val oldKey = snapshot.activeNodeKey
+            snapshot.activeNodeKey = candidateKey
+            if (snapshot.autoSelectedNodeKey == oldKey || snapshot.autoSelectedNodeKey == null) {
+                snapshot.autoSelectedNodeKey = candidateKey
+            }
+            snapshot.lastGoodNodeKey = candidateKey
+            candidate.lastSwitchSuccessAtMs = nowMs
+            candidate.lastSwitchFailureAtMs = 0L
+            candidate.switchFailureCount = 0
+            candidate.switchCooldownUntilMs = 0L
+            snapshot.admittedKeys.remove(candidateKey)
+            snapshot.screenedPending.remove(candidateKey)
+            candidate.admittedInCycle = false
+            if (policy.warmupAccelerationEnabled) {
+                snapshot.warmupSlotsRemaining = policy.warmupSlotCount
+            }
+            if (oldKey != null && oldKey != candidateKey) {
+                snapshot.candidates[oldKey]?.let { old ->
+                    old.retestAfterMs = nowMs + 15 * 60_000L
+                    if (reason.contains("health", ignoreCase = true) || reason.contains("failover", ignoreCase = true)) {
+                        old.quarantineUntilMs = max(old.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
+                        old.quarantineCount += 1
+                    }
+                }
+                snapshot.admittedKeys.remove(oldKey)
+                snapshot.screenedPending.remove(oldKey)
+                snapshot.candidates[oldKey]?.admittedInCycle = false
+            }
+        } else {
+            candidate.lastSwitchFailureAtMs = nowMs
+            candidate.switchFailureCount += 1
+            val cd = when (candidate.switchFailureCount) {
+                1 -> policy.switchFailCooldownMs
+                2 -> max(policy.switchFailCooldownMs, 300_000L)
+                else -> policy.switchFailCooldownMaxMs
+            }
+            candidate.switchCooldownUntilMs = nowMs + cd
+        }
+        snapshot.lastUpdatedAtMs = nowMs
+    }
+
+    /** Records an ordered-pool emergency failover (no CONFIRM required). */
+    fun recordFailoverResult(
+        snapshot: SchedulerSnapshot,
+        candidateKey: String,
+        success: Boolean,
+        nowMs: Long,
+    ) {
+        recordSwitchResult(snapshot, candidateKey, success, nowMs, reason = "health_failover")
+    }
+
+    fun updateState(
+        snapshot: SchedulerSnapshot,
+        state: SchedulerState,
+        holdReason: HoldReason? = null,
+        nowMs: Long = snapshot.lastUpdatedAtMs,
+    ) {
+        snapshot.state = state
+        snapshot.holdReason = if (state == SchedulerState.PAUSED) holdReason else null
+        snapshot.lastUpdatedAtMs = nowMs
+    }
+
+    /** Ensures the daily budget state has a well-formed day and applies monotonic rollover rules. */
+    fun ensureBudgetDay(
+        snapshot: SchedulerSnapshot,
+        nowWallMs: Long,
+        nowElapsedMs: Long,
+        localDayKey: String,
+        bootId: String = snapshot.budget.bootId,
+    ): Boolean {
+        val budget = snapshot.budget
+        if (budget.dayKey.isEmpty()) {
+            budget.dayKey = localDayKey
+            budget.dayStartWallMs = nowWallMs
+            budget.dayStartElapsedMs = nowElapsedMs
+            budget.usedBytes = 0L
+            budget.bootId = bootId
+            return true
+        }
+        if (budget.bootId != bootId) {
+            // Device/process reboot: monotonic clock reset; re-anchor elapsed baseline but keep
+            // the day's used bytes unless the local day itself changed.
+            budget.bootId = bootId
+            budget.dayStartElapsedMs = nowElapsedMs
+            if (localDayKey != budget.dayKey && nowWallMs >= budget.dayStartWallMs) {
+                budget.dayKey = localDayKey
+                budget.dayStartWallMs = nowWallMs
+                budget.usedBytes = 0L
+                return true
+            } else {
+                budget.dayStartWallMs = nowWallMs
+            }
+            return false
+        }
+        if (localDayKey == budget.dayKey) return false
+        val wallAdvance = nowWallMs - budget.dayStartWallMs
+        val elapsedAdvance = nowElapsedMs - budget.dayStartElapsedMs
+        // Only monotonic (elapsedRealtime) progression >= 20h with a forward wall clock and a
+        // changed local date may roll the budget day. Wall-clock forward jumps alone never reset.
+        if (elapsedAdvance >= 20L * 3_600_000L && wallAdvance >= 0L) {
+            budget.dayKey = localDayKey
+            budget.dayStartWallMs = nowWallMs
+            budget.dayStartElapsedMs = nowElapsedMs
+            budget.usedBytes = 0L
+            return true
+        }
+        return false
+    }
+
+    fun canAfford(
+        snapshot: SchedulerSnapshot,
+        quotaLimited: Boolean,
+        dailyBudgetMb: Int,
+        reserveBytes: Long,
+        nowWallMs: Long,
+        nowElapsedMs: Long,
+        localDayKey: String,
+        bootId: String = snapshot.budget.bootId,
+    ): Boolean {
+        ensureBudgetDay(snapshot, nowWallMs, nowElapsedMs, localDayKey, bootId)
+        if (!quotaLimited) return true
+        val budgetBytes = dailyBudgetMb.coerceAtLeast(0).toLong() * 1024L * 1024L
+        if (budgetBytes <= 0L) return false
+        return snapshot.budget.usedBytes + reserveBytes <= budgetBytes
+    }
+
+    fun chargeBudget(
+        snapshot: SchedulerSnapshot,
+        bytesRead: Long,
+        wasRequestSent: Boolean = true,
+        nowWallMs: Long? = null,
+        nowElapsedMs: Long = 0L,
+        localDayKey: String? = null,
+        bootId: String = snapshot.budget.bootId,
+    ): Long {
+        if (nowWallMs != null && localDayKey != null) {
+            ensureBudgetDay(snapshot, nowWallMs, nowElapsedMs, localDayKey, bootId)
+        }
+        if (!wasRequestSent) return snapshot.budget.usedBytes
+        val charge = bytesRead.coerceAtLeast(0L) + policy.requestOverheadBytes
+        snapshot.budget.usedBytes += charge
+        return snapshot.budget.usedBytes
+    }
+
+    fun slotIntervalFor(snapshot: SchedulerSnapshot, isMetered: Boolean): Long = when {
+        snapshot.warmupSlotsRemaining > 0 && policy.warmupAccelerationEnabled -> policy.warmupSlotIntervalMs
+        isMetered && policy.meteredMode == "REDUCE" -> policy.meteredSlotIntervalMs
+        else -> policy.slotIntervalMs
+    }
+
+    // ---------- internal helpers ----------
+
+    private fun confirmTrigger(
+        snapshot: SchedulerSnapshot,
+        candidate: NodeCandidateState,
+        slot: InFlightSlot,
+        nowMs: Long,
+        canAffordConfirm: Boolean,
+        currentHealthy: Boolean,
+        autoSelect: Boolean,
+    ): ConfirmTriggerDecision {
+        val activeKey = snapshot.activeNodeKey
+        val activeState = activeKey?.let { snapshot.candidates[it] }
+        val source = when {
+            activeState == null -> CurrentScoreSource.NONE
+            activeState.lastDecisionAtMs > 0L && activeState.lastDecisionScore > 0.0 -> CurrentScoreSource.ACTIVE_HISTORY
+            activeState.source == NodeSource.SEED -> CurrentScoreSource.SEED
+            activeState.source == NodeSource.LEGACY -> CurrentScoreSource.LEGACY
+            activeState.lastScore > 0.0 -> CurrentScoreSource.LEGACY
+            else -> CurrentScoreSource.NONE
+        }
+        val ageMs = if (activeState?.lastDecisionAtMs ?: 0L > 0L) {
+            (nowMs - activeState!!.lastDecisionAtMs).coerceAtLeast(0L)
+        } else if (activeState?.lastTestedAtMs ?: 0L > 0L) {
+            (nowMs - activeState!!.lastTestedAtMs).coerceAtLeast(0L)
+        } else Long.MAX_VALUE
+        val lastScore = when {
+            activeState == null -> 0.0
+            activeState.lastDecisionAtMs > 0L -> activeState.lastDecisionScore
+            else -> activeState.lastScore
+        }
+        val lastSpeed = activeState?.lastDecisionSpeedMbps ?: 0.0
+        val manualLocked = snapshot.manualNodeKey != null && snapshot.manualNodeKey == activeKey
+        val sample = candidate.validSamples.lastOrNull { it.testKind == SampleKind.ROUTINE }
+        val speed = sample?.speedMbps ?: 0.0
+        val score = sample?.let { candidate.routineScore } ?: 0.0
+        return switchPolicy.shouldRequestConfirm(
+            routineSpeedMbps = speed,
+            routineScore = score,
+            routineEligible = candidate.routineEligible,
+            currentLastScore = lastScore,
+            currentLastSpeedMbps = lastSpeed,
+            scoreAgeMs = ageMs,
+            source = source,
+            currentHealthy = currentHealthy,
+            manualLocked = manualLocked,
+            autoSelect = autoSelect,
+            canAffordConfirm = canAffordConfirm,
+        )
+    }
+
+    private fun commitSuccess(
+        candidate: NodeCandidateState,
+        sample: NodeSample,
+        slot: InFlightSlot,
+        nowMs: Long,
+        nowElapsedMs: Long,
+    ) {
+        candidate.lastTestedAtMs = nowMs
+        candidate.lastTestedElapsedMs = nowElapsedMs
+        candidate.recentOutcomes.add(AttemptOutcome.COMMITTED)
+        candidate.recentOutcomes = candidate.recentOutcomes.takeLast(policy.recentOutcomesWindow).toMutableList()
+        candidate.failStreak = 0
+        candidate.failStreakSlots.clear()
+        if (sample.testKind == SampleKind.ROUTINE || sample.testKind == SampleKind.CONFIRM) {
+            candidate.validSamples.removeAll { it.slotId == sample.slotId && it.testKind == sample.testKind }
+            candidate.validSamples.add(sample)
+            // Keep up to MAX_VALID_SAMPLES routine samples plus the latest CONFIRM; a CONFIRM
+            // sample must not evict the routine history used for temporal stability/medians.
+            val routines = candidate.validSamples.filter { it.testKind == SampleKind.ROUTINE }
+                .takeLast(policy.maxValidSamples)
+            val confirms = candidate.validSamples.filter { it.testKind == SampleKind.CONFIRM }.takeLast(1)
+            candidate.validSamples = (routines + confirms).sortedBy { it.timestampMs }.toMutableList()
+        }
+        val score = scoreSample(sample, candidate)
+        when (sample.testKind) {
+            SampleKind.ROUTINE -> {
+                val routines = candidate.validSamples.filter { it.testKind == SampleKind.ROUTINE && it.speedSampleValid }
+                candidate.routineMedianSpeedMbps = medianDouble(routines.map { it.speedMbps })
+                candidate.routineMedianLatencyMs = medianLong(routines.map { it.latencyMs }) ?: -1L
+                candidate.routineScore = score.score
+                candidate.routineEligible = score.eligible
+            }
+            SampleKind.CONFIRM -> {
+                candidate.confirmSpeedMbps = sample.speedMbps
+                candidate.confirmScore = score.score
+                candidate.confirmEligible = score.eligible
+            }
+            else -> Unit
+        }
+        candidate.lastScore = score.score
+        candidate.lastDecisionScore = score.score
+        candidate.lastDecisionSpeedMbps = sample.speedMbps
+        candidate.lastDecisionAtMs = nowMs
+        candidate.lastDecisionKind = sample.testKind
+        candidate.lastLabel = score.label
+        candidate.lastEligible = score.eligible
+        candidate.source = NodeSource.ACTIVE
+        // Provisional only for first-connection slow-but-usable nodes in [1.0, 2.0) Mbps with
+        // sane latency and a successful complete sample. Fast-but-ineligible nodes are NOT provisional.
+        candidate.provisional = !score.eligible &&
+            sample.speedMbps >= policy.bootstrapMinSpeedMbps &&
+            sample.speedMbps < 2.0 &&
+            sample.latencyMs in 1L..2000L &&
+            sample.complete &&
+            !sample.truncatedByServer
+        val low = sample.speedMbps < 2.0
+        val retryingQuarantine = candidate.quarantineUntilMs in 1L..nowMs
+        if (low) {
+            if (candidate.lowStreakSlots.addDistinct(slot.slotId)) candidate.lowStreak += 1
+            if (candidate.lowStreak >= policy.lowSpeedStreakDemote || retryingQuarantine) {
+                quarantine(candidate, nowMs)
+                candidate.lowStreak = 0
+                candidate.lowStreakSlots.clear()
+            }
+        } else {
+            candidate.lowStreak = 0
+            candidate.lowStreakSlots.clear()
+            candidate.quarantineUntilMs = 0L
+            candidate.quarantineCount = 0
+        }
+        candidate.lastStable = computeTemporalStable(candidate)
+    }
+
+    private fun quarantine(candidate: NodeCandidateState, nowMs: Long) {
+        val base = if (candidate.quarantineCount <= 0) policy.quarantineInitialMs
+        else min(policy.quarantineMaxMs, policy.quarantineInitialMs * (1L shl candidate.quarantineCount.coerceAtMost(3)))
+        candidate.quarantineCount += 1
+        candidate.quarantineUntilMs = nowMs + base
+    }
+
+    private fun finishSlot(snapshot: SchedulerSnapshot, slot: InFlightSlot, nowMs: Long, jitterMs: Long) {
+        snapshot.inFlight = null
+        if (snapshot.warmupSlotsRemaining > 0) snapshot.warmupSlotsRemaining -= 1
+        if (snapshot.state == SchedulerState.WARMUP && snapshot.warmupSlotsRemaining == 0) {
+            snapshot.state = SchedulerState.PROBING
+        }
+        if (snapshot.state == SchedulerState.IDLE_NO_CANDIDATES) snapshot.state = SchedulerState.PROBING
+        val base = max(slot.startedAtMs + slot.slotIntervalMs, nowMs + policy.slotOverflowGuardMs)
+        snapshot.nextSlotDueAtMs = base + jitterMs.coerceIn(-policy.slotJitterMs, policy.slotJitterMs)
+        snapshot.lastUpdatedAtMs = nowMs
+    }
+
+    private fun removeTestedFromQueues(snapshot: SchedulerSnapshot, key: String) {
+        snapshot.admittedKeys.remove(key)
+        snapshot.screenedPending.remove(key)
+        snapshot.candidates[key]?.admittedInCycle = false
+    }
+
+    private fun scoreSample(sample: NodeSample, candidate: NodeCandidateState) =
+        if (!sample.downloadSuccess) {
+            ScoringEngine.score(
+                NodeTestMetrics(
+                    handshakeMs = sample.latencyMs,
+                    ttfbMs = sample.latencyMs,
+                    downloadBytes = 0L,
+                    downloadDurationMs = 0L,
+                    successes = 0,
+                    failures = 1,
+                )
+            )
+        } else {
+            val duration = if (sample.downloadDurationMs > 0L) sample.downloadDurationMs else {
+                ((sample.bytesRead * 8.0) / (sample.speedMbps.coerceAtLeast(0.001) * 1000.0)).toLong().coerceAtLeast(1L)
+            }
+            val outcomes = candidate.recentOutcomes.filter { it != AttemptOutcome.DEGRADED }
+            val successes = outcomes.count { it == AttemptOutcome.COMMITTED }.coerceAtLeast(1)
+            val failures = outcomes.count { it == AttemptOutcome.FAILED }
+            ScoringEngine.score(
+                NodeTestMetrics(
+                    handshakeMs = sample.latencyMs,
+                    ttfbMs = sample.latencyMs,
+                    downloadBytes = sample.bytesRead,
+                    downloadDurationMs = duration,
+                    successes = successes,
+                    failures = failures,
+                )
+            )
+        }
+
+    private fun computeTemporalStable(candidate: NodeCandidateState): Boolean {
+        val routines = candidate.validSamples
+            .filter { it.testKind == SampleKind.ROUTINE && it.speedSampleValid }
+            .takeLast(policy.maxValidSamples)
+        // At least two distinct slots are required; duplicate sampleIds/slots must not fake rounds.
+        if (routines.map { it.slotId }.distinct().size < 2) return false
+        val successRate = candidate.successRateRecent
+        val latencies = routines.map { it.latencyMs }.sorted()
+        val speeds = routines.map { it.speedMbps }.sorted()
+        val medianLatency = medianLong(latencies) ?: return false
+        val latencyJitter = (latencies.last() - latencies.first()).toDouble() / max(1L, medianLatency)
+        val speedRetention = if (speeds.last() <= 0.0) 0.0 else speeds.first() / speeds.last()
+        return successRate >= 0.60 && medianLatency <= 2000L && latencyJitter <= 0.80 && speedRetention >= 0.40
+    }
+
+    private fun MutableList<String>.addDistinct(slotId: String): Boolean {
+        if (slotId in this) return false
+        add(slotId)
+        if (size > policy.recentOutcomesWindow) removeAt(0)
+        return true
+    }
+
+    private fun medianDouble(values: List<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+
+    private fun medianLong(values: List<Long>): Long? {
+        if (values.isEmpty()) return null
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2L
+    }
+
+    private fun stableHash(value: String): Int = value.hashCode() and Int.MAX_VALUE
+}

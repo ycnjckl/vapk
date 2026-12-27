@@ -68,6 +68,15 @@ class DesktopProbeSession(
 
     override fun probeSustained(node: ProxyNode): ProbeResult = delegate.probeSustained(node)
 
+    override fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
+        delegate.probeRoutine(node, signal)
+
+    override fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
+        delegate.probeConfirm(node, signal)
+
+    override fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): Long =
+        delegate.probeLatency(node, signal)
+
     private fun logProbeDiagnostic(diagnostic: ProbeDiagnostic) {
         runCatching {
             synchronized(DesktopProbeSession::class.java) {

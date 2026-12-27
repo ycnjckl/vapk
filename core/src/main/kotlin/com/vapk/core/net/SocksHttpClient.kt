@@ -1,5 +1,7 @@
 package com.vapk.core.net
 
+import com.vapk.core.probe.CancellationSignal
+import com.vapk.core.probe.ProbeCancelledException
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
@@ -37,10 +39,16 @@ object SocksHttpClient {
         maxBodyBytes: Long,
         timeoutMs: Int,
         captureBody: Boolean = false,
+        signal: CancellationSignal? = null,
     ): HttpProbeResult {
+        signal?.throwIfCancelled()
         var current = URI(url)
+        val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
         repeat(4) { hop ->
-            val r = requestOnce(socksPort, current, readBody, maxBodyBytes, timeoutMs, captureBody)
+            signal?.throwIfCancelled()
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) throw SocketTimeoutException("request deadline exceeded")
+            val r = requestOnce(socksPort, current, readBody, maxBodyBytes, remainingMs, captureBody, signal)
             val location = r.location
             if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
                 current = current.resolve(location.replace(" ", "%20"))
@@ -71,6 +79,7 @@ object SocksHttpClient {
         maxBodyBytes: Long,
         timeoutMs: Int,
         captureBody: Boolean,
+        signal: CancellationSignal?,
     ): RawResult {
         val host = uri.host ?: throw IOException("invalid URL host: $uri")
         val https = uri.scheme.equals("https", ignoreCase = true)
@@ -82,17 +91,30 @@ object SocksHttpClient {
         val started = System.nanoTime()
         val deadlineNs = started + timeoutMs.toLong() * 1_000_000L
         fun remainingMs(): Int {
+            signal?.throwIfCancelled()
             val remaining = (deadlineNs - System.nanoTime()) / 1_000_000L
             if (remaining <= 0L) throw SocketTimeoutException("request deadline exceeded")
             return remaining.coerceAtMost(timeoutMs.toLong()).toInt().coerceAtLeast(1)
         }
         var raw: Socket? = null
         var socket: Socket? = null
+        val closeOnCancel: () -> Unit = {
+            runCatching { socket?.close() }
+            runCatching { raw?.close() }
+            Unit
+        }
+        signal?.onCancel(closeOnCancel)
         try {
+            signal?.throwIfCancelled()
             raw = Socket()
+            if (signal?.isCancelled == true) {
+                raw.close()
+                throw ProbeCancelledException()
+            }
             raw.soTimeout = timeoutMs
             raw.tcpNoDelay = true
             raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs.coerceAtMost(5000))
+            signal?.throwIfCancelled()
             val out = BufferedOutputStream(raw.getOutputStream())
             val inp = BufferedInputStream(raw.getInputStream())
 
@@ -202,7 +224,11 @@ object SocksHttpClient {
             val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
             val body = bodyOut?.toByteArray()?.toString(StandardCharsets.UTF_8)
             return RawResult(status, total, elapsed, location, body, bodyMs, responseMs)
+        } catch (e: Throwable) {
+            if (signal?.isCancelled == true) throw ProbeCancelledException()
+            throw e
         } finally {
+            signal?.remove(closeOnCancel)
             runCatching { socket?.close() }
             if (socket !== raw) runCatching { raw?.close() }
         }

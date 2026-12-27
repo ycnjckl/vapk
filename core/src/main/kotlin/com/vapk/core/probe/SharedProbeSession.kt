@@ -20,14 +20,15 @@ class SharedProbeSession(
     private val preferences: RefreshPreferences,
     private val onDiagnostic: ((ProbeDiagnostic) -> Unit)? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val request: (socksPort: Int, url: String, readBody: Boolean, maxBodyBytes: Long, timeoutMs: Int) -> HttpProbeResult =
-        { port, url, readBody, maxBodyBytes, timeoutMs ->
+    private val request: (socksPort: Int, url: String, readBody: Boolean, maxBodyBytes: Long, timeoutMs: Int, signal: CancellationSignal?) -> HttpProbeResult =
+        { port, url, readBody, maxBodyBytes, timeoutMs, signal ->
             SocksHttpClient.request(
                 socksPort = port,
                 url = url,
                 readBody = readBody,
                 maxBodyBytes = maxBodyBytes,
                 timeoutMs = timeoutMs,
+                signal = signal,
             )
         },
 ) : ProbeSession {
@@ -36,6 +37,8 @@ class SharedProbeSession(
         speedUrl = AppDefaults.QUICK_SPEED_URL,
         downloadBytes = AppDefaults.QUICK_SPEED_BYTES,
         timeoutMs = AppDefaults.QUICK_PROBE_TIMEOUT_MS,
+        retryTimeoutMs = AppDefaults.PROBE_RETRY_TIMEOUT_MS,
+        signal = null,
     )
 
     override fun probeSustained(node: ProxyNode): ProbeResult = probeWith(
@@ -43,13 +46,40 @@ class SharedProbeSession(
         speedUrl = preferences.speedTestUrl,
         downloadBytes = preferences.speedTestBytes.toLong(),
         timeoutMs = AppDefaults.SUSTAINED_PROBE_TIMEOUT_MS,
+        retryTimeoutMs = AppDefaults.PROBE_RETRY_TIMEOUT_MS,
+        signal = null,
     )
+
+    override fun probeRoutine(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
+        node = node,
+        speedUrl = preferences.speedTestUrl,
+        downloadBytes = AppDefaults.ROUTINE_SAMPLE_BYTES,
+        timeoutMs = AppDefaults.ROUTINE_TIMEOUT_MS.toInt(),
+        retryTimeoutMs = AppDefaults.ROUTINE_RETRY_TIMEOUT_MS.toInt(),
+        signal = signal,
+    )
+
+    override fun probeConfirm(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
+        node = node,
+        speedUrl = preferences.speedTestUrl,
+        downloadBytes = preferences.speedTestBytes.toLong(),
+        timeoutMs = AppDefaults.CONFIRM_TIMEOUT_MS.toInt(),
+        retryTimeoutMs = null,
+        signal = signal,
+    )
+
+    override fun probeLatency(node: ProxyNode, signal: CancellationSignal?): Long {
+        val port = portsByKey[node.uniqueKey()] ?: return -1L
+        return probeLatency(port, signal)
+    }
 
     private fun probeWith(
         node: ProxyNode,
         speedUrl: String,
         downloadBytes: Long,
         timeoutMs: Int,
+        retryTimeoutMs: Int?,
+        signal: CancellationSignal?,
     ): ProbeResult {
         val port = portsByKey[node.uniqueKey()]
         if (port == null) {
@@ -61,7 +91,7 @@ class SharedProbeSession(
             return ProbeResult(node, metrics, score)
         }
 
-        val latencyMs = probeLatency(port)
+        val latencyMs = probeLatency(port, signal)
         var status = -1
         var bytesRead = 0L
         var totalMs = 0L
@@ -75,14 +105,17 @@ class SharedProbeSession(
         } else {
             var speedOk = false
             var measuredDurationMs = 0L
-            for (attempt in 0..1) {
+            val attempts = if (retryTimeoutMs != null) 2 else 1
+            for (attempt in 0 until attempts) {
                 try {
+                    val attemptTimeout = if (attempt == 0) timeoutMs else minOf(timeoutMs, retryTimeoutMs ?: timeoutMs)
                     val res = request(
                         port,
                         speedUrl,
                         true,
                         downloadBytes,
-                        if (attempt == 0) timeoutMs else timeoutMs.coerceAtMost(AppDefaults.PROBE_RETRY_TIMEOUT_MS),
+                        attemptTimeout,
+                        signal,
                     )
                     status = res.status
                     bytesRead = res.bytesRead
@@ -107,8 +140,8 @@ class SharedProbeSession(
                     bodyMs = 0L
                     responseMs = 0L
                     error = "${t.javaClass.simpleName}: ${t.message ?: ""}"
-                    // A real timeout usually repeats; don't double the wait.
-                    if (t is SocketTimeoutException) break
+                    // A real timeout usually repeats; don't double the wait. Cancellation stops immediately.
+                    if (t is SocketTimeoutException || t is ProbeCancelledException) break
                 }
             }
             metrics = if (speedOk) {
@@ -130,7 +163,7 @@ class SharedProbeSession(
      * Excludes the temporary SOCKS/WS/TLS handshake, matching how users perceive node latency
      * and keeping Android/Windows comparable across different handshake speeds.
      */
-    private fun probeLatency(port: Int): Long {
+    private fun probeLatency(port: Int, signal: CancellationSignal?): Long {
         return try {
             val res = request(
                 port,
@@ -138,6 +171,7 @@ class SharedProbeSession(
                 false,
                 0L,
                 AppDefaults.LATENCY_PROBE_TIMEOUT_MS,
+                signal,
             )
             if (res.status in 200..399) res.responseDurationMs.coerceAtLeast(1L) else -1L
         } catch (_: Throwable) {

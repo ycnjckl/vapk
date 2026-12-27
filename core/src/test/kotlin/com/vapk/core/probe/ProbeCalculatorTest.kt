@@ -29,9 +29,20 @@ class ProbeCalculatorTest {
     }
 
     @Test
-    fun largeSamplesFallBackToResponseDurationWhenBodyTimingIsTooShort() {
+    fun largeSamplesAlwaysUseBodyDurationEvenWhenVeryShort() {
+        // On fast links a 256KB body can finish in < 50ms; still use bodyDurationMs.
         val duration = ProbeCalculator.transferDurationMs(
-            bytesRead = 1_048_576,
+            bytesRead = 256_000,
+            bodyDurationMs = 5,
+            responseDurationMs = 4_500,
+        )
+        assertEquals(5, duration)
+    }
+
+    @Test
+    fun legacyQuickSamplesBelowThresholdStillUseResponseDuration() {
+        val duration = ProbeCalculator.transferDurationMs(
+            bytesRead = 255_999,
             bodyDurationMs = 5,
             responseDurationMs = 4_500,
         )

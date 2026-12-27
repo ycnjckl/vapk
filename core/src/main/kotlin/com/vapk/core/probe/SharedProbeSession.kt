@@ -144,7 +144,7 @@ class SharedProbeSession(
                     contentLength = res.contentLength
                     truncatedByServer = res.truncatedByServer
                     truncatedByLimit = res.truncatedByLimit
-                    redirects = res.redirectCount
+                    redirects += res.redirectCount.coerceAtLeast(0)
                     if (res.status in 200..299 && res.bytesRead > 0L && !res.truncatedByServer) {
                         measuredDurationMs = ProbeCalculator.transferDurationMs(
                             bytesRead = res.bytesRead,
@@ -174,7 +174,6 @@ class SharedProbeSession(
                     contentLength = -1L
                     truncatedByServer = false
                     truncatedByLimit = false
-                    redirects = 0
                     errorClass = when {
                         t is ProbeCancelledException || signal?.isCancelled == true -> ErrorClass.CANCELLED
                         t is SocketTimeoutException -> ErrorClass.TIMEOUT_TRANSFER

@@ -15,6 +15,7 @@ import com.vapk.core.profile.ProfileMeta
 import com.vapk.core.profile.ProfileRetention
 import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.subscription.NodeCatalogSnapshot
+import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.core.subscription.NodePoolMaintenance
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -71,6 +72,9 @@ object DesktopStore {
         subsFile = File(dataDir, "subscriptions.properties")
         stateFile = File(dataDir, "state.properties")
         ensureAssets()
+        if (loadPrefs().diagnosticsEnabled) {
+            runCatching { DiagnosticsPrivacy.configureInstallSalt(installSalt()) }
+        }
     }
 
     fun dataDir(): File = dataDir
@@ -274,7 +278,11 @@ object DesktopStore {
 
     @Synchronized
     fun upsertSubscription(config: SubscriptionConfig) {
-        schedulerStateStore().clearSubscriptionTombstone(config.id)
+        val schedulerStore = schedulerStateStore()
+        if (schedulerStore.isSubscriptionTombstoned(config.id)) {
+            schedulerStore.bumpSubscriptionEpoch(config.id)
+        }
+        schedulerStore.clearSubscriptionTombstone(config.id)
         val list = loadSubscriptions().toMutableList()
         val idx = list.indexOfFirst { it.id == config.id }
         if (idx >= 0) list[idx] = config else list.add(config)
@@ -308,7 +316,9 @@ object DesktopStore {
 
     @Synchronized
     fun deleteSubscription(id: String) {
-        schedulerStateStore().tombstoneSubscription(id)
+        val schedulerStore = schedulerStateStore()
+        schedulerStore.bumpSubscriptionEpoch(id)
+        schedulerStore.tombstoneSubscription(id)
         val wasActive = getActiveSubscriptionId() == id
         saveSubscriptions(loadSubscriptions().filterNot { it.id == id })
         val st = loadProps(stateFile)
@@ -693,6 +703,7 @@ object DesktopStore {
 
     @Synchronized
     fun setProfileLastUpdate(subscriptionId: String, profileId: String, timestamp: Long?) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         stateSet(profileLastUpdateKey(subscriptionId, normalizedProfileId(profileId)), timestamp?.toString())
     }
 

@@ -446,11 +446,14 @@ object BackgroundUpdateManager {
             try {
                 schedulerActive = true
                 val resolution = NetworkProfileResolver.resolveProfile(context)
-                if (resolution !is ProfileResolution.Resolved) {
-                    cancelScheduler("profile_unresolved")
-                    return@execute
+                val profileId = when (resolution) {
+                    is ProfileResolution.Resolved -> resolution.profileId
+                    else -> {
+                        cancelScheduler("network_unresolved")
+                        NetworkProfileResolver.lastConfirmedProfileId()
+                            ?: com.vapk.core.profile.NetworkProfile.DEFAULT_PROFILE_ID
+                    }
                 }
-                val profileId = resolution.profileId
                 val state = VapkRuntime.state()
                 val connected = state.connected && state.subscriptionId == subscriptionId
                 val result = schedulerCoordinator.tick(
@@ -470,6 +473,11 @@ object BackgroundUpdateManager {
     fun diagnosticsDir(): File = File(VapkRuntime.context().filesDir, "diagnostics")
 
     fun flushDiagnostics() {
+        if (diagnosticsDir().exists()) {
+            runCatching {
+                DiagnosticsPrivacy.configureInstallSalt(AppRepository.installSalt())
+            }
+        }
         if (diagnosticsWriterLazy.isInitialized()) runCatching { diagnosticsWriter.flushPending() }
     }
 

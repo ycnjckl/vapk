@@ -2,6 +2,7 @@ package com.vapk.tv
 
 import android.app.Application
 import com.vapk.tv.data.AppRepository
+import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.tv.net.ExitRegionResolver
 import com.vapk.tv.net.IpLocationResolver
 import com.vapk.tv.service.VapkRuntime
@@ -14,6 +15,9 @@ class VapkApp : Application() {
         IpLocationResolver.init(this)
         ExitRegionResolver.init(this)
         VapkRuntime.init(this)
+        if (AppRepository.loadPreferences().diagnosticsEnabled) {
+            runCatching { DiagnosticsPrivacy.configureInstallSalt(AppRepository.installSalt()) }
+        }
         XrayNative.ensureInitialized(this)
         Thread(Runnable {
             runCatching { com.vapk.tv.xray.XrayAssets.ensure(applicationContext) }

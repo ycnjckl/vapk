@@ -50,29 +50,31 @@ class FileSchedulerStateStore(
     }
 
     override fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot) {
-        // Tombstone check happens before mkdirs so a late writer cannot recreate a deleted dir.
-        if (isSubscriptionTombstoned(snapshot.subscriptionId)) return
-        val file = snapshotFile(snapshot.subscriptionId, snapshot.profileId)
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(SchedulerSnapshotCodec.encode(snapshot))
-        try {
-            java.nio.file.Files.move(
-                tmp.toPath(),
-                file.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: Throwable) {
-            runCatching {
+        synchronized(EPOCH_LOCK) {
+            // Tombstone check and write share one lock so a concurrent delete cannot race mkdirs.
+            if (isSubscriptionTombstoned(snapshot.subscriptionId)) return
+            val file = snapshotFile(snapshot.subscriptionId, snapshot.profileId)
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(SchedulerSnapshotCodec.encode(snapshot))
+            try {
                 java.nio.file.Files.move(
                     tmp.toPath(),
                     file.toPath(),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                 )
-            }.onFailure {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
+            } catch (_: Throwable) {
+                runCatching {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        file.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }.onFailure {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
             }
         }
     }
@@ -88,25 +90,29 @@ class FileSchedulerStateStore(
     }
 
     override fun tombstoneSubscription(subscriptionId: String) {
-        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
-        dir.mkdirs()
-        val file = File(dir, tombstoneName(subscriptionId))
-        val tmp = File(dir, file.name + ".tmp")
-        tmp.writeText("${subscriptionId}\n${System.currentTimeMillis()}\n")
-        runCatching {
-            java.nio.file.Files.move(
-                tmp.toPath(), file.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-            )
-        }.onFailure {
-            tmp.copyTo(file, overwrite = true)
-            tmp.delete()
+        synchronized(EPOCH_LOCK) {
+            val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+            dir.mkdirs()
+            val file = File(dir, tombstoneName(subscriptionId))
+            val tmp = File(dir, file.name + ".tmp")
+            tmp.writeText("${subscriptionId}\n${System.currentTimeMillis()}\n")
+            runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(), file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }.onFailure {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
         }
     }
 
     override fun clearSubscriptionTombstone(subscriptionId: String) {
-        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
-        runCatching { File(dir, tombstoneName(subscriptionId)).delete() }
+        synchronized(EPOCH_LOCK) {
+            val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+            runCatching { File(dir, tombstoneName(subscriptionId)).delete() }
+        }
     }
 
     private fun defaultTombstoneDir(subscriptionId: String): File {
@@ -205,6 +211,7 @@ public class SchedulerCoordinator(
     private val deepDiagnosticsAllowedProvider: () -> Boolean = { diagnosticsEnabledProvider() },
     private val sessionId: String = java.util.UUID.randomUUID().toString(),
 ) {
+    private val deepLock = Any()
     @Volatile
     private var activeSignal: CancellationSignal? = null
     @Volatile
@@ -213,13 +220,15 @@ public class SchedulerCoordinator(
     private var deepUntilElapsedMs: Long = 0L
     @Volatile
     private var deepNodeKey: String? = null
+    @Volatile
     private var deepLastSampleAtMs: Long = 0L
+    @Volatile
     private var deepBytes: Long = 0L
+    @Volatile
     private var deepSamples: Int = 0
 
     fun isDeepActive(nowMs: Long = System.currentTimeMillis()): Boolean = deepUntilWallMs > nowMs
 
-    @Synchronized
     fun startDeepWindow(
         nowMs: Long,
         nodeKey: String?,
@@ -228,17 +237,17 @@ public class SchedulerCoordinator(
         trigger: String = "manual",
         isMetered: Boolean = false,
         isRoaming: Boolean = false,
-    ): Boolean {
-        if (!diagnosticsEnabledProvider() || !deepDiagnosticsAllowedProvider()) return false
+    ): Boolean = synchronized(deepLock) {
+        if (!diagnosticsEnabledProvider() || !deepDiagnosticsAllowedProvider()) return@synchronized false
         if (isMetered && !policy.deepAllowedOnMetered) {
             emit("scheduler-events/1", "deep_window_rejected", mapOf("reason" to "metered"))
-            return false
+            return@synchronized false
         }
         if (isRoaming && !policy.deepAllowedOnRoaming) {
             emit("scheduler-events/1", "deep_window_rejected", mapOf("reason" to "roaming"))
-            return false
+            return@synchronized false
         }
-        val key = nodeKey ?: runtime.activeNodeKey() ?: return false
+        val key = nodeKey ?: runtime.activeNodeKey() ?: return@synchronized false
         val activeSubId = lastLoadedSnapshot?.subscriptionId ?: store.getActiveSubscriptionId()
         val snapshot = lastLoadedSnapshot ?: run {
             val pid = (store.currentProfileResolution() as? ProfileResolution.Resolved)?.profileId
@@ -255,7 +264,7 @@ public class SchedulerCoordinator(
                         "scheduler-events/1", "deep_window_rejected",
                         mapOf("reason" to "budget", "reserveBytes" to policy.deepWindowReserveBytes, "usedBytes" to usedBytes),
                     )
-                    return false
+                    return@synchronized false
                 }
             }
         }
@@ -277,29 +286,30 @@ public class SchedulerCoordinator(
                 "reserveBytes" to policy.deepWindowReserveBytes,
             ),
         )
-        return true
+        true
     }
 
-    @Synchronized
     fun stopDeepWindow(reason: String) {
-        if (deepUntilWallMs <= 0L && deepNodeKey == null) return
-        val bytes = deepBytes
-        val samples = deepSamples
-        val nodeKey = deepNodeKey
-        deepUntilWallMs = 0L
-        deepUntilElapsedMs = 0L
-        deepNodeKey = null
-        deepLastSampleAtMs = 0L
-        emit(
-            "scheduler-events/1", "deep_window_stopped",
-            mapOf(
-                "reason" to reason,
-                "bytesUsed" to bytes,
-                "samples" to samples,
-                "nodeId" to nodeKey?.let { DiagnosticsPrivacy.stableShortHash(it) }.orEmpty(),
-                "override" to (reason == "manual"),
-            ),
-        )
+        synchronized(deepLock) {
+            if (deepUntilWallMs <= 0L && deepNodeKey == null) return
+            val bytes = deepBytes
+            val samples = deepSamples
+            val nodeKey = deepNodeKey
+            deepUntilWallMs = 0L
+            deepUntilElapsedMs = 0L
+            deepNodeKey = null
+            deepLastSampleAtMs = 0L
+            emit(
+                "scheduler-events/1", "deep_window_stopped",
+                mapOf(
+                    "reason" to reason,
+                    "bytesUsed" to bytes,
+                    "samples" to samples,
+                    "nodeId" to nodeKey?.let { DiagnosticsPrivacy.stableShortHash(it) }.orEmpty(),
+                    "override" to (reason == "manual"),
+                ),
+            )
+        }
     }
 
     private fun handleDeepWindow(input: SchedulerTickInput, sub: com.vapk.core.model.SubscriptionConfig): SchedulerTickResult? {
@@ -337,7 +347,7 @@ public class SchedulerCoordinator(
             val reserve = if (deepSamples == 0) {
                 policy.deepWindowReserveBytes
             } else {
-                policy.deepSampleBytes + policy.requestOverheadBytes
+                policy.deepSampleBytes + policy.requestOverheadBytes * 2L
             }
             if (!engineCanAfford(sub, reserve, input)) {
                 stopDeepWindow("budget")
@@ -357,8 +367,12 @@ public class SchedulerCoordinator(
                 deepLastSampleAtMs = now
                 return SchedulerTickResult("deep_probe_failed")
             }
-            deepLastSampleAtMs = now
-            deepSamples += 1
+            synchronized(deepLock) {
+                if (deepNodeKey == key) {
+                    deepLastSampleAtMs = now
+                    deepSamples += 1
+                }
+            }
             return SchedulerTickResult("deep_sample")
         }
         return SchedulerTickResult("deep_waiting")
@@ -470,8 +484,12 @@ public class SchedulerCoordinator(
             stateStore.deleteSchedulerSnapshot(input.subscriptionId, input.profileId)
             return SchedulerTickResult("subscription_deleted", message = "订阅已删除")
         }
-        if (store.currentProfileResolution() !is ProfileResolution.Resolved) {
+        val manualResolution = store.currentProfileResolution()
+        if (manualResolution !is ProfileResolution.Resolved) {
             return SchedulerTickResult("hold_network", message = "当前无可用网络或网络环境解析失败")
+        }
+        if (manualResolution.profileId != input.profileId) {
+            return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
         }
         recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_refresh")
         snapshot.ownerSessionId = sessionId
@@ -661,11 +679,12 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
         val singleReserve = policy.routineSampleBytes + policy.requestOverheadBytes * 2L + policy.latencyReserveBytes
+        val screenPlusSingleReserve = policy.screenReserveBytes + singleReserve
         if (sub.quotaLimited && !engine.canAfford(
                 snapshot,
                 quotaLimited = true,
                 dailyBudgetMb = sub.dailyTestBudgetMb,
-                reserveBytes = singleReserve,
+                reserveBytes = screenPlusSingleReserve,
                 nowWallMs = input.nowWallMs,
                 nowElapsedMs = input.nowElapsedMs,
                 localDayKey = input.localDayKey,
@@ -676,13 +695,15 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
-        val latencies = runScreeningPhase(candidates, prefs)
-        for (node in candidates) {
-            engine.chargeBudget(
-                snapshot, 0L, wasRequestSent = true,
-                nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
-                localDayKey = input.localDayKey, bootId = input.bootId,
-            )
+        val (latencies, screeningStarted) = runScreeningPhase(candidates, prefs)
+        if (screeningStarted) {
+            for (node in candidates) {
+                engine.chargeBudget(
+                    snapshot, 0L, wasRequestSent = true,
+                    nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
+                    localDayKey = input.localDayKey, bootId = input.bootId,
+                )
+            }
         }
         engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
         engine.promoteNewQueue(snapshot, snapshot.activeNodeKey, input.nowWallMs)
@@ -714,6 +735,21 @@ public class SchedulerCoordinator(
             probeNodes = probeNodes.take(1)
             waveConcurrency = 1
             emit("scheduler-events/1", "bootstrap_wave", mapOf("degraded" to "single_route"))
+        }
+        if (sub.quotaLimited && !engine.canAfford(
+                snapshot,
+                quotaLimited = true,
+                dailyBudgetMb = sub.dailyTestBudgetMb,
+                reserveBytes = if (probeNodes.size > 1) policy.bootstrapMinReserveBytes else singleReserve,
+                nowWallMs = input.nowWallMs,
+                nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey,
+                bootId = input.bootId,
+            )
+        ) {
+            emit("scheduler-events/1", "bootstrap_failed", mapOf("reason" to "budget_after_screen"))
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
         val results = LinkedHashMap<String, ProbeResult>()
         val signal = CancellationSignal()
@@ -815,6 +851,9 @@ public class SchedulerCoordinator(
         snapshot.lastFetchStartedAtMs = input.nowWallMs
         bestCand?.source = NodeSource.ACTIVE
         if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != bootstrapEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+        }
         if (!profileMatches(input.profileId)) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
@@ -850,7 +889,10 @@ public class SchedulerCoordinator(
         )
     }
 
-    private fun runScreeningPhase(candidates: List<com.vapk.core.model.ProxyNode>, prefs: RefreshPreferences): Map<String, Long?> {
+    private fun runScreeningPhase(
+        candidates: List<com.vapk.core.model.ProxyNode>,
+        prefs: RefreshPreferences,
+    ): Pair<Map<String, Long?>, Boolean> {
         val latencies = LinkedHashMap<String, Long?>()
         val signal = CancellationSignal()
         activeSignal = signal
@@ -859,7 +901,7 @@ public class SchedulerCoordinator(
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
-            return latencies
+            return latencies to false
         }
         try {
             val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
@@ -886,11 +928,16 @@ public class SchedulerCoordinator(
             runCatching { session.close() }
             if (activeSignal === signal) activeSignal = null
         }
-        return latencies
+        return latencies to true
     }
 
     fun cancelCurrent(reason: String) {
         activeSignal?.cancel()
+        if (reason == "network_lost" || reason == "network_unresolved" || reason == "vpn_stop" ||
+            reason.startsWith("subscription_") || reason == "profile_changed"
+        ) {
+            stopDeepWindow(reason)
+        }
         emit("scheduler-events/1", "slot_cancelled", mapOf("reason" to reason))
     }
 
@@ -1426,6 +1473,7 @@ public class SchedulerCoordinator(
         jitter: Long,
     ): SchedulerTickResult {
         val selectionAtStart = snapshot.selectionVersion
+        val slotEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
         val candidate = snapshot.candidates[plan.nodeKey]
             ?: run {
                 engine.completeSlot(snapshot, input.nowWallMs, jitter)
@@ -1562,6 +1610,9 @@ public class SchedulerCoordinator(
         if (!stateAlive(input.subscriptionId)) {
             return deletedResult(snapshot, input.subscriptionId, input.profileId)
         }
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != slotEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+        }
 
         val autoSelect = store.loadAutoSelect()
         val decision = engine.decideSwitch(snapshot, plan.nodeKey, input.currentHealthy, autoSelect, input.nowWallMs)
@@ -1603,6 +1654,9 @@ public class SchedulerCoordinator(
                 ),
             )
         } else if (decision.accepted) {
+            if (!stateAlive(input.subscriptionId) || stateStore.subscriptionEpoch(input.subscriptionId) != slotEpoch) {
+                return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+            }
             val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
             val ok = runCatching { runtime.switchToNode(input.subscriptionId, input.profileId, pool, plan.nodeKey) }.getOrDefault(false)
             engine.recordSwitchResult(snapshot, plan.nodeKey, ok, input.nowWallMs, reason = "auto")

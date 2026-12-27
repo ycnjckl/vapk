@@ -278,6 +278,11 @@ class SettingsActivity : Activity() {
             allowActiveCalibration = allowActiveCalibration.isChecked,
         )
         AppRepository.savePreferences(p)
+        if (p.diagnosticsEnabled) {
+            runCatching {
+                com.vapk.core.scheduler.DiagnosticsPrivacy.configureInstallSalt(AppRepository.installSalt())
+            }
+        }
         val activeSubId = AppRepository.getActiveSubscriptionId()
         if (activeSubId != null && old.autoSelect != p.autoSelect) {
             if (p.autoSelect) {

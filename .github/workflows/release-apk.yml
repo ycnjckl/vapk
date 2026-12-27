@@ -70,6 +70,16 @@ jobs:
           test -n "$APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
 
+      - name: Verify tag matches versionName and desktop APP_VERSION
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          APK_VER="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          DESKTOP_VER="$(sed -n 's/.*APP_VERSION = "\([^"]*\)".*/\1/p' desktop/src/main/kotlin/com/vapk/desktop/DesktopStore.kt | head -n 1)"
+          if [ "$VERSION" != "$APK_VER" ] || [ "$VERSION" != "$DESKTOP_VER" ]; then
+            echo "Tag version $VERSION does not match versionName=$APK_VER APP_VERSION=$DESKTOP_VER" >&2
+            exit 1
+          fi
+
       - name: Publish to vapk-releases
         env:
           GH_TOKEN: ${{ secrets.VAPK_RELEASES_TOKEN }}

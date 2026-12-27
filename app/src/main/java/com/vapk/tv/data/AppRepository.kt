@@ -209,7 +209,11 @@ object AppRepository {
 
     @Synchronized
     fun upsertSubscription(config: SubscriptionConfig) {
-        schedulerStateStore().clearSubscriptionTombstone(config.id)
+        val schedulerStore = schedulerStateStore()
+        if (schedulerStore.isSubscriptionTombstoned(config.id)) {
+            schedulerStore.bumpSubscriptionEpoch(config.id)
+        }
+        schedulerStore.clearSubscriptionTombstone(config.id)
         val list = loadSubscriptions().toMutableList()
         val idx = list.indexOfFirst { it.id == config.id }
         if (idx >= 0) list[idx] = config else list.add(config)
@@ -245,7 +249,9 @@ object AppRepository {
 
     @Synchronized
     fun deleteSubscription(id: String) {
-        schedulerStateStore().tombstoneSubscription(id)
+        val schedulerStore = schedulerStateStore()
+        schedulerStore.bumpSubscriptionEpoch(id)
+        schedulerStore.tombstoneSubscription(id)
         saveSubscriptions(loadSubscriptions().filterNot { it.id == id })
         val editor = prefs.edit()
             .remove(KEY_POOL_PREFIX + id)
@@ -364,6 +370,7 @@ object AppRepository {
 
     @Synchronized
     fun saveProfileScores(subscriptionId: String, profileId: String, scores: List<StoredScore>) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         val id = normalizedProfileId(profileId)
         prefs.edit().putString(profileScoresKey(subscriptionId, id), encodeScores(scores)).apply()
     }
@@ -376,6 +383,7 @@ object AppRepository {
 
     @Synchronized
     fun setProfileLastUpdate(subscriptionId: String, profileId: String, timestamp: Long?) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         val id = normalizedProfileId(profileId)
         val editor = prefs.edit()
         if (timestamp == null) editor.remove(profileLastUpdateKey(subscriptionId, id))

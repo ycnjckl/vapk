@@ -610,7 +610,17 @@ class VapkVpnService : VpnService() {
 
     @Synchronized
     private fun releaseCore() {
-        runCatching { controller?.let { ctrl -> ProbeCoreMutex.withLock { ctrl.stopLoop() } } }
+        val ctrl = controller
+        if (ctrl != null) {
+            val ran = ProbeCoreMutex.tryWithLock {
+                runCatching { ctrl.stopLoop() }
+            }
+            if (!ran) {
+                Thread({
+                    ProbeCoreMutex.withLock { runCatching { ctrl.stopLoop() } }
+                }, "vapk-core-release").apply { isDaemon = true }.start()
+            }
+        }
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         controller = null

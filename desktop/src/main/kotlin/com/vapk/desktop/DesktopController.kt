@@ -322,6 +322,11 @@ object DesktopController {
     )
 
     fun flushDiagnostics() {
+        if (File(DesktopStore.dataDir(), "diagnostics").exists()) {
+            runCatching {
+                DiagnosticsPrivacy.configureInstallSalt(DesktopStore.installSalt())
+            }
+        }
         if (diagnosticsWriterLazy.isInitialized()) runCatching { diagnosticsWriter.flushPending() }
     }
 
@@ -347,11 +352,14 @@ object DesktopController {
             try {
                 schedulerActive = true
                 val resolution = DesktopNetworkProfile.resolveProfile()
-                if (resolution !is ProfileResolution.Resolved) {
-                    cancelScheduler("profile_unresolved")
-                    return@execute
+                val profileId = when (resolution) {
+                    is ProfileResolution.Resolved -> resolution.profileId
+                    else -> {
+                        cancelScheduler("network_unresolved")
+                        DesktopNetworkProfile.lastConfirmedProfileId()
+                            ?: com.vapk.core.profile.NetworkProfile.DEFAULT_PROFILE_ID
+                    }
                 }
-                val profileId = resolution.profileId
                 val state = DesktopRuntime.state()
                 val result = schedulerCoordinator.tick(
                     buildTickInput(
@@ -1626,6 +1634,9 @@ object DesktopController {
             ),
         )
         if (!newPrefs.diagnosticsEnabled) stopDeepDiagnostics()
+        if (newPrefs.diagnosticsEnabled) {
+            runCatching { DiagnosticsPrivacy.configureInstallSalt(DesktopStore.installSalt()) }
+        }
         val wasSystemProxy = DesktopRuntime.state().systemProxyEnabled
         val running = DesktopRuntime.state().running
         if (old.socksPort != newPrefs.socksPort || old.httpPort != newPrefs.httpPort) {

@@ -54,22 +54,23 @@ object ExitRegionResolver {
             }
         }
         val runner = object : ProbePoolRunner {
-            override fun <T> withProbePorts(nodes: List<ProxyNode>, block: (Map<String, Int>) -> T): T? =
-                ProbeCoreMutex.withLock {
-                    XrayNative.ensureInitialized(app)
-                    val basePort = LocalProbePorts.allocate(nodes.size)
-                    val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
-                    val core: CoreController = Libv2ray.newCoreController(XrayNative.noopCallback)
-                    var started = false
-                    try {
+            override fun <T> withProbePorts(nodes: List<ProxyNode>, block: (Map<String, Int>) -> T): T? {
+                XrayNative.ensureInitialized(app)
+                val basePort = LocalProbePorts.allocate(nodes.size)
+                val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
+                val core: CoreController = Libv2ray.newCoreController(XrayNative.noopCallback)
+                var started = false
+                try {
+                    ProbeCoreMutex.withLock {
                         core.startLoop(pool.json, -1)
                         started = true
                         LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { core.isRunning }
-                        block(pool.portsByNodeKey)
-                    } finally {
-                        if (started) runCatching { core.stopLoop() }
                     }
+                    return block(pool.portsByNodeKey)
+                } finally {
+                    if (started) ProbeCoreMutex.withLock { runCatching { core.stopLoop() } }
                 }
+            }
         }
         service = ExitRegionService(persistence, runner)
     }

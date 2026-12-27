@@ -633,18 +633,20 @@ public class SchedulerCoordinator(
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
-        runtime.activeNodeKey()?.let { liveActive ->
-            if (liveActive != snapshot.activeNodeKey) {
-                snapshot.activeNodeKey = liveActive
-                snapshot.candidates[liveActive]?.source = NodeSource.ACTIVE
-            }
-        }
         snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
         if (!input.connected) {
             stopDeepWindow("vpn_disconnected")
             engine.updateState(snapshot, SchedulerState.IDLE, null, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("idle_disconnected")
+        }
+        if (runtime.isConnectedTo(input.subscriptionId)) {
+            runtime.activeNodeKey()?.let { liveActive ->
+                if (liveActive != snapshot.activeNodeKey) {
+                    snapshot.activeNodeKey = liveActive
+                    snapshot.candidates[liveActive]?.source = NodeSource.ACTIVE
+                }
+            }
         }
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
         lastLoadedSnapshot = snapshot
@@ -832,7 +834,8 @@ public class SchedulerCoordinator(
             )
             snapshot.candidates[key] = state
         }
-        val activeKey = runtime.activeNodeKey() ?: pool.nodes.firstOrNull()?.uniqueKey()
+        val liveActive = if (runtime.isConnectedTo(subscriptionId)) runtime.activeNodeKey() else null
+        val activeKey = liveActive ?: pool.nodes.firstOrNull()?.uniqueKey()
         snapshot.activeNodeKey = activeKey
         snapshot.autoSelectedNodeKey = snapshot.autoSelectedNodeKey ?: activeKey
         snapshot.lastFetchStartedAtMs = store.getProfileLastUpdate(subscriptionId, profileId) ?: 0L

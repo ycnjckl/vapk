@@ -29,6 +29,7 @@ import com.vapk.tv.R
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.NetworkProfileResolver
 import com.vapk.core.profile.ProfileResolution
+import com.vapk.core.probe.ProbeCoreMutex
 import com.vapk.tv.ui.MainActivity
 import com.vapk.tv.update.BackgroundUpdateManager
 import com.vapk.tv.xray.ActivePathChecker
@@ -279,7 +280,7 @@ class VapkVpnService : VpnService() {
             java.io.File(filesDir, "xray-access.log").delete()
             java.io.File(filesDir, "xray-error.log").delete()
             val core = controller ?: Libv2ray.newCoreController(callback).also { controller = it }
-            core.startLoop(build.json, fd.fd)
+            ProbeCoreMutex.withLock { core.startLoop(build.json, fd.fd) }
 
             activeTagsByKey = build.tagsByNodeKey
             activeNodeKey = selectedKey
@@ -546,13 +547,15 @@ class VapkVpnService : VpnService() {
         val oldBuild = activeBuildResult
         return try {
             val newBuild = buildConfig(sub, pool, selectedKey)
-            core.stopLoop()
-            try {
-                core.startLoop(newBuild.json, fd.fd)
-            } catch (e: Throwable) {
-                // Try to restore the previous configuration on the same VPN interface.
-                if (oldBuild != null) runCatching { core.startLoop(oldBuild.json, fd.fd) }
-                throw e
+            ProbeCoreMutex.withLock {
+                core.stopLoop()
+                try {
+                    core.startLoop(newBuild.json, fd.fd)
+                } catch (e: Throwable) {
+                    // Try to restore the previous configuration on the same VPN interface.
+                    if (oldBuild != null) runCatching { core.startLoop(oldBuild.json, fd.fd) }
+                    throw e
+                }
             }
             activeBuildResult = newBuild
             activeTagsByKey = newBuild.tagsByNodeKey
@@ -603,7 +606,7 @@ class VapkVpnService : VpnService() {
 
     @Synchronized
     private fun releaseCore() {
-        runCatching { controller?.stopLoop() }
+        runCatching { controller?.let { ctrl -> ProbeCoreMutex.withLock { ctrl.stopLoop() } } }
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         controller = null

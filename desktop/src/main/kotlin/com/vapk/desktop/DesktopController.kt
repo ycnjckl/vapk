@@ -11,6 +11,7 @@ import com.vapk.core.net.SocksHttpClient
 import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileRefreshCooldown
 import com.vapk.core.profile.ProfileResolution
+import com.vapk.core.probe.ProbeCoreMutex
 import com.vapk.core.refresh.ProbeSessionFactory
 import com.vapk.core.refresh.RefreshOutcome
 import com.vapk.core.refresh.RefreshPreferences
@@ -724,7 +725,8 @@ object DesktopController {
         }
     }
 
-    private fun startCore(sub: SubscriptionConfig, pool: CandidatePool, node: ProxyNode, prefs: DesktopPrefs) {
+    private fun startCore(sub: SubscriptionConfig, pool: CandidatePool, node: ProxyNode, prefs: DesktopPrefs) =
+        ProbeCoreMutex.withLock {
         stopCore()
         val gfwRules = if (sub.ruleMode == RuleMode.GFWLIST_GEOSITE) {
             val f = File(DesktopStore.assetDir(), "gfwlist.txt")
@@ -753,8 +755,10 @@ object DesktopController {
     }
 
     private fun stopCore() {
-        xrayProcess?.let { XrayProcess.stop(it) }
-        xrayProcess = null
+        ProbeCoreMutex.withLock {
+            xrayProcess?.let { XrayProcess.stop(it) }
+            xrayProcess = null
+        }
     }
 
     private fun waitForPort(port: Int, timeoutMs: Long) {

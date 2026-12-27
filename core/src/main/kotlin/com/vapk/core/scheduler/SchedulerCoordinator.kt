@@ -1002,6 +1002,7 @@ public class SchedulerCoordinator(
         engine.recordFailoverResult(snapshot, successKey, true, nowMs)
         snapshot.state = SchedulerState.PROBING
         snapshot.holdReason = null
+        enqueueBestChallenger(snapshot, nowMs)
         val pool = buildPool(snapshot, subscriptionId, profileId, nowMs)
         if (pool.nodes.isNotEmpty()) {
             savePoolAndScores(snapshot, pool, subscriptionId, profileId)
@@ -1017,6 +1018,51 @@ public class SchedulerCoordinator(
             ),
         )
         return true
+    }
+
+    /**
+     * After an emergency failover to a weaker/stale pool member, immediately keep the best
+     * non-quarantined eligible challenger queued so the next slot can re-confirm it instead of
+     * leaving a faster routine-scored candidate idle until the 2h sample TTL.
+     */
+    private fun enqueueBestChallenger(snapshot: SchedulerSnapshot, nowMs: Long) {
+        if (!store.loadAutoSelect()) return
+        val activeKey = snapshot.activeNodeKey ?: return
+        val activeScore = snapshot.candidates[activeKey]?.lastDecisionScore ?: 0.0
+        val challenger = snapshot.candidates.values
+            .filter { c ->
+                c.nodeKey != activeKey &&
+                    c.quarantineUntilMs == 0L &&
+                    !c.isQuarantined(nowMs) &&
+                    (c.routineEligible || c.confirmEligible) &&
+                    ((c.confirmSpeedMbps ?: c.routineMedianSpeedMbps) >= 2.0) &&
+                    (c.confirmScore ?: c.routineScore) > activeScore + policy.switchMargin
+            }
+            .maxByOrNull { it.confirmScore ?: it.routineScore }
+            ?: return
+        snapshot.screenedPending.remove(challenger.nodeKey)
+        snapshot.screenedPending.add(0, challenger.nodeKey)
+        snapshot.admittedKeys.remove(challenger.nodeKey)
+        snapshot.admittedKeys.add(0, challenger.nodeKey)
+        while (snapshot.admittedKeys.size > policy.newQueueMax) {
+            snapshot.admittedKeys.removeAt(snapshot.admittedKeys.size - 1)
+        }
+        for (c in snapshot.candidates.values) {
+            c.admittedInCycle = c.nodeKey in snapshot.admittedKeys
+        }
+        challenger.retestAfterMs = nowMs
+        emit(
+            "scheduler-events/1", "challenger_enqueued",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(challenger.nodeKey),
+                "nodeName" to challenger.node.name,
+                "routineScore" to challenger.routineScore,
+                "routineSpeedMbps" to challenger.routineMedianSpeedMbps,
+                "confirmScore" to challenger.confirmScore,
+                "activeScore" to activeScore,
+                "reason" to "post_failover",
+            ),
+        )
     }
 
     /**
@@ -2039,7 +2085,10 @@ public class SchedulerCoordinator(
         val now = input.nowWallMs
         val due = snapshot.candidates.values
             .filter { c ->
-                if (c.nodeKey == activeKey || c.isQuarantined(now)) return@filter false
+                if (c.nodeKey == activeKey) return@filter false
+                // Quarantined nodes must be retested through the normal retest slot before they
+                // can ever be promoted again, even after quarantine expiry.
+                if (c.quarantineUntilMs != 0L) return@filter false
                 if (!c.confirmEligible || c.confirmSpeedMbps == null || c.confirmScore == null) return@filter false
                 val deferred = c.retestAfterMs in 1L..now
                 // Also recover confirmed candidates that were rejected by dwell/cooldown before

@@ -909,6 +909,78 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun healthFailoverQueuesBestRoutineChallengerForNextSlot() {
+        val now = 100_000_000L
+        val nodeC = ProxyNode(
+            name = "C", type = "vless", server = "c.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            state = SchedulerState.PROBING
+            nextSlotDueAtMs = now + 300_000L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY)
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY)
+            candidates[nodeC.uniqueKey()] = NodeCandidateState(
+                node = nodeC, nodeKey = nodeC.uniqueKey(), source = NodeSource.LEGACY,
+                routineScore = 30.0, routineEligible = true, routineMedianSpeedMbps = 3.5,
+                lastDecisionScore = 0.0, lastDecisionAtMs = now - 60_000L, lastTestedAtMs = now - 60_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordHealthFailover("s1", "p", nodeA.uniqueKey(), nodeB.uniqueKey(), now))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        assertEquals(nodeC.uniqueKey(), saved.admittedKeys.first())
+        assertTrue(nodeC.uniqueKey() in saved.screenedPending)
+        assertEquals(now, saved.candidates[nodeC.uniqueKey()]!!.retestAfterMs)
+    }
+
+    @Test
+    fun quarantinedConfirmedCandidateIsNotPromotedWithoutRetestAfterExpiry() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = now + 300_000L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 0.0, lastDecisionAtMs = now - 1_000_000L,
+                lastTestedAtMs = now - 1_000_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 31.0, lastDecisionSpeedMbps = 3.5,
+                lastDecisionAtMs = now - 100_000L, lastDecisionKind = SampleKind.CONFIRM,
+                lastEligible = true, lastStable = true,
+                confirmScore = 31.0, confirmSpeedMbps = 3.5, confirmEligible = true,
+                lastTestedAtMs = now - 1_000_000L,
+                quarantineUntilMs = now - 10_000L, quarantineCount = 1,
+                retestAfterMs = now - 10_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        val result = coord.tick(input(now, connected = true))
+
+        assertFalse(result.switched)
+        assertEquals(nodeA.uniqueKey(), runtime.currentKey)
+    }
+
+    @Test
     fun changedProbeConfigInvalidatesSamplesAndVersions() {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()

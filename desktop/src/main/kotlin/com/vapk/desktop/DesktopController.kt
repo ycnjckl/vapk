@@ -929,14 +929,18 @@ object DesktopController {
                 if (healthy) {
                     healthFailures = 0
                 } else {
-                    val failedKey = DesktopRuntime.state().activeNodeKey
-                    val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey)
-                    if (fallback) {
-                        healthFailures = 0
-                        healthAction = "failover_started"
+                    healthFailures += 1
+                    if (healthFailures < 2) {
+                        // Require consecutive failures before a disruptive pool failover; a single
+                        // 5s timeout may be transient congestion.
+                        healthAction = "retry_pending"
                     } else {
-                        healthFailures += 1
-                        if (healthFailures >= 2) {
+                        val failedKey = DesktopRuntime.state().activeNodeKey
+                        val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey)
+                        if (fallback) {
+                            healthFailures = 0
+                            healthAction = "failover_started"
+                        } else {
                             healthFailures = 0
                             healthAction = "refresh_requested"
                             requestProfileRefresh(subscriptionId, profileId)

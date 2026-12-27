@@ -684,15 +684,20 @@ class VapkVpnService : VpnService() {
                 if (healthy) {
                     healthFailures = 0
                 } else {
-                    // First try the next nodes in the persisted ordered pool immediately so a TV
-                    // that is playing video recovers without waiting for the next full refresh.
-                    val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
-                    if (fallbackKey != null) {
-                        healthFailures = 0
-                        healthAction = "failover_started"
+                    healthFailures += 1
+                    if (healthFailures < 2) {
+                        // A single 3s timeout can be transient congestion; wait for the next
+                        // periodic check before ordering a disruptive pool failover.
+                        healthAction = "retry_pending"
                     } else {
-                        healthFailures += 1
-                        if (healthFailures >= 2) {
+                        // Confirmed consecutive failures: try the next nodes in the persisted
+                        // ordered pool immediately so a TV that is playing video recovers without
+                        // waiting for the next full refresh.
+                        val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
+                        if (fallbackKey != null) {
+                            healthFailures = 0
+                            healthAction = "failover_started"
+                        } else {
                             healthFailures = 0
                             healthAction = "refresh_requested"
                             BackgroundUpdateManager.refreshWithCooldown(

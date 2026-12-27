@@ -839,8 +839,8 @@ public class SchedulerCoordinator(
                 testedCount++
                 testedKeys.add(key)
                 val after = snapshot.candidates[key]
-                val usable = after != null && !after.isQuarantined(input.nowWallMs) &&
-                    (after.lastEligible || after.provisional)
+                val usable = after != null && after.quarantineUntilMs == 0L &&
+                    (after.lastEligible || after.provisional || after.confirmEligible)
                 if (usable) usableCount++
                 emit(
                     "probe-samples/1", "probe_sample",
@@ -872,7 +872,10 @@ public class SchedulerCoordinator(
         }
         val testedCandidates = testedKeys.mapNotNull { snapshot.candidates[it] }
         val best = testedCandidates
-            .filter { !it.isQuarantined(input.nowWallMs) && (it.lastEligible || it.provisional) }
+            .filter {
+                it.quarantineUntilMs == 0L &&
+                    (it.lastEligible || it.provisional || it.confirmEligible)
+            }
             .maxWithOrNull(
                 compareBy<NodeCandidateState> { it.lastEligible }
                     .thenBy { it.lastDecisionScore }
@@ -881,9 +884,10 @@ public class SchedulerCoordinator(
         val currentActive = snapshot.activeNodeKey
         val manualKey = snapshot.manualNodeKey
         val chosenKey = when {
-            autoSelect -> best?.nodeKey ?: currentActive ?: testedCandidates.firstOrNull { !it.isQuarantined(input.nowWallMs) }?.nodeKey
+            autoSelect -> best?.nodeKey ?: currentActive
+                ?: testedCandidates.firstOrNull { it.quarantineUntilMs == 0L }?.nodeKey
             else -> currentActive
-                ?: manualKey?.takeIf { k -> snapshot.candidates[k]?.let { !it.isQuarantined(input.nowWallMs) } == true }
+                ?: manualKey?.takeIf { k -> snapshot.candidates[k]?.let { it.quarantineUntilMs == 0L } == true }
                 ?: best?.nodeKey
         }
         snapshot.inFlight = null
@@ -1032,7 +1036,7 @@ public class SchedulerCoordinator(
         for (key in extraFailed) {
             val c = snapshot.candidates[key] ?: continue
             if (!c.isQuarantined(nowMs)) {
-                c.quarantineUntilMs = max(c.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
+                c.quarantineUntilMs = maxOf(c.quarantineUntilMs, nowMs + policy.quarantineInitialMs)
                 c.quarantineCount += 1
             }
             c.retestAfterMs = nowMs
@@ -1069,17 +1073,42 @@ public class SchedulerCoordinator(
     private fun enqueueBestChallenger(snapshot: SchedulerSnapshot, nowMs: Long) {
         if (!store.loadAutoSelect()) return
         val activeKey = snapshot.activeNodeKey ?: return
-        val activeScore = snapshot.candidates[activeKey]?.lastDecisionScore ?: 0.0
+        val active = snapshot.candidates[activeKey]
+        val activeScore = active?.lastDecisionScore ?: 0.0
+        val activeSpeed = active?.lastDecisionSpeedMbps?.takeIf { it > 0.0 }
+            ?: active?.confirmSpeedMbps
+            ?: active?.routineMedianSpeedMbps?.takeIf { it > 0.0 }
+            ?: 0.0
+        fun usableSpeed(c: NodeCandidateState): Double =
+            c.lastDecisionSpeedMbps.takeIf { it > 0.0 }
+                ?: c.confirmSpeedMbps
+                ?: c.routineMedianSpeedMbps.takeIf { it > 0.0 }
+                ?: c.lastDecisionSpeedMbps
+        fun qualityUsable(c: NodeCandidateState): Boolean =
+            c.confirmEligible || c.routineEligible || c.provisional || c.lastEligible
         val challenger = snapshot.candidates.values
             .filter { c ->
-                c.nodeKey != activeKey &&
-                    c.quarantineUntilMs == 0L &&
-                    !c.isQuarantined(nowMs) &&
-                    (c.routineEligible || c.confirmEligible) &&
-                    ((c.confirmSpeedMbps ?: c.routineMedianSpeedMbps) >= 2.0) &&
-                    (c.confirmScore ?: c.routineScore) > activeScore + policy.switchMargin
+                if (c.nodeKey == activeKey || c.quarantineUntilMs != 0L || c.isQuarantined(nowMs)) {
+                    return@filter false
+                }
+                if (c.lastTestedAtMs <= 0L || nowMs - c.lastTestedAtMs > policy.nodeSampleTtlMs) {
+                    return@filter false
+                }
+                if (!qualityUsable(c)) return@filter false
+                val speed = usableSpeed(c)
+                if (speed <= 0.0) return@filter false
+                val score = c.confirmScore?.takeIf { it > 0.0 } ?: c.routineScore
+                val scoreBetter = score > activeScore + policy.switchMargin
+                val speedBetter = if (activeSpeed <= 0.0) {
+                    speed >= policy.bootstrapMinSpeedMbps
+                } else {
+                    speed >= activeSpeed * policy.speedRatioThreshold
+                }
+                scoreBetter || speedBetter
             }
-            .maxByOrNull { it.confirmScore ?: it.routineScore }
+            .maxByOrNull { c ->
+                (c.confirmScore?.takeIf { it > 0.0 } ?: c.routineScore) * 1000.0 + usableSpeed(c)
+            }
             ?: return
         snapshot.screenedPending.remove(challenger.nodeKey)
         snapshot.screenedPending.add(0, challenger.nodeKey)
@@ -2177,11 +2206,16 @@ public class SchedulerCoordinator(
                 if (!c.confirmEligible || c.confirmSpeedMbps == null || c.confirmScore == null) return@filter false
                 val deferred = c.retestAfterMs in 1L..now
                 // Also recover confirmed candidates that were rejected by dwell/cooldown before
-                // this deferred marker existed (upgrade path) or whose marker was cleared.
+                // this deferred marker existed (upgrade path) or whose marker was cleared. The
+                // confirmation timestamp is tracked independently because a later ROUTINE sample
+                // changes lastDecisionKind/lastDecisionAtMs without invalidating confirmEligible.
+                val confirmSampleAt = c.validSamples
+                    .lastOrNull { it.testKind == SampleKind.CONFIRM }
+                    ?.timestampMs
+                    ?: if (c.lastDecisionKind == SampleKind.CONFIRM) c.lastDecisionAtMs else 0L
                 val cachedConfirmed = c.retestAfterMs == 0L &&
-                    c.lastDecisionKind == SampleKind.CONFIRM &&
-                    c.lastDecisionAtMs > 0L &&
-                    now - c.lastDecisionAtMs <= policy.nodeSampleTtlMs
+                    confirmSampleAt > 0L &&
+                    now - confirmSampleAt <= policy.nodeSampleTtlMs
                 deferred || cachedConfirmed
             }
             .mapNotNull { c ->
@@ -2703,6 +2737,19 @@ public class SchedulerCoordinator(
         )
     }
 
+    private fun isConfirmedUsable(c: NodeCandidateState): Boolean =
+        c.confirmEligible && c.confirmSpeedMbps != null
+
+    /** Shared admission rule for retained pool members; quarantine requires a successful retest. */
+    private fun poolMemberStillUsable(c: NodeCandidateState): Boolean {
+        if (c.quarantineUntilMs != 0L) return false
+        return c.lastDecisionAtMs <= 0L ||
+            c.lastEligible ||
+            isConfirmedUsable(c) ||
+            c.provisional ||
+            c.lastDecisionSpeedMbps >= policy.bootstrapMinSpeedMbps
+    }
+
     /**
      * Full-refresh merge: preserve every still-valid member of the existing optimized pool, add
      * the current chosen active node, then fill remaining slots from the freshly ranked candidates.
@@ -2717,10 +2764,13 @@ public class SchedulerCoordinator(
     ): CandidatePool {
         val base = buildPool(snapshot, subscriptionId, profileId, nowMs, allowRoutineEntries = true)
         val selected = LinkedHashSet<String>()
-        snapshot.activeNodeKey?.let { selected.add(it) }
+        snapshot.activeNodeKey?.let { key ->
+            val c = snapshot.candidates[key]
+            if (c != null && c.quarantineUntilMs == 0L) selected.add(key)
+        }
         existingPool?.nodes?.forEach { node ->
             val c = snapshot.candidates[node.uniqueKey()] ?: return@forEach
-            if (c.node.port > 0 && c.node.server.isNotBlank() && !c.isQuarantined(nowMs)) {
+            if (c.node.port > 0 && c.node.server.isNotBlank() && poolMemberStillUsable(c)) {
                 selected.add(node.uniqueKey())
             }
         }
@@ -2732,10 +2782,12 @@ public class SchedulerCoordinator(
             .filter { it.node.port > 0 && it.node.server.isNotBlank() }
             .sortedWith(
                 compareByDescending<NodeCandidateState> { it.nodeKey == snapshot.activeNodeKey }
-                    .thenByDescending { it.lastEligible }
-                    .thenByDescending { it.lastDecisionScore }
+                    .thenByDescending { c -> c.confirmEligible || c.lastEligible }
+                    .thenByDescending { c -> c.confirmScore?.takeIf { it > 0.0 } ?: c.lastDecisionScore }
+                    .thenByDescending { c ->
+                        c.confirmSpeedMbps ?: c.routineMedianSpeedMbps
+                    }
                     .thenByDescending { it.lastStable }
-                    .thenByDescending { it.routineMedianSpeedMbps }
                     .thenByDescending { it.lastDecisionAtMs },
             )
             .take(policy.poolMax)
@@ -2759,24 +2811,32 @@ public class SchedulerCoordinator(
         val ranked = snapshot.candidates.values
             .filter { it.node.port > 0 && it.node.server.isNotBlank() }
             .filter { c ->
-                val isActive = c.nodeKey == activeKey && c.source != NodeSource.SEED
+                val notQuarantined = c.quarantineUntilMs == 0L
+                val isActive = c.nodeKey == activeKey && c.source != NodeSource.SEED && notQuarantined
                 val isSeed = c.source == NodeSource.SEED
                 val ownSampled = !isSeed && c.lastDecisionAtMs > 0L
-                val notQuarantined = !c.isQuarantined(nowMs)
                 val existingMember = c.nodeKey in existingKeys && !isSeed
+                val confirmedUsable = isConfirmedUsable(c)
+                val routineUsable = c.lastEligible || c.routineEligible
                 val routableNew = ownSampled && notQuarantined && (
-                    (allowRoutineEntries && (c.lastEligible || c.provisional)) ||
+                    confirmedUsable ||
                         c.provisional ||
-                        (c.lastDecisionKind == SampleKind.CONFIRM && c.lastEligible)
+                        (allowRoutineEntries && routineUsable)
                     )
-                isActive || (existingMember && notQuarantined) || routableNew
+                val existingStillUsable = existingMember && poolMemberStillUsable(c)
+                isActive || existingStillUsable || routableNew
             }
             .sortedWith(
                 compareByDescending<NodeCandidateState> { it.nodeKey == activeKey }
-                    .thenByDescending { it.lastEligible }
-                    .thenByDescending { it.lastDecisionScore }
+                    .thenByDescending { c -> c.confirmEligible || c.lastEligible }
+                    .thenByDescending { c -> c.confirmScore?.takeIf { it > 0.0 } ?: c.lastDecisionScore }
+                    .thenByDescending { c ->
+                        c.confirmSpeedMbps ?: listOfNotNull(
+                            c.routineMedianSpeedMbps.takeIf { it > 0.0 },
+                            c.lastDecisionSpeedMbps.takeIf { it > 0.0 },
+                        ).maxOrNull() ?: 0.0
+                    }
                     .thenByDescending { it.lastStable }
-                    .thenByDescending { it.routineMedianSpeedMbps }
                     .thenByDescending { it.lastDecisionAtMs }
             )
             .take(policy.poolMax)

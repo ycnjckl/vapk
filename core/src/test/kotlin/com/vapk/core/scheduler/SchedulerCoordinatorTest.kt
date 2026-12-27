@@ -976,6 +976,164 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun buildPoolKeepsConfirmedEligibleCandidateAfterLaterRoutineOverwrite() {
+        val now = 100_000_000L
+        val nodeC = ProxyNode(
+            name = "C", type = "vless", server = "c.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val nodeD = ProxyNode(
+            name = "D", type = "vless", server = "d.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeC.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeC, nodeD))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            state = SchedulerState.PROBING
+            nextSlotDueAtMs = now + 300_000L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 30.0, lastDecisionSpeedMbps = 5.0,
+                lastDecisionAtMs = now - 60_000L, lastEligible = true,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.ACTIVE,
+                confirmScore = 34.0, confirmSpeedMbps = 4.2, confirmEligible = true,
+                lastDecisionKind = SampleKind.ROUTINE, lastDecisionScore = 0.0,
+                lastDecisionSpeedMbps = 1.2, lastDecisionAtMs = now - 1_000L,
+                lastEligible = false, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeC.uniqueKey()] = NodeCandidateState(
+                node = nodeC, nodeKey = nodeC.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 0.0, lastDecisionSpeedMbps = 1.0,
+                lastDecisionAtMs = now - 1_000L, lastEligible = false,
+            )
+            candidates[nodeD.uniqueKey()] = NodeCandidateState(
+                node = nodeD, nodeKey = nodeD.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 0.0, lastDecisionSpeedMbps = 1.5,
+                lastDecisionAtMs = now - 1_000L, lastEligible = false,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordHealthFailover("s1", "p", nodeA.uniqueKey(), nodeC.uniqueKey(), now))
+
+        val keys = store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() }
+        assertEquals(nodeC.uniqueKey(), keys.first())
+        assertTrue("confirmed eligible candidate must stay in pool after routine overwrite", nodeB.uniqueKey() in keys)
+        assertEquals(nodeB.uniqueKey(), keys[1])
+        assertTrue("ineligible existing member remains behind confirmed candidate", nodeD.uniqueKey() in keys)
+        assertFalse("quarantined old active must stay out of pool", nodeA.uniqueKey() in keys)
+    }
+
+    @Test
+    fun healthFailoverQueuesRelativeChallengerInLowBaselineEnvironment() {
+        val now = 100_000_000L
+        val nodeC = ProxyNode(
+            name = "C", type = "vless", server = "c.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            state = SchedulerState.PROBING
+            nextSlotDueAtMs = now + 300_000L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionSpeedMbps = 1.2, lastDecisionScore = 0.0,
+                lastDecisionAtMs = now - 60_000L, lastEligible = false,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionSpeedMbps = 1.0, lastDecisionScore = 0.0,
+                lastDecisionAtMs = now - 60_000L, lastEligible = false,
+            )
+            candidates[nodeC.uniqueKey()] = NodeCandidateState(
+                node = nodeC, nodeKey = nodeC.uniqueKey(), source = NodeSource.LEGACY,
+                provisional = true, routineMedianSpeedMbps = 1.8,
+                lastDecisionSpeedMbps = 1.8, lastDecisionScore = 0.0,
+                lastDecisionAtMs = now - 60_000L, lastTestedAtMs = now - 60_000L,
+                lastEligible = false,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordHealthFailover("s1", "p", nodeA.uniqueKey(), nodeB.uniqueKey(), now))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeC.uniqueKey(), saved.admittedKeys.first())
+        assertTrue(nodeC.uniqueKey() in store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() })
+    }
+
+    @Test
+    fun expiredQuarantineAndIneligibleSpeedOnlyCandidatesStayOutOfPoolAndChallenger() {
+        val now = 100_000_000L
+        val nodeC = ProxyNode(
+            name = "C", type = "vless", server = "c.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val nodeD = ProxyNode(
+            name = "D", type = "vless", server = "d.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            state = SchedulerState.PROBING
+            nextSlotDueAtMs = now + 300_000L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionSpeedMbps = 1.2, lastDecisionScore = 0.0,
+                lastDecisionAtMs = now - 60_000L, lastEligible = false,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionSpeedMbps = 1.0, lastDecisionScore = 0.0,
+                lastDecisionAtMs = now - 60_000L, lastEligible = false,
+            )
+            // Quarantine expired but not yet successfully retested: must stay out.
+            candidates[nodeC.uniqueKey()] = NodeCandidateState(
+                node = nodeC, nodeKey = nodeC.uniqueKey(), source = NodeSource.ACTIVE,
+                confirmEligible = true, confirmSpeedMbps = 3.0, confirmScore = 30.0,
+                provisional = true, routineMedianSpeedMbps = 2.5,
+                lastDecisionSpeedMbps = 2.5, lastDecisionAtMs = now - 60_000L,
+                lastTestedAtMs = now - 60_000L, lastEligible = true,
+                quarantineUntilMs = now - 1_000L, quarantineCount = 1,
+            )
+            // Speed >= 1 Mbps but explicitly ineligible (latency/failure): must not be promoted.
+            candidates[nodeD.uniqueKey()] = NodeCandidateState(
+                node = nodeD, nodeKey = nodeD.uniqueKey(), source = NodeSource.LEGACY,
+                provisional = false, routineEligible = false, confirmEligible = false,
+                lastEligible = false, lastDecisionSpeedMbps = 1.8, lastDecisionScore = 0.0,
+                routineMedianSpeedMbps = 1.8, lastDecisionAtMs = now - 60_000L,
+                lastTestedAtMs = now - 60_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordHealthFailover("s1", "p", nodeA.uniqueKey(), nodeB.uniqueKey(), now))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        val poolKeys = store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() }.toSet()
+        assertFalse(nodeC.uniqueKey() in poolKeys)
+        assertFalse(nodeC.uniqueKey() in saved.admittedKeys)
+        assertFalse(nodeD.uniqueKey() in poolKeys)
+        assertFalse(nodeD.uniqueKey() in saved.admittedKeys)
+    }
+
+    @Test
     fun healthFailoverQueuesBestRoutineChallengerForNextSlot() {
         val now = 100_000_000L
         val nodeC = ProxyNode(

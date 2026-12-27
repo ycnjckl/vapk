@@ -313,6 +313,21 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
+        if (sub.quotaLimited && !engine.canAfford(
+                snapshot,
+                quotaLimited = true,
+                dailyBudgetMb = sub.dailyTestBudgetMb,
+                reserveBytes = policy.bootstrapMinReserveBytes,
+                nowWallMs = input.nowWallMs,
+                nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey,
+                bootId = input.bootId,
+            )
+        ) {
+            emit("scheduler-events/1", "bootstrap_failed", mapOf("reason" to "budget"))
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
+        }
         val latencies = runScreeningPhase(candidates, prefs)
         engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
         val probeNodes = snapshot.admittedKeys.take(policy.bootstrapWaveSize).mapNotNull { key ->
@@ -401,10 +416,20 @@ public class SchedulerCoordinator(
         val pool = buildPool(snapshot, input.subscriptionId, input.profileId)
         savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
         store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
+        var switched = false
+        if (store.currentProfileId() == input.profileId && runtime.isConnectedTo(input.subscriptionId)) {
+            val ok = runCatching {
+                runtime.switchToNode(input.subscriptionId, input.profileId, pool, chosen.first)
+            }.getOrDefault(false)
+            if (ok) {
+                switched = true
+                runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+            }
+        }
         stateStore.saveSchedulerSnapshot(snapshot)
         return SchedulerTickResult(
             action = "bootstrap_ready",
-            switched = true,
+            switched = switched,
             message = "已找到可用节点 ${bestCand?.node?.name ?: "-"}（${String.format(java.util.Locale.US, "%.1f", chosen.second.score.speedMbps)} Mbps）",
         )
     }
@@ -888,7 +913,7 @@ public class SchedulerCoordinator(
             responseDurationMs = result.responseDurationMs,
             totalMs = result.totalMs,
             environment = result.environment,
-            outcome = SampleOutcome.COMMITTED,
+            outcome = if (ok) SampleOutcome.COMMITTED else SampleOutcome.DISCARDED_ABORTED,
             errorClass = result.errorClass,
             timestampMs = nowWallMs,
             complete = ok,

@@ -22,6 +22,7 @@ data class SchedulerPolicy(
     val bootstrapWaveSize: Int = AppDefaults.BOOTSTRAP_WAVE_SIZE,
     val bootstrapWaveConcurrency: Int = AppDefaults.BOOTSTRAP_WAVE_CONCURRENCY,
     val bootstrapMinSpeedMbps: Double = AppDefaults.BOOTSTRAP_MIN_SPEED_MBPS,
+    val bootstrapMinReserveBytes: Long = AppDefaults.BOOTSTRAP_MIN_RESERVE_BYTES,
     val routineSampleBytes: Long = AppDefaults.ROUTINE_SAMPLE_BYTES,
     val confirmSampleBytes: Long = AppDefaults.CONFIRM_SAMPLE_BYTES,
     val latencySlotTimeoutMs: Long = AppDefaults.LATENCY_SLOT_TIMEOUT_MS,

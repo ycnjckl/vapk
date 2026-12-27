@@ -504,6 +504,397 @@ public class SchedulerCoordinator(
     }
 
     /**
+     * Explicit user-triggered full scan: fetch once, then latency/speed-test every node returned
+     * by the subscription with the configured probe concurrency. The user accepts waiting a few
+     * minutes and a larger test budget; afterwards the normal rolling scheduler resumes.
+     */
+    @Synchronized
+    fun manualFullRefresh(
+        input: SchedulerTickInput,
+        @Suppress("UNUSED_PARAMETER") hasUsablePool: Boolean = true,
+    ): SchedulerTickResult {
+        val sub = store.loadSubscription(input.subscriptionId)
+            ?: return SchedulerTickResult("failed", message = "未找到订阅")
+        if (!stateAlive(input.subscriptionId)) {
+            stateStore.deleteSchedulerSnapshot(input.subscriptionId, input.profileId)
+            return SchedulerTickResult("subscription_deleted", message = "订阅已删除")
+        }
+        if ((input.isRoaming && !policy.bootstrapAllowedOnRoaming) ||
+            (input.isMetered && !policy.bootstrapAllowedOnMetered)
+        ) {
+            return SchedulerTickResult("failed", message = "当前网络下已暂停节点测速")
+        }
+        val manualResolution = store.currentProfileResolution()
+        if (manualResolution !is ProfileResolution.Resolved) {
+            return SchedulerTickResult("hold_network", message = "当前无可用网络或网络环境解析失败")
+        }
+        if (manualResolution.profileId != input.profileId) {
+            return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
+        }
+        val snapshot = stateStore.loadSchedulerSnapshot(input.subscriptionId, input.profileId)
+            ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
+        if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
+            hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
+        }
+        recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_full_refresh")
+        snapshot.ownerSessionId = sessionId
+        if (input.bootId.isNotEmpty()) snapshot.ownerBootId = input.bootId
+        val prefs = preferencesProvider()
+        applyConfigFingerprint(snapshot, prefs, input.nowWallMs)
+        val autoSelect = store.loadAutoSelect()
+        snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
+        store.getAutoSelectedNodeKey(input.subscriptionId)?.let { snapshot.autoSelectedNodeKey = it }
+        engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+
+        val fetchEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
+        val startedNs = System.nanoTime()
+        snapshot.lastFetchStartedAtMs = input.nowWallMs
+        snapshot.fetchGeneration += 1L
+        val fetchGeneration = snapshot.fetchGeneration
+        emit(
+            "scheduler-events/1", "fetch_started",
+            mapOf(
+                "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
+                "profileId" to input.profileId,
+                "fetchGeneration" to fetchGeneration,
+                "minIntervalMs" to maxOf(prefs.refreshIntervalMinutes * 60_000L, policy.minFetchIntervalMs),
+                "fullRefresh" to true,
+            ),
+        )
+        val fetched = try {
+            subscriptionServiceFactory().refresh(sub, 1)
+        } catch (t: Throwable) {
+            snapshot.fetchFailureCount += 1
+            val backoff = when (snapshot.fetchFailureCount) {
+                1 -> policy.fetchBackoffInitialMs
+                2 -> policy.fetchBackoffSecondMs
+                3 -> policy.fetchBackoffThirdMs
+                else -> policy.fetchBackoffMaxMs
+            }.coerceAtMost(policy.fetchBackoffMaxMs)
+            snapshot.fetchBackoffUntilMs = input.nowWallMs + backoff
+            emit(
+                "scheduler-events/1", "fetch_finished",
+                mapOf(
+                    "error" to t.javaClass.simpleName,
+                    "errorClass" to t.javaClass.simpleName,
+                    "failureCount" to snapshot.fetchFailureCount,
+                    "backoffMs" to backoff,
+                    "fetchGeneration" to fetchGeneration,
+                    "durationMs" to ((System.nanoTime() - startedNs) / 1_000_000L),
+                    "fullRefresh" to true,
+                ),
+            )
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("fetch_failed", message = "拉取订阅失败：${t.javaClass.simpleName}")
+        }
+        snapshot.fetchFailureCount = 0
+        snapshot.fetchBackoffUntilMs = 0L
+        if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+        }
+        val catalog = store.loadNodeCatalog(input.subscriptionId)
+        val merged = NodeCatalog.merge(
+            catalog, fetched.pool,
+            protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey),
+        )
+        store.saveNodeCatalog(input.subscriptionId, merged)
+        store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
+        emit(
+            "scheduler-events/1", "fetch_finished",
+            mapOf(
+                "nodeCount" to fetched.pool.nodes.size,
+                "catalogCount" to merged.nodes.size,
+                "attempts" to fetched.attempts,
+                "fetchGeneration" to fetchGeneration,
+                "newCount" to fetched.pool.nodes.count { node -> catalog.nodes.none { it.uniqueKey() == node.uniqueKey() } },
+                "durationMs" to ((System.nanoTime() - startedNs) / 1_000_000L),
+                "fullRefresh" to true,
+            ),
+        )
+        val freshNodes = fetched.pool.nodes.distinctBy { it.uniqueKey() }
+        if (freshNodes.isEmpty()) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("failed", message = "订阅没有可用节点")
+        }
+        snapshot.screenedPending.clear()
+        snapshot.admittedKeys.clear()
+        for (node in freshNodes) {
+            val key = node.uniqueKey()
+            if (snapshot.candidates[key] == null) {
+                snapshot.candidates[key] = NodeCandidateState(
+                    node = node,
+                    nodeKey = key,
+                    source = NodeSource.FRESH,
+                )
+            }
+        }
+        val waveSize = prefs.testConcurrency.coerceIn(1, 3)
+        val nodesByKey = freshNodes.associateBy { it.uniqueKey() }
+        var testedCount = 0
+        var usableCount = 0
+        val testedKeys = ArrayList<String>()
+        var budgetStopped = false
+        var coreFailures = 0
+        emit(
+            "scheduler-events/1", "full_refresh_started",
+            mapOf(
+                "nodeCount" to freshNodes.size,
+                "concurrency" to waveSize,
+                "fetchGeneration" to fetchGeneration,
+                "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
+            ),
+        )
+        runCatching { runtime.setUpdateState(true, "正在全量刷新 0/${freshNodes.size}...") }
+        for (chunk in freshNodes.chunked(waveSize)) {
+            if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+            if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
+                return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+            }
+            if (!profileMatches(input.profileId)) {
+                return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
+            }
+            var waveNodes = chunk
+            if (sub.quotaLimited) {
+                while (waveNodes.isNotEmpty() && !engine.canAfford(
+                        snapshot,
+                        quotaLimited = true,
+                        dailyBudgetMb = sub.dailyTestBudgetMb,
+                        reserveBytes = policy.routineReserveBytes * waveNodes.size,
+                        nowWallMs = input.nowWallMs,
+                        nowElapsedMs = input.nowElapsedMs,
+                        localDayKey = input.localDayKey,
+                        bootId = input.bootId,
+                    )
+                ) {
+                    waveNodes = waveNodes.dropLast(1)
+                }
+                if (waveNodes.isEmpty()) {
+                    budgetStopped = true
+                    break
+                }
+            }
+            val signal = CancellationSignal()
+            activeSignal = signal
+            val coreStartedMs = System.nanoTime() / 1_000_000L
+            emitProbeCore("probe_core_started", "full_refresh", waveNodes.size, coreStartedMs)
+            val session = try {
+                probeFactory.open(waveNodes, prefs)
+            } catch (t: Throwable) {
+                if (activeSignal === signal) activeSignal = null
+                emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "full_refresh", "error" to t.javaClass.simpleName))
+                emitProbeCore("probe_core_closed", "full_refresh", waveNodes.size, coreStartedMs, t.javaClass.simpleName)
+                coreFailures += 1
+                if (coreFailures >= 2) break else continue
+            }
+            val waveResults = ArrayList<Pair<com.vapk.core.model.ProxyNode, ProbeResult>>()
+            try {
+                val pool = Executors.newFixedThreadPool(waveNodes.size.coerceAtLeast(1)) { r ->
+                    Thread(r, "vapk-full-refresh").apply { isDaemon = true }
+                }
+                try {
+                    val futures = waveNodes.map { node ->
+                        pool.submit(Callable {
+                            val res = runCatching { session.probeRoutine(node, signal) }.getOrNull()
+                            node.uniqueKey() to res
+                        })
+                    }
+                    val deadline = System.nanoTime() + policy.probeWindowMaxMs * 1_000_000L
+                    for (f in futures) {
+                        val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                        val pair = runCatching { f.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                        val res = pair.second ?: continue
+                        val node = nodesByKey[pair.first] ?: continue
+                        waveResults.add(node to res)
+                    }
+                } finally {
+                    pool.shutdownNow()
+                    runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
+                }
+            } finally {
+                runCatching { session.close() }
+                emitProbeCore("probe_core_closed", "full_refresh", waveNodes.size, coreStartedMs)
+                if (activeSignal === signal) activeSignal = null
+            }
+            if (signal.isCancelled) {
+                emit(
+                    "scheduler-events/1", "full_refresh_finished",
+                    mapOf(
+                        "status" to "cancelled",
+                        "tested" to testedCount,
+                        "total" to freshNodes.size,
+                        "usable" to usableCount,
+                    ),
+                )
+                return SchedulerTickResult("cancelled", message = "已取消")
+            }
+            for ((node, res) in waveResults) {
+                val key = node.uniqueKey()
+                val cand = snapshot.candidates[key] ?: NodeCandidateState(
+                    node = node, nodeKey = key, source = NodeSource.FRESH,
+                ).also { snapshot.candidates[key] = it }
+                chargeProbeResult(snapshot, res, input)
+                val token = snapshot.slotCounter + 1L
+                snapshot.slotCounter = token
+                val slotId = "full-$token"
+                snapshot.inFlight = InFlightSlot(
+                    slotId = slotId, nodeKey = key, token = token,
+                    kind = SampleKind.ROUTINE, role = SlotRole.NEW,
+                    startedAtMs = input.nowWallMs, generation = snapshot.profileGeneration,
+                    slotIntervalMs = policy.slotIntervalMs, isNewQueue = true,
+                )
+                val plan = SlotPlan(slotId, key, node.name, SlotRole.NEW, SampleKind.ROUTINE, token, input.nowWallMs, policy.slotIntervalMs)
+                val sample = toSample(snapshot, plan, res, SampleKind.ROUTINE, policy.routineSampleBytes, cand, input.nowWallMs)
+                engine.recordSample(
+                    snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
+                    canAffordConfirm = false, currentHealthy = true, autoSelect = autoSelect,
+                )
+                if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
+                testedCount++
+                testedKeys.add(key)
+                val after = snapshot.candidates[key]
+                val usable = after != null && !after.isQuarantined(input.nowWallMs) &&
+                    (after.lastEligible || after.provisional)
+                if (usable) usableCount++
+                emit(
+                    "probe-samples/1", "probe_sample",
+                    sampleEventFields(snapshot, slotId, key, node.name, "FULL_REFRESH_ROUTINE", res, sample).toMutableMap().apply {
+                        put("outcome", sample.outcome.name)
+                        put("scoreAfter", after?.lastDecisionScore ?: 0.0)
+                        put("eligibleAfter", after?.lastEligible ?: false)
+                        put("provisionalAfter", after?.provisional ?: false)
+                        put("lowStreak", after?.lowStreak ?: 0)
+                        put("failStreak", after?.failStreak ?: 0)
+                        put("awaitingConfirm", false)
+                        put("commitResult", if (usable) "full refresh usable" else "full refresh sampled")
+                        put("fullRefresh", true)
+                    },
+                )
+            }
+            runCatching { runtime.setUpdateState(true, "正在全量刷新 $testedCount/${freshNodes.size}...") }
+            emit(
+                "scheduler-events/1", "full_refresh_progress",
+                mapOf("tested" to testedCount, "total" to freshNodes.size, "usable" to usableCount),
+            )
+        }
+        if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+        }
+        if (!profileMatches(input.profileId)) {
+            return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
+        }
+        val testedCandidates = testedKeys.mapNotNull { snapshot.candidates[it] }
+        val best = testedCandidates
+            .filter { !it.isQuarantined(input.nowWallMs) && (it.lastEligible || it.provisional) }
+            .maxWithOrNull(
+                compareBy<NodeCandidateState> { it.lastEligible }
+                    .thenBy { it.lastDecisionScore }
+                    .thenBy { it.lastDecisionSpeedMbps },
+            )
+        val currentActive = snapshot.activeNodeKey
+        val manualKey = snapshot.manualNodeKey
+        val chosenKey = when {
+            autoSelect -> best?.nodeKey ?: currentActive ?: testedCandidates.firstOrNull { !it.isQuarantined(input.nowWallMs) }?.nodeKey
+            else -> currentActive
+                ?: manualKey?.takeIf { k -> snapshot.candidates[k]?.let { !it.isQuarantined(input.nowWallMs) } == true }
+                ?: best?.nodeKey
+        }
+        snapshot.inFlight = null
+        snapshot.screenedPending.clear()
+        snapshot.admittedKeys.clear()
+        snapshot.lastUpdatedAtMs = input.nowWallMs
+        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L)
+        if (chosenKey == null) {
+            snapshot.state = if (snapshot.activeNodeKey != null) SchedulerState.PROBING else SchedulerState.IDLE_NO_CANDIDATES
+            stateStore.saveSchedulerSnapshot(snapshot)
+            lastLoadedSnapshot = snapshot
+            val message = if (budgetStopped) "今日测试预算不足，已保留缓存节点" else "全量刷新未找到可用节点"
+            emit(
+                "scheduler-events/1", "full_refresh_finished",
+                mapOf(
+                    "status" to "failed", "tested" to testedCount, "total" to freshNodes.size,
+                    "usable" to usableCount, "durationMs" to elapsedMs,
+                    "budgetStopped" to budgetStopped, "coreFailures" to coreFailures,
+                    "fullRefresh" to true,
+                ),
+            )
+            return SchedulerTickResult("failed", message = message)
+        }
+        snapshot.activeNodeKey = chosenKey
+        if (autoSelect) {
+            snapshot.autoSelectedNodeKey = chosenKey
+            snapshot.lastGoodNodeKey = chosenKey
+            store.setAutoSelectedNodeKey(input.subscriptionId, chosenKey)
+            store.setLastGoodNodeKey(input.subscriptionId, chosenKey)
+        }
+        snapshot.state = SchedulerState.PROBING
+        snapshot.holdReason = null
+        snapshot.warmupSlotsRemaining = 0
+        snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
+        var pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
+        var switched = false
+        if (pool.nodes.isNotEmpty()) {
+            savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+            if (autoSelect && runtime.isConnectedTo(input.subscriptionId)) {
+                val current = runtime.activeNodeKey() ?: currentActive
+                if (current != null && current != chosenKey) {
+                    val ok = runCatching {
+                        runtime.switchToNode(input.subscriptionId, input.profileId, pool, chosenKey)
+                    }.getOrDefault(false)
+                    if (ok) {
+                        switched = true
+                        runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+                    } else {
+                        snapshot.activeNodeKey = current
+                        snapshot.autoSelectedNodeKey = current
+                        snapshot.lastGoodNodeKey = current
+                        store.setAutoSelectedNodeKey(input.subscriptionId, current)
+                        store.setLastGoodNodeKey(input.subscriptionId, current)
+                        pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
+                        if (pool.nodes.isNotEmpty()) {
+                            savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+                            runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+                        }
+                    }
+                } else {
+                    runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+                }
+            }
+        }
+        stateStore.saveSchedulerSnapshot(snapshot)
+        lastLoadedSnapshot = snapshot
+        val finalCand = snapshot.candidates[snapshot.activeNodeKey ?: chosenKey]
+        emit(
+            "scheduler-events/1", "full_refresh_finished",
+            mapOf(
+                "status" to if (budgetStopped) "partial" else "done",
+                "tested" to testedCount,
+                "total" to freshNodes.size,
+                "usable" to usableCount,
+                "switched" to switched,
+                "bestNodeId" to DiagnosticsPrivacy.stableShortHash(snapshot.activeNodeKey ?: chosenKey),
+                "bestNodeName" to (finalCand?.node?.name ?: ""),
+                "bestSpeedMbps" to (finalCand?.lastDecisionSpeedMbps ?: 0.0),
+                "durationMs" to elapsedMs,
+                "budgetStopped" to budgetStopped,
+                "coreFailures" to coreFailures,
+                "fullRefresh" to true,
+            ),
+        )
+        val speedText = String.format(java.util.Locale.US, "%.1f", finalCand?.lastDecisionSpeedMbps ?: 0.0)
+        val notes = buildString {
+            if (switched) append("，已切换")
+            if (budgetStopped) append("（预算不足提前停止）")
+        }
+        return SchedulerTickResult(
+            action = "full_refresh_done",
+            switched = switched,
+            message = "全量刷新完成：测速 $testedCount/${freshNodes.size} 个，可用 $usableCount 个，当前 ${finalCand?.node?.name ?: "-"}（$speedText Mbps）$notes",
+        )
+    }
+
+    /**
      * Records the outcome of the platform's ordered-pool emergency failover (current path failed
      * health check outside probe windows). The previous active node is quarantined and the healthy
      * fallback becomes active + pool head; manual lock is preserved.

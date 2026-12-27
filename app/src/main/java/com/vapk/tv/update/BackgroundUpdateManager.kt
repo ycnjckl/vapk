@@ -308,12 +308,16 @@ object BackgroundUpdateManager {
         context: Context,
         subscriptionId: String,
         profileIdOverride: String? = null,
+        fullScan: Boolean = false,
         onDone: (RefreshOutcome) -> Unit = {},
     ): Boolean {
         if (!refreshQueued.compareAndSet(false, true)) return false
-        cancelScheduler("manual_refresh")
+        cancelScheduler(if (fullScan) "manual_full_refresh" else "manual_refresh")
         single.execute {
-            VapkRuntime.setUpdateState(true, "正在更新订阅...")
+            VapkRuntime.setUpdateState(
+                true,
+                if (fullScan) "正在全量刷新订阅（逐节点测速）..." else "正在更新订阅...",
+            )
             val resolution = NetworkProfileResolver.resolveProfile(context)
             if (resolution !is ProfileResolution.Resolved) {
                 val message = "当前无可用网络或无法确认网络环境，更新已取消"
@@ -346,6 +350,11 @@ object BackgroundUpdateManager {
                     AppRepository.loadSeedSnapshot(subscriptionId, profileId)?.pool?.nodes?.isNotEmpty() == true
                 val result = if (AppRepository.loadSubscriptionById(subscriptionId) == null) {
                     SchedulerTickResult("failed", message = "未找到订阅")
+                } else if (fullScan) {
+                    schedulerCoordinator.manualFullRefresh(
+                        buildTickInput(context, subscriptionId, profileId, connected, manualRefresh = true),
+                        hasUsablePool = hasPool,
+                    )
                 } else {
                     schedulerCoordinator.manualRefresh(
                         buildTickInput(context, subscriptionId, profileId, connected, manualRefresh = true),

@@ -584,6 +584,9 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             row1.add(Ui.smallButton("刷新节点") {
                 DesktopController.refreshSubscription(sub.id, notifyIfRunning = true)
             })
+            row1.add(Ui.smallButton("全量刷新") {
+                DesktopController.refreshSubscription(sub.id, notifyIfRunning = true, fullScan = true)
+            })
             row1.add(Ui.smallButton("编辑") { showSubscriptionDialog(sub) })
             row1.add(Ui.smallButton(if (sub.enabled) "禁用" else "启用") {
                 DesktopController.setSubscriptionEnabled(sub, !sub.enabled)

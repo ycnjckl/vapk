@@ -104,8 +104,10 @@ class MainActivity : Activity(), RuntimeListener {
         }
         connectButton = UiKit.smallButton(this, "连接") { toggleConnection() }
         val refreshButton = UiKit.smallButton(this, "立即刷新") { refreshActive() }
+        val fullRefreshButton = UiKit.smallButton(this, "全量刷新") { refreshActive(fullScan = true) }
         firstRow.addView(connectButton)
         firstRow.addView(refreshButton)
+        firstRow.addView(fullRefreshButton)
         root.addView(firstRow)
 
         root.addView(UiKit.actionButton(this, "订阅管理") {
@@ -170,14 +172,22 @@ class MainActivity : Activity(), RuntimeListener {
         Toast.makeText(this, "正在后台启动 Xray...", Toast.LENGTH_SHORT).show()
     }
 
-    private fun refreshActive() {
+    private fun refreshActive(fullScan: Boolean = false) {
         val sub = AppRepository.activeSubscription()
         if (sub == null) {
             Toast.makeText(this, "请先添加订阅", Toast.LENGTH_SHORT).show()
             return
         }
-        Toast.makeText(this, "后台刷新 ${sub.name}，当前连接保持服务", Toast.LENGTH_SHORT).show()
-        BackgroundUpdateManager.refresh(applicationContext, sub.id) { outcome ->
+        if (fullScan) {
+            Toast.makeText(
+                this,
+                "全量刷新 ${sub.name}：逐个测速全部节点，预计 1~3 分钟，完成后恢复滚动刷新",
+                Toast.LENGTH_LONG,
+            ).show()
+        } else {
+            Toast.makeText(this, "后台刷新 ${sub.name}，当前连接保持服务", Toast.LENGTH_SHORT).show()
+        }
+        BackgroundUpdateManager.refresh(applicationContext, sub.id, fullScan = fullScan) { outcome ->
             runOnUiThread {
                 render(VapkRuntime.state())
                 val msg = if (outcome.error != null) "更新失败：${outcome.error}" else outcome.message

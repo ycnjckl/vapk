@@ -1175,12 +1175,19 @@ object DesktopController {
     }
 
     @Suppress("UNUSED_PARAMETER")
-    fun refreshSubscription(subscriptionId: String, notifyIfRunning: Boolean = false): Boolean {
+    fun refreshSubscription(
+        subscriptionId: String,
+        notifyIfRunning: Boolean = false,
+        fullScan: Boolean = false,
+    ): Boolean {
         if (!refreshQueued.compareAndSet(false, true)) return false
-        cancelScheduler("manual_refresh")
+        cancelScheduler(if (fullScan) "manual_full_refresh" else "manual_refresh")
         DesktopRuntime.update { it.copy(lastError = null) }
         refreshExecutor.execute {
-            DesktopRuntime.setUpdateState(true, "正在更新订阅...")
+            DesktopRuntime.setUpdateState(
+                true,
+                if (fullScan) "正在全量刷新订阅（逐节点测速）..." else "正在更新订阅...",
+            )
             val resolution = DesktopNetworkProfile.resolveProfile()
             if (resolution !is ProfileResolution.Resolved) {
                 val message = "当前无可用网络或无法确认网络环境，更新已取消"
@@ -1201,6 +1208,16 @@ object DesktopController {
                 val hasPool = (ownPool ?: seed?.pool)?.nodes?.isNotEmpty() == true
                 val result = if (DesktopStore.loadSubscriptions().none { it.id == subscriptionId }) {
                     SchedulerTickResult("failed", message = "未找到订阅")
+                } else if (fullScan) {
+                    schedulerCoordinator.manualFullRefresh(
+                        buildTickInput(
+                            subscriptionId = subscriptionId,
+                            profileId = profileId,
+                            connected = connected,
+                            manualRefresh = true,
+                        ),
+                        hasUsablePool = hasPool,
+                    )
                 } else {
                     schedulerCoordinator.manualRefresh(
                         buildTickInput(

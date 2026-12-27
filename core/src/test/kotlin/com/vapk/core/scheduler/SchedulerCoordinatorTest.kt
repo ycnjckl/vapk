@@ -459,6 +459,73 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun manualFullRefreshTestsAllFetchedNodesThenResumesRollingState() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        var routineCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node ->
+                routineCalls++
+                probeResult(node, if (node.name == "A") 25.0 else 8.0)
+            },
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = true, manual = true), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertEquals(2, routineCalls)
+        assertTrue(result.switched)
+        assertTrue(result.message, result.message.contains("测速 2/2 个"))
+        assertEquals(nodeA.uniqueKey(), stateStore.snapshots["s1" to "p"]!!.activeNodeKey)
+        assertEquals(SchedulerState.PROBING, stateStore.snapshots["s1" to "p"]!!.state)
+        assertTrue(stateStore.snapshots["s1" to "p"]!!.nextSlotDueAtMs >= now)
+        assertEquals(nodeA.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
+        assertTrue(runtime.switches.isNotEmpty())
+    }
+
+    @Test
+    fun disconnectedManualFullRefreshFillsPoolWithoutSwitching() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, if (node.name == "A") 6.0 else 18.0) },
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("full_refresh_done", result.action)
+        assertFalse(result.switched)
+        assertTrue(runtime.switches.isEmpty())
+        assertEquals(nodeB.uniqueKey(), stateStore.snapshots["s1" to "p"]!!.activeNodeKey)
+        assertEquals(nodeB.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
+    }
+
+    @Test
+    fun manualFullRefreshAbortsWhenSubscriptionChangesDuringFetch() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            onFetch = { stateStore.bumpSubscriptionEpoch("s1") },
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("subscription_changed", result.action)
+        assertTrue(store.pools.isEmpty())
+        assertTrue(stateStore.snapshots.isEmpty())
+    }
+
+    @Test
     fun abandonedSlotSampleIsDiscardedWithoutChangingScores() {
         val engine = SchedulerEngine(SchedulerPolicy())
         val snapshot = SchedulerSnapshot.create("s1", "p", 1_000L).apply {

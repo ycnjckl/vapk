@@ -342,4 +342,24 @@ class DesktopStoreTest {
         DesktopStore.deleteSubscription(sub)
         assertNull(DesktopStore.getActiveSubscriptionId())
     }
+
+    @Test
+    fun diagnosticsAndCalibrationSwitchesDefaultOffAndRoundTrip() {
+        val defaults = DesktopStore.loadPrefs()
+        assertFalse(defaults.diagnosticsEnabled)
+        assertFalse(defaults.diagnosticsDeepEnabled)
+        assertFalse(defaults.allowActiveCalibration)
+
+        DesktopStore.savePrefs(
+            defaults.copy(
+                diagnosticsEnabled = true,
+                diagnosticsDeepEnabled = true,
+                allowActiveCalibration = true,
+            ),
+        )
+        val loaded = DesktopStore.loadPrefs()
+        assertTrue(loaded.diagnosticsEnabled)
+        assertTrue(loaded.diagnosticsDeepEnabled)
+        assertTrue(loaded.allowActiveCalibration)
+    }
 }

@@ -345,4 +345,24 @@ class AppRepositoryTest {
         AppRepository.deleteSubscription(sub)
         assertNull(AppRepository.getActiveSubscriptionId())
     }
+
+    @Test
+    fun diagnosticsAndCalibrationSwitchesDefaultOffAndRoundTrip() {
+        val defaults = AppRepository.loadPreferences()
+        assertFalse(defaults.diagnosticsEnabled)
+        assertFalse(defaults.diagnosticsDeepEnabled)
+        assertFalse(defaults.allowActiveCalibration)
+
+        AppRepository.savePreferences(
+            defaults.copy(
+                diagnosticsEnabled = true,
+                diagnosticsDeepEnabled = true,
+                allowActiveCalibration = true,
+            ),
+        )
+        val loaded = AppRepository.loadPreferences()
+        assertTrue(loaded.diagnosticsEnabled)
+        assertTrue(loaded.diagnosticsDeepEnabled)
+        assertTrue(loaded.allowActiveCalibration)
+    }
 }

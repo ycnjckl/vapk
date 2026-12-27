@@ -670,7 +670,10 @@ public class SchedulerCoordinator(
         store.getAutoSelectedNodeKey(input.subscriptionId)?.let { snapshot.autoSelectedNodeKey = it }
         val autoSelect = store.loadAutoSelect()
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
-        val selected = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
+        val selected = engine.selectCandidatesForScreening(
+            snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes,
+            forceRefresh = input.manualRefresh,
+        )
         val candidates = if (!autoSelect && manualKey != null) {
             selected.sortedByDescending { it.uniqueKey() == manualKey }
         } else selected
@@ -710,6 +713,16 @@ public class SchedulerCoordinator(
         val waveLimit = if (input.isRoaming) 1 else policy.bootstrapWaveSize
         var probeNodes = snapshot.admittedKeys.take(waveLimit).mapNotNull { key ->
             snapshot.candidates[key]?.node
+        }
+        if (probeNodes.isEmpty() && input.manualRefresh) {
+            // Single-node subscriptions exclude the active node from the new queue, so a manual
+            // refresh still re-probes it instead of reporting that no node is usable.
+            val activeKey = snapshot.activeNodeKey
+            if (activeKey != null) {
+                val activeNode = snapshot.candidates[activeKey]?.node
+                    ?: merged.nodes.firstOrNull { it.uniqueKey() == activeKey }
+                if (activeNode != null) probeNodes = listOf(activeNode)
+            }
         }
         if (probeNodes.isEmpty()) {
             stateStore.saveSchedulerSnapshot(snapshot)
@@ -1378,7 +1391,10 @@ public class SchedulerCoordinator(
             ),
         )
 
-        val candidates = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
+        val candidates = engine.selectCandidatesForScreening(
+            snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes,
+            forceRefresh = input.manualRefresh,
+        )
         if (candidates.isEmpty()) {
             emit("scheduler-events/1", "queue_empty", mapOf("reason" to "no_screening_candidates", "catalogCount" to merged.nodes.size))
             return SchedulerTickResult("fetch_only", message = "fetched ${result.pool.nodes.size} nodes")

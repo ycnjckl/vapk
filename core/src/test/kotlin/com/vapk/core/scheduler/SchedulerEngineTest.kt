@@ -343,6 +343,25 @@ class SchedulerEngineTest {
     }
 
     @Test
+    fun forceRefreshScreensRecentAndActiveNodesInCatalogOrder() {
+        val activeNode = node("cursor", "104.2.0.1")
+        val other = node("other", "104.1.0.9")
+        val snapshot = snapshotWith(activeNode, other, activeKey = activeNode.uniqueKey())
+        val engine = SchedulerEngine(SchedulerPolicy())
+        snapshot.candidates[activeNode.uniqueKey()] =
+            NodeCandidateState(node = activeNode, nodeKey = activeNode.uniqueKey(), lastTestedAtMs = 10_000L)
+        snapshot.candidates[other.uniqueKey()] =
+            NodeCandidateState(node = other, nodeKey = other.uniqueKey(), lastTestedAtMs = 10_000L)
+        snapshot.screenedPending.add(other.uniqueKey())
+
+        val picked = engine.selectCandidatesForScreening(
+            snapshot, listOf(activeNode, other), nowMs = 20_000L, forceRefresh = true,
+        )
+
+        assertEquals(listOf(other.uniqueKey(), activeNode.uniqueKey()), picked.map { it.uniqueKey() })
+    }
+
+    @Test
     fun queuePromotionExcludesActiveAndRespectsLowWaterSubsetAndRetestCycle() {
         val active = node("active", "104.1.0.1")
         val nodes = (1..12).map { node("n$it", "104.1.0.${it + 1}") }

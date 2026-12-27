@@ -20,8 +20,18 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         catalogNodes: List<ProxyNode>,
         nowMs: Long,
         limit: Int = policy.batchFetchMaxNodes,
+        forceRefresh: Boolean = false,
     ): List<ProxyNode> {
         val activeKey = snapshot.activeNodeKey
+        if (forceRefresh) {
+            // Manual refresh must always update from the freshly fetched catalog even when every
+            // node still has a fresh score inside the sample TTL. Keep merged catalog order
+            // (protected nodes, then freshly fetched nodes, then historical) and move the active
+            // node last so other nodes get screened first.
+            return catalogNodes
+                .sortedBy { if (it.uniqueKey() == activeKey) 1 else 0 }
+                .take(limit.coerceAtLeast(1))
+        }
         return catalogNodes
             .asSequence()
             .filter { it.uniqueKey() != activeKey }

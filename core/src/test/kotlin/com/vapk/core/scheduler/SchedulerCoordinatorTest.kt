@@ -212,6 +212,7 @@ class SchedulerCoordinatorTest {
         diagnosticsEnabledProvider: () -> Boolean = { true },
         deepDiagnosticsAllowedProvider: (() -> Boolean)? = null,
         onFetch: () -> Unit = {},
+        subscriptionYaml: String = yaml,
     ): SchedulerCoordinator = SchedulerCoordinator(
         store = store,
         stateStore = stateStore,
@@ -232,7 +233,7 @@ class SchedulerCoordinatorTest {
             SubscriptionRefreshService(object : SubscriptionFetcher {
                 override fun fetch(url: String, headers: Map<String, String>): String {
                     onFetch()
-                    return yaml
+                    return subscriptionYaml
                 }
             })
         },
@@ -257,6 +258,94 @@ class SchedulerCoordinatorTest {
         manualRefresh = manual,
         currentHealthy = true,
     )
+
+    @Test
+    fun manualRefreshBootstrapWithRecentLegacyScoresStillScreensCandidates() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val recent = now - 10_000L
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 10.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = recent, stable = true,
+            ),
+            NodeScoreRecord(
+                nodeKey = nodeB.uniqueKey(), nodeName = "B", speedMbps = 10.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = recent, stable = true,
+            ),
+        )
+        val coord = coordinator(store, stateStore, runtime)
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = true)
+
+        assertEquals(result.message, "bootstrap_ready", result.action)
+        assertTrue(store.pools["s1" to "p"]?.nodes?.isNotEmpty() == true)
+    }
+
+    @Test
+    fun connectedManualRefreshWithRecentScoresStillScreensAndUpdatesPool() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val recent = now - 10_000L
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 10.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = recent, stable = true,
+            ),
+            NodeScoreRecord(
+                nodeKey = nodeB.uniqueKey(), nodeName = "B", speedMbps = 10.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = recent, stable = true,
+            ),
+        )
+        val coord = coordinator(store, stateStore, runtime, probeRoutine = { node -> probeResult(node, 20.0) })
+
+        val result = coord.manualRefresh(input(now, connected = true, manual = true), hasUsablePool = true)
+
+        assertTrue("unexpected failure: ${result.message}", result.action != "failed")
+        assertTrue("expected actual refresh work, got ${result.action}", result.action != "fetch_only")
+        assertTrue(store.pools["s1" to "p"]!!.nodes.isNotEmpty())
+    }
+
+    @Test
+    fun manualRefreshSingleNodeSubscriptionReprobesActiveNode() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false; currentKey = nodeA.uniqueKey() }
+        val recent = now - 10_000L
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 10.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = recent, stable = true,
+            ),
+        )
+        val singleYaml = """
+            proxies:
+              - {name: A, type: vless, server: a.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}
+        """.trimIndent()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, 20.0) },
+            subscriptionYaml = singleYaml,
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = true)
+
+        assertEquals(result.message, "bootstrap_ready", result.action)
+        assertTrue(store.pools["s1" to "p"]?.nodes?.isNotEmpty() == true)
+    }
 
     @Test
     fun disconnectedBootstrapFetchesProbesAndPersistsPoolWithoutSwitching() {

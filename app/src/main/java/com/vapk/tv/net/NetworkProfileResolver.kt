@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileResolution
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -49,9 +50,45 @@ object NetworkProfileResolver {
             if (gw == null || gw.isLoopbackAddress) null else gw.hostAddress
         }
 
-    fun currentProfileId(context: Context): String {
-        val snapshot = runCatching { resolveSnapshot(context) }.getOrNull()
-        return profileIdOf(snapshot)
+    @Volatile
+    private var lastConfirmedId: String? = null
+
+    /** Pure mapping from a usable snapshot to a resolution; never falls back to DEFAULT_PROFILE_ID. */
+    fun resolutionOf(snapshot: Snapshot?): ProfileResolution {
+        if (snapshot == null) return ProfileResolution.NoNetwork()
+        val normalizedEmpty = snapshot.transport.isBlank() &&
+            snapshot.interfaceName.isNullOrBlank() &&
+            snapshot.subnets.all { it.isBlank() } &&
+            snapshot.gateways.all { it.isBlank() }
+        if (normalizedEmpty) return ProfileResolution.NoNetwork()
+        val id = profileIdOf(snapshot)
+        return if (id == NetworkProfile.DEFAULT_PROFILE_ID) {
+            ProfileResolution.NoNetwork("no-usable-interface")
+        } else {
+            ProfileResolution.Resolved(id)
+        }
+    }
+
+    fun lastConfirmedProfileId(): String? = lastConfirmedId
+
+    fun resolveProfile(context: Context): ProfileResolution {
+        val snapshot = try {
+            resolveSnapshot(context)
+        } catch (t: Throwable) {
+            return ProfileResolution.Failed(t.javaClass.simpleName)
+        }
+        val resolution = resolutionOf(snapshot)
+        if (resolution is ProfileResolution.Resolved) lastConfirmedId = resolution.profileId
+        return resolution
+    }
+
+    /**
+     * Legacy string API: prefer the last confirmed profile during transient failures instead of
+     * switching blindly to DEFAULT_PROFILE_ID. Scheduler code must use resolveProfile().
+     */
+    fun currentProfileId(context: Context): String = when (val r = resolveProfile(context)) {
+        is ProfileResolution.Resolved -> r.profileId
+        else -> lastConfirmedId ?: NetworkProfile.DEFAULT_PROFILE_ID
     }
 
     /** Pure fingerprint builder (unit-testable). */

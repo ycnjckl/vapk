@@ -4,6 +4,7 @@ import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.NodeTestMetrics
 import com.vapk.core.model.ProxyNode
+import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.probe.ProbeResult
 import com.vapk.core.refresh.ProbeSession
@@ -75,12 +76,15 @@ class SchedulerCoordinatorTest {
         var lastGoodKey: String? = null
         var autoSelect: Boolean = true
         var currentProfile: String = "p"
+        var profileResolution: ProfileResolution? = null
         var seedSnapshot: SeedSnapshot? = null
 
         override fun loadSubscription(subscriptionId: String): SubscriptionConfig? =
             config.takeIf { it.id == subscriptionId }
 
         override fun currentProfileId(): String = currentProfile
+        override fun currentProfileResolution(): ProfileResolution =
+            profileResolution ?: ProfileResolution.Resolved(currentProfile)
         override fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? =
             pools[subscriptionId to profileId]
 
@@ -346,6 +350,38 @@ class SchedulerCoordinatorTest {
         assertTrue(res.discarded)
         assertEquals(before, snapshot.candidates[nodeB.uniqueKey()]!!.failStreak)
         assertTrue(nodeB.uniqueKey() in snapshot.screenedPending)
+    }
+
+    @Test
+    fun unresolvedNetworkHoldsSchedulerWithoutDefaultProfileWrites() {
+        val now = 100_000_000L
+        val store = FakeStore(config()).apply {
+            profileResolution = ProfileResolution.NoNetwork("airplane")
+        }
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = ArrayList<String>()
+        val snap = SchedulerSnapshot.create("s1", "p", now - 10_000L).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY)
+            lastFetchStartedAtMs = now - 10_000L
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, _ -> events.add(event) },
+        )
+
+        val result = coord.tick(input(now, connected = true))
+
+        assertEquals("hold_network", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(SchedulerState.PAUSED, saved.state)
+        assertEquals(HoldReason.NO_NETWORK, saved.holdReason)
+        assertTrue(events.contains("network_hold"))
+        assertTrue(store.pools.isEmpty())
+        assertTrue(runtime.switches.isEmpty())
     }
 
     @Test

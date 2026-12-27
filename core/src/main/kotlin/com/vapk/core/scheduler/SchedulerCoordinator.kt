@@ -1,6 +1,7 @@
 package com.vapk.core.scheduler
 
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.probe.CancellationSignal
 import com.vapk.core.probe.ProbeResult
@@ -313,7 +314,7 @@ public class SchedulerCoordinator(
         successKey: String,
         nowMs: Long,
     ): Boolean {
-        if (store.currentProfileId() != profileId) return false
+        if (!profileMatches(profileId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
             ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
@@ -357,7 +358,7 @@ public class SchedulerCoordinator(
         nodeKey: String,
         nowMs: Long,
     ): Boolean {
-        if (store.currentProfileId() != profileId) return false
+        if (!profileMatches(profileId)) return false
         val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
             ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
@@ -393,6 +394,11 @@ public class SchedulerCoordinator(
             mapOf("nodeId" to DiagnosticsPrivacy.stableShortHash(nodeKey), "nodeName" to candidate.node.name),
         )
         return true
+    }
+
+    private fun profileMatches(expectedProfileId: String): Boolean {
+        val resolution = store.currentProfileResolution()
+        return resolution is ProfileResolution.Resolved && resolution.profileId == expectedProfileId
     }
 
     private fun recoverAbandonedSlot(
@@ -598,7 +604,7 @@ public class SchedulerCoordinator(
         snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
         snapshot.lastFetchStartedAtMs = input.nowWallMs
         bestCand?.source = NodeSource.ACTIVE
-        if (store.currentProfileId() != input.profileId) {
+        if (!profileMatches(input.profileId)) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
         }
@@ -606,7 +612,7 @@ public class SchedulerCoordinator(
         savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
         store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
         var switched = false
-        if (store.currentProfileId() == input.profileId && runtime.isConnectedTo(input.subscriptionId)) {
+        if (profileMatches(input.profileId) && runtime.isConnectedTo(input.subscriptionId)) {
             val ok = runCatching {
                 runtime.switchToNode(input.subscriptionId, input.profileId, pool, chosen.first)
             }.getOrDefault(false)
@@ -690,6 +696,20 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("idle_disconnected")
         }
+        val resolution = store.currentProfileResolution()
+        if (resolution !is ProfileResolution.Resolved) {
+            engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.NO_NETWORK, input.nowWallMs)
+            stateStore.saveSchedulerSnapshot(snapshot)
+            emit(
+                "scheduler-events/1", "network_hold",
+                mapOf("resolution" to resolution.javaClass.simpleName, "holdReason" to HoldReason.NO_NETWORK.name),
+            )
+            return SchedulerTickResult("hold_network", message = "network profile unresolved")
+        }
+        if (resolution.profileId != input.profileId) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("profile_mismatch", message = "网络已切换，调度已暂停")
+        }
         if (runtime.isConnectedTo(input.subscriptionId)) {
             runtime.activeNodeKey()?.let { liveActive ->
                 if (liveActive != snapshot.activeNodeKey) {
@@ -738,8 +758,7 @@ public class SchedulerCoordinator(
 
         val prefs = preferencesProvider()
         applyConfigFingerprint(snapshot, prefs, input.nowWallMs)
-        val profileOk = store.currentProfileId() == input.profileId
-        if (!profileOk) {
+        if (!profileMatches(input.profileId)) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("profile_mismatch")
         }
@@ -759,7 +778,7 @@ public class SchedulerCoordinator(
             val fetchResult = fetchAndScreen(snapshot, sub, prefs, input)
             action = fetchResult.action
             message = fetchResult.message
-            if (store.currentProfileId() != input.profileId) {
+            if (!profileMatches(input.profileId)) {
                 stateStore.saveSchedulerSnapshot(snapshot)
                 return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
             }
@@ -770,7 +789,7 @@ public class SchedulerCoordinator(
             snapshot.state == SchedulerState.IDLE_NO_CANDIDATES ||
             snapshot.state == SchedulerState.IDLE ||
             snapshot.state == SchedulerState.SCREENING
-        if (canRunSlot && store.currentProfileId() == input.profileId) {
+        if (canRunSlot && profileMatches(input.profileId)) {
             val jitter = ((input.nowWallMs / 1000L) % 31L - 15L) * 1000L
             val plan = engine.planNextSlot(
                 snapshot = snapshot,

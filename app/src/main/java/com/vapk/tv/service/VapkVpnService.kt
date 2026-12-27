@@ -27,6 +27,7 @@ import com.vapk.core.startup.StartupPlanner
 import com.vapk.tv.R
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.NetworkProfileResolver
+import com.vapk.core.profile.ProfileResolution
 import com.vapk.tv.ui.MainActivity
 import com.vapk.tv.update.BackgroundUpdateManager
 import com.vapk.tv.xray.ActivePathChecker
@@ -185,7 +186,9 @@ class VapkVpnService : VpnService() {
             if (consent != null) error("VPN 授权未完成，请打开 Vapk 完成授权")
             XrayAssets.ensure(applicationContext)
             val sub = AppRepository.activeSubscription() ?: error("没有可用订阅，请先添加订阅")
-            val profileId = NetworkProfileResolver.currentProfileId(applicationContext)
+            val resolution = NetworkProfileResolver.resolveProfile(applicationContext)
+            val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
+                ?: error("当前无可用网络或无法确认网络环境")
             val ownPool = AppRepository.loadProfilePool(sub.id, profileId)
             val seed = if (ownPool == null) AppRepository.loadSeedSnapshot(sub.id, profileId) else null
             val pool = ownPool ?: seed?.pool ?: error("订阅尚未刷新，请先刷新并测试节点")
@@ -432,7 +435,8 @@ class VapkVpnService : VpnService() {
         if (profileId.isBlank()) return false
         val tracked = activeProfileId
         if (tracked != null && tracked != profileId) return false
-        return NetworkProfileResolver.currentProfileId(applicationContext) == profileId
+        val resolution = NetworkProfileResolver.resolveProfile(applicationContext)
+        return resolution is ProfileResolution.Resolved && resolution.profileId == profileId
     }
 
     /** Only automatic selection may update the global manual lock / last-good keys. */
@@ -446,7 +450,8 @@ class VapkVpnService : VpnService() {
     fun switchToNodeKey(nodeKey: String, profileId: String? = null): Boolean {
         val expectedProfile = profileId
             ?: activeProfileId
-            ?: NetworkProfileResolver.currentProfileId(applicationContext)
+            ?: (NetworkProfileResolver.resolveProfile(applicationContext) as? ProfileResolution.Resolved)?.profileId
+            ?: return false
         if (!profileMatches(expectedProfile)) return false
         val tag = activeTagsByKey[nodeKey]
         if (tag == null) {
@@ -607,7 +612,9 @@ class VapkVpnService : VpnService() {
         executor.scheduleWithFixedDelay({
             try {
                 if (stopping || !isConnected()) return@scheduleWithFixedDelay
-                val profileId = NetworkProfileResolver.currentProfileId(applicationContext)
+                val resolution = NetworkProfileResolver.resolveProfile(applicationContext)
+                val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
+                    ?: return@scheduleWithFixedDelay
                 if (profileId != activeProfileId) {
                     activeProfileId = profileId
                     activePool = null

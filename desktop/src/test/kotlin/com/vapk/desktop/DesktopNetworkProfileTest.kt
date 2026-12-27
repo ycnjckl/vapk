@@ -1,6 +1,7 @@
 package com.vapk.desktop
 
 import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileResolution
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -93,6 +94,18 @@ class DesktopNetworkProfileTest {
         assertFalse(DesktopNetworkProfile.isIpLiteral("999.1.1.1"))
         assertFalse(DesktopNetworkProfile.isIpLiteral("1.2.3"))
         assertFalse(DesktopNetworkProfile.isIpLiteral(""))
+    }
+
+    @Test
+    fun resolutionDoesNotFoldEmptyNetworkIntoDefaultProfile() {
+        assertTrue(DesktopNetworkProfile.resolutionOf(null) is ProfileResolution.NoNetwork)
+        assertTrue(DesktopNetworkProfile.resolutionOf(DesktopNetworkProfile.Snapshot()) is ProfileResolution.NoNetwork)
+        assertTrue(DesktopNetworkProfile.resolutionOf(DesktopNetworkProfile.Snapshot(interfaceName = "tun0")) is ProfileResolution.NoNetwork)
+        val resolved = DesktopNetworkProfile.resolutionOf(
+            DesktopNetworkProfile.Snapshot(interfaceName = "Ethernet", subnets = listOf("c0a80100/24")),
+        )
+        assertTrue(resolved is ProfileResolution.Resolved)
+        assertNotEquals(defaultId, (resolved as ProfileResolution.Resolved).profileId)
     }
 
     @Test

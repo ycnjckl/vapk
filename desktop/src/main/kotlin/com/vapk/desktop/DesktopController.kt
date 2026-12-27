@@ -10,6 +10,7 @@ import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.net.SocksHttpClient
 import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileRefreshCooldown
+import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.refresh.ProbeSessionFactory
 import com.vapk.core.refresh.RefreshOutcome
 import com.vapk.core.refresh.RefreshPreferences
@@ -129,6 +130,8 @@ object DesktopController {
 
         override fun currentProfileId(): String = DesktopNetworkProfile.currentProfileId()
 
+        override fun currentProfileResolution(): ProfileResolution = DesktopNetworkProfile.resolveProfile()
+
         override fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? =
             DesktopStore.loadProfilePool(subscriptionId, profileId)
 
@@ -203,14 +206,14 @@ object DesktopController {
             pool: CandidatePool,
             nodeKey: String,
         ): Boolean {
-            if (DesktopNetworkProfile.currentProfileId() != profileId) return false
+            if (!profileMatches(profileId)) return false
             val current = activeProfileId
             if (current != null && current != profileId) return false
             return switchNodeBlocking(subscriptionId, profileId, pool, nodeKey, updateManualKey = true)
         }
 
         override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {
-            if (DesktopNetworkProfile.currentProfileId() != profileId) return
+            if (!profileMatches(profileId)) return
             val current = activeProfileId
             if (current != null && current != profileId) return
             if (DesktopRuntime.state().activeNodeKey != record.nodeKey) return
@@ -224,7 +227,7 @@ object DesktopController {
         }
 
         override fun onEarlyUsable(subscriptionId: String, profileId: String, nodeKey: String) {
-            if (DesktopNetworkProfile.currentProfileId() != profileId) return
+            if (!profileMatches(profileId)) return
             if (pendingConnect && DesktopStore.getActiveSubscriptionId() == subscriptionId) connect()
         }
 
@@ -233,7 +236,7 @@ object DesktopController {
             profileId: String,
             pool: CandidatePool,
         ) {
-            if (DesktopNetworkProfile.currentProfileId() != profileId) return
+            if (!profileMatches(profileId)) return
             val current = activeProfileId
             if (current != null && current != profileId) return
             if (activeSubId == subscriptionId) {
@@ -296,7 +299,12 @@ object DesktopController {
         schedulerExecutor.execute {
             try {
                 schedulerActive = true
-                val profileId = DesktopStore.currentProfileId()
+                val resolution = DesktopNetworkProfile.resolveProfile()
+                if (resolution !is ProfileResolution.Resolved) {
+                    cancelScheduler("profile_unresolved")
+                    return@execute
+                }
+                val profileId = resolution.profileId
                 val state = DesktopRuntime.state()
                 val result = schedulerCoordinator.tick(
                     buildTickInput(
@@ -420,8 +428,10 @@ object DesktopController {
         retryScheduler.shutdownNow()
     }
 
-    private fun profileMatches(profileId: String): Boolean =
-        DesktopNetworkProfile.currentProfileId() == profileId
+    private fun profileMatches(profileId: String): Boolean {
+        val resolution = DesktopNetworkProfile.resolveProfile()
+        return resolution is ProfileResolution.Resolved && resolution.profileId == profileId
+    }
 
     fun connect() {
         val sub = DesktopStore.activeSubscription()
@@ -431,7 +441,12 @@ object DesktopController {
         }
         refreshSubscriptionInfo()
         if (DesktopRuntime.state().running || connecting) return
-        val profileId = DesktopStore.currentProfileId()
+        val resolution = DesktopNetworkProfile.resolveProfile()
+        if (resolution !is ProfileResolution.Resolved) {
+            DesktopRuntime.setError("当前无可用网络或无法确认网络环境")
+            return
+        }
+        val profileId = resolution.profileId
         val ownPool = DesktopStore.loadProfilePool(sub.id, profileId)
         val seed = if (ownPool == null) DesktopStore.loadSeedSnapshot(sub.id, profileId) else null
         val pool = ownPool ?: seed?.pool
@@ -760,7 +775,9 @@ object DesktopController {
                 ) {
                     return@scheduleWithFixedDelay
                 }
-                val profileId = DesktopNetworkProfile.currentProfileId()
+                val resolution = DesktopNetworkProfile.resolveProfile()
+                val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
+                    ?: return@scheduleWithFixedDelay
                 if (profileId != activeProfileId) {
                     // Drop the old profile's pool before switching: its nodes must never be used
                     // for failover or demotion under the new profile.
@@ -1017,7 +1034,9 @@ object DesktopController {
     }
 
     fun maybeRefreshIfStale(subscriptionId: String) {
-        val profileId = DesktopStore.currentProfileId()
+        val resolution = DesktopNetworkProfile.resolveProfile()
+        if (resolution !is ProfileResolution.Resolved) return
+        val profileId = resolution.profileId
         if (!DesktopRuntime.state().running) {
             val ownPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
             val last = DesktopStore.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
@@ -1049,8 +1068,19 @@ object DesktopController {
         cancelScheduler("manual_refresh")
         DesktopRuntime.update { it.copy(lastError = null) }
         refreshExecutor.execute {
-            val profileId = DesktopStore.currentProfileId()
             DesktopRuntime.setUpdateState(true, "正在更新订阅...")
+            val resolution = DesktopNetworkProfile.resolveProfile()
+            if (resolution !is ProfileResolution.Resolved) {
+                val message = "当前无可用网络或无法确认网络环境，更新已取消"
+                DesktopRuntime.setUpdateState(false, message)
+                pendingConnect = false
+                DesktopRuntime.update {
+                    it.copy(lastError = message, statusText = if (!it.running && it.statusText == "等待可用节点...") "未连接" else it.statusText)
+                }
+                refreshQueued.set(false)
+                return@execute
+            }
+            val profileId = resolution.profileId
             val outcome = try {
                 val state = DesktopRuntime.state()
                 val connected = state.running && state.subscriptionId == subscriptionId

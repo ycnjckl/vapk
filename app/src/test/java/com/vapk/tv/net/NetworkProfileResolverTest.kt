@@ -1,6 +1,7 @@
 package com.vapk.tv.net
 
 import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileResolution
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -96,6 +97,19 @@ class NetworkProfileResolverTest {
         val a = NetworkProfileResolver.Snapshot("wifi", "wlan0", listOf("c0a80100/24"), listOf("192.168.1.1"))
         val b = NetworkProfileResolver.Snapshot("wifi", "wlan1", listOf("c0a80100/24"), listOf("192.168.1.1"))
         assertNotEquals(NetworkProfileResolver.profileIdOf(a), NetworkProfileResolver.profileIdOf(b))
+    }
+
+    @Test
+    fun resolutionDoesNotFoldEmptyNetworkIntoDefaultProfile() {
+        assertTrue(NetworkProfileResolver.resolutionOf(null) is ProfileResolution.NoNetwork)
+        assertTrue(NetworkProfileResolver.resolutionOf(NetworkProfileResolver.Snapshot()) is ProfileResolution.NoNetwork)
+        val onlyVpn = NetworkProfileResolver.Snapshot(interfaceName = "ppp0")
+        assertTrue(NetworkProfileResolver.resolutionOf(onlyVpn) is ProfileResolution.NoNetwork)
+        val resolved = NetworkProfileResolver.resolutionOf(
+            NetworkProfileResolver.Snapshot("wifi", "wlan0", listOf("c0a80100/24"), listOf("192.168.1.1")),
+        )
+        assertTrue(resolved is ProfileResolution.Resolved)
+        assertNotEquals(defaultId, (resolved as ProfileResolution.Resolved).profileId)
     }
 
     @Test

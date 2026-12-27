@@ -7,6 +7,7 @@ import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.probe.ProbeResult
 import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.scoring.ProbeRound
 import com.vapk.core.scoring.StabilityEvaluator
 import com.vapk.core.scoring.StabilityPlanner
@@ -65,6 +66,13 @@ data class RefreshOutcome(
 interface RefreshStore {
     fun loadSubscription(subscriptionId: String): SubscriptionConfig?
     fun currentProfileId(): String
+
+    /**
+     * Structured resolution used by the incremental scheduler. Legacy stores default to treating
+     * their string profile as resolved; Android/Windows override this with real resolver results.
+     */
+    fun currentProfileResolution(): ProfileResolution =
+        ProfileResolution.Resolved(currentProfileId())
 
     fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool?
     fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool)

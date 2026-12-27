@@ -12,6 +12,7 @@ import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.profile.ProfileRefreshCooldown
+import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.refresh.ProbeSessionFactory
 import com.vapk.core.refresh.RefreshOutcome
 import com.vapk.core.refresh.RefreshPreferences
@@ -58,6 +59,9 @@ object BackgroundUpdateManager {
 
         override fun currentProfileId(): String =
             NetworkProfileResolver.currentProfileId(VapkRuntime.context())
+
+        override fun currentProfileResolution(): ProfileResolution =
+            NetworkProfileResolver.resolveProfile(VapkRuntime.context())
 
         override fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? =
             AppRepository.loadProfilePool(subscriptionId, profileId)
@@ -171,6 +175,9 @@ object BackgroundUpdateManager {
 
     private fun currentProfileId(): String = NetworkProfileResolver.currentProfileId(VapkRuntime.context())
 
+    private fun ProfileResolution.lastKnownProfileId(): String =
+        NetworkProfileResolver.lastConfirmedProfileId() ?: NetworkProfileResolver.currentProfileId(VapkRuntime.context())
+
     private val probeFactory = ProbeSessionFactory { nodes, preferences ->
         AndroidProbeSession(nodes, preferences)
     }
@@ -271,8 +278,32 @@ object BackgroundUpdateManager {
         if (!refreshQueued.compareAndSet(false, true)) return false
         cancelScheduler("manual_refresh")
         single.execute {
-            val profileId = profileIdOverride ?: currentProfileId()
             VapkRuntime.setUpdateState(true, "正在更新订阅...")
+            val resolution = NetworkProfileResolver.resolveProfile(context)
+            if (resolution !is ProfileResolution.Resolved) {
+                val message = "当前无可用网络或无法确认网络环境，更新已取消"
+                VapkRuntime.setUpdateState(false, message)
+                onDone(
+                    RefreshOutcome(
+                        subscriptionId = subscriptionId,
+                        profileId = profileIdOverride ?: resolution.lastKnownProfileId(),
+                        nodeCount = 0,
+                        duplicatesRemoved = 0,
+                        tested = 0,
+                        eligible = 0,
+                        bestNodeKey = null,
+                        bestNodeName = null,
+                        bestLabel = null,
+                        bestSpeedMbps = 0.0,
+                        bestLatencyMs = -1,
+                        message = message,
+                        error = message,
+                    ),
+                )
+                refreshQueued.set(false)
+                return@execute
+            }
+            val profileId = profileIdOverride ?: resolution.profileId
             try {
                 val state = VapkRuntime.state()
                 val connected = state.connected && state.subscriptionId == subscriptionId
@@ -375,7 +406,12 @@ object BackgroundUpdateManager {
         schedulerExecutor.execute {
             try {
                 schedulerActive = true
-                val profileId = currentProfileId()
+                val resolution = NetworkProfileResolver.resolveProfile(context)
+                if (resolution !is ProfileResolution.Resolved) {
+                    cancelScheduler("profile_unresolved")
+                    return@execute
+                }
+                val profileId = resolution.profileId
                 val state = VapkRuntime.state()
                 val connected = state.connected && state.subscriptionId == subscriptionId
                 val result = schedulerCoordinator.tick(
@@ -477,7 +513,9 @@ object BackgroundUpdateManager {
     fun maybeRefreshIfStale(subscriptionId: String) {
         val context = VapkRuntime.context()
         val state = VapkRuntime.state()
-        val profileId = currentProfileId()
+        val resolution = NetworkProfileResolver.resolveProfile(context)
+        if (resolution !is ProfileResolution.Resolved) return
+        val profileId = resolution.profileId
         if (!state.connected || state.subscriptionId != subscriptionId) {
             val ownPool = AppRepository.loadProfilePool(subscriptionId, profileId)
             val last = AppRepository.getProfileLastUpdate(subscriptionId, profileId) ?: 0L

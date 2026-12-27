@@ -1,6 +1,7 @@
 package com.vapk.desktop
 
 import com.vapk.core.profile.NetworkProfile
+import com.vapk.core.profile.ProfileResolution
 import java.io.File
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -36,6 +37,43 @@ object DesktopNetworkProfile {
     private var cachedAt = 0L
     private var cachedId: String? = null
 
+    @Volatile
+    private var lastConfirmedId: String? = null
+
+    /** Pure mapping; never folds empty/unknown snapshot into DEFAULT_PROFILE_ID. */
+    fun resolutionOf(snapshot: Snapshot?): ProfileResolution {
+        if (snapshot == null) return ProfileResolution.NoNetwork()
+        val empty = snapshot.interfaceName.isNullOrBlank() &&
+            snapshot.mac.isNullOrBlank() &&
+            snapshot.subnets.all { it.isBlank() } &&
+            snapshot.gateways.all { it.isBlank() }
+        if (empty) return ProfileResolution.NoNetwork()
+        val id = profileIdOf(snapshot)
+        return if (id == NetworkProfile.DEFAULT_PROFILE_ID) {
+            ProfileResolution.NoNetwork("no-usable-interface")
+        } else {
+            ProfileResolution.Resolved(id)
+        }
+    }
+
+    fun lastConfirmedProfileId(): String? = lastConfirmedId
+
+    fun resolveProfile(): ProfileResolution {
+        val override = normalizeOverride(System.getenv("VAPK_NETWORK_PROFILE"))
+        if (override != null) {
+            lastConfirmedId = override
+            return ProfileResolution.Resolved(override)
+        }
+        val snapshot = try {
+            resolveSnapshot()
+        } catch (t: Throwable) {
+            return ProfileResolution.Failed(t.javaClass.simpleName)
+        }
+        val resolution = resolutionOf(snapshot)
+        if (resolution is ProfileResolution.Resolved) lastConfirmedId = resolution.profileId
+        return resolution
+    }
+
     fun currentProfileId(): String {
         val override = normalizeOverride(System.getenv("VAPK_NETWORK_PROFILE"))
         if (override != null) return override
@@ -44,10 +82,16 @@ object DesktopNetworkProfile {
             val cached = cachedId
             if (cached != null && now - cachedAt in 0..CACHE_TTL_MS) return cached
         }
-        val id = runCatching { profileIdOf(resolveSnapshot()) }.getOrDefault(NetworkProfile.DEFAULT_PROFILE_ID)
-        synchronized(cacheLock) {
-            cachedAt = System.currentTimeMillis()
-            cachedId = id
+        val resolved = resolveProfile()
+        val id = when (resolved) {
+            is ProfileResolution.Resolved -> resolved.profileId
+            else -> lastConfirmedId ?: NetworkProfile.DEFAULT_PROFILE_ID
+        }
+        if (resolved is ProfileResolution.Resolved) {
+            synchronized(cacheLock) {
+                cachedAt = System.currentTimeMillis()
+                cachedId = id
+            }
         }
         return id
     }

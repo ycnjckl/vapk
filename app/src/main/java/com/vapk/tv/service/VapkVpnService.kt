@@ -736,6 +736,12 @@ class VapkVpnService : VpnService() {
                 // Remove failed nodes so the healthy fallback is now rank #1 of the persisted pool
                 // and the "节点与评分" first row matches the active node.
                 AppRepository.demoteNodes(subscriptionId, profileId, failedKeys)
+                BackgroundUpdateManager.recordHealthFailover(
+                    subscriptionId = subscriptionId,
+                    profileId = profileId,
+                    failedKey = originalKey,
+                    successKey = key,
+                )
                 AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
                     syncActivePool(subscriptionId, profileId, remaining)
                 }

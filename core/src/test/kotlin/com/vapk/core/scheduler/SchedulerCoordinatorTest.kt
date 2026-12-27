@@ -347,6 +347,44 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun healthFailoverQuarantinesOldActiveAndPromotesFallback() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 8.0, latencyMs = 80,
+                successRate = 1.0, score = 40.0, label = "CB", speedGrade = "C", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = 1_000L, stable = true,
+            ),
+            NodeScoreRecord(
+                nodeKey = nodeB.uniqueKey(), nodeName = "B", speedMbps = 12.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = 1_000L, stable = true,
+            ),
+        )
+        val snap = SchedulerSnapshot.create("s1", "p", 1_000L).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            state = SchedulerState.PROBING
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY)
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY)
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordHealthFailover("s1", "p", nodeA.uniqueKey(), nodeB.uniqueKey(), 2_000L))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        assertEquals(nodeB.uniqueKey(), saved.lastGoodNodeKey)
+        assertTrue(saved.candidates[nodeA.uniqueKey()]!!.isQuarantined(2_000L))
+        assertEquals(listOf(nodeB.uniqueKey()), store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() })
+        assertTrue(saved.candidates[nodeB.uniqueKey()]!!.lastSwitchSuccessAtMs > 0L)
+        assertTrue(runtime.syncedPools.isNotEmpty())
+    }
+
+    @Test
     fun deepWindowAutoStopsWhenExpired() {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()

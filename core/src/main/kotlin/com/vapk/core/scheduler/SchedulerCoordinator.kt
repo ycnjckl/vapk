@@ -295,6 +295,51 @@ public class SchedulerCoordinator(
         return tick(input.copy(manualRefresh = true))
     }
 
+    /**
+     * Records the outcome of the platform's ordered-pool emergency failover (current path failed
+     * health check outside probe windows). The previous active node is quarantined and the healthy
+     * fallback becomes active + pool head; manual lock is preserved.
+     */
+    @Synchronized
+    fun recordHealthFailover(
+        subscriptionId: String,
+        profileId: String,
+        failedKey: String?,
+        successKey: String,
+        nowMs: Long,
+    ): Boolean {
+        if (store.currentProfileId() != profileId) return false
+        val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
+            ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
+        if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
+            hydrateFromLegacySnapshot(snapshot, subscriptionId, profileId)
+        }
+        if (snapshot.candidates[successKey] == null) return false
+        val previous = failedKey ?: snapshot.activeNodeKey
+        if (previous != null && previous != snapshot.activeNodeKey) {
+            snapshot.activeNodeKey = previous
+        }
+        if (snapshot.manualNodeKey == null) snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
+        engine.recordFailoverResult(snapshot, successKey, true, nowMs)
+        snapshot.state = SchedulerState.PROBING
+        snapshot.holdReason = null
+        val pool = buildPool(snapshot, subscriptionId, profileId, nowMs)
+        if (pool.nodes.isNotEmpty()) {
+            savePoolAndScores(snapshot, pool, subscriptionId, profileId)
+            runtime.syncActivePool(subscriptionId, profileId, pool)
+        }
+        stateStore.saveSchedulerSnapshot(snapshot)
+        emit(
+            "scheduler-events/1", "failover_result",
+            mapOf(
+                "result" to "ACCEPTED",
+                "fromNodeId" to previous?.let { DiagnosticsPrivacy.stableShortHash(it) }.orEmpty(),
+                "toNodeId" to DiagnosticsPrivacy.stableShortHash(successKey),
+            ),
+        )
+        return true
+    }
+
     private fun runBootstrap(input: SchedulerTickInput, snapshot: SchedulerSnapshot): SchedulerTickResult {
         val sub = store.loadSubscription(input.subscriptionId)
             ?: return SchedulerTickResult("failed", message = "未找到订阅")

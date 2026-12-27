@@ -343,6 +343,23 @@ object DesktopController {
         runCatching { schedulerCoordinator.cancelCurrent(reason) }
     }
 
+    fun recordHealthFailover(
+        subscriptionId: String,
+        profileId: String,
+        failedKey: String?,
+        successKey: String,
+    ) {
+        runCatching {
+            schedulerCoordinator.recordHealthFailover(
+                subscriptionId = subscriptionId,
+                profileId = profileId,
+                failedKey = failedKey,
+                successKey = successKey,
+                nowMs = System.currentTimeMillis(),
+            )
+        }
+    }
+
     private fun refreshPreferences(): RefreshPreferences = DesktopStore.loadPrefs().let { prefs ->
         RefreshPreferences(
             autoSelect = prefs.autoSelect,
@@ -961,6 +978,12 @@ object DesktopController {
                     return false
                 }
                 DesktopStore.demoteNodes(subscriptionId, profileId, failedKeys)
+                recordHealthFailover(
+                    subscriptionId = subscriptionId,
+                    profileId = profileId,
+                    failedKey = originalKey,
+                    successKey = key,
+                )
                 activePool = DesktopStore.loadProfilePool(subscriptionId, profileId) ?: pool
                 activePoolProfileId = profileId
                 updateFlagged = false

@@ -383,6 +383,23 @@ object BackgroundUpdateManager {
         runCatching { schedulerCoordinator.cancelCurrent(reason) }
     }
 
+    fun recordHealthFailover(
+        subscriptionId: String,
+        profileId: String,
+        failedKey: String?,
+        successKey: String,
+    ) {
+        runCatching {
+            schedulerCoordinator.recordHealthFailover(
+                subscriptionId = subscriptionId,
+                profileId = profileId,
+                failedKey = failedKey,
+                successKey = successKey,
+                nowMs = System.currentTimeMillis(),
+            )
+        }
+    }
+
     /** Shared tick entry used by connection startup, app foreground and the periodic timer. */
     fun maybeRefreshIfStale(subscriptionId: String) {
         schedulerTick(VapkRuntime.context(), subscriptionId)

@@ -739,6 +739,55 @@ class SchedulerEngineTest {
     }
 
     @Test
+    fun definitiveFailureAndPoorQualityRoutineInvalidatePreviousConfirm() {
+        val n = node("confirm-stale", "104.8.1.1")
+        val snapshot = snapshotWith(n)
+        val key = n.uniqueKey()
+        admit(snapshot, n)
+        val engine = SchedulerEngine(SchedulerPolicy())
+
+        val p1 = planFor(engine, snapshot, "", nowMs = 1_000L)!!
+        engine.recordSample(
+            snapshot, sample(key, p1, speedMbps = 9.0, latencyMs = 400L, nowMs = 2_000L),
+            nowMs = 2_000L, nowElapsedMs = 2_000L, canAffordConfirm = false,
+        )
+        val c = snapshot.candidates[key]!!
+        c.confirmSpeedMbps = 8.5
+        c.confirmScore = 35.0
+        c.confirmEligible = true
+        c.lastDecisionKind = SampleKind.CONFIRM
+        c.lastEligible = true
+
+        admit(snapshot, n)
+        val p2 = planFor(engine, snapshot, "", nowMs = snapshot.nextSlotDueAtMs)!!
+        engine.recordSample(
+            snapshot,
+            sample(key, p2, speedMbps = 0.0, status = -1, bytesRead = 0L, errorClass = ErrorClass.TIMEOUT_TRANSFER, complete = false, nowMs = 400_000L),
+            nowMs = 400_000L, nowElapsedMs = 400_000L,
+        )
+        assertNull(c.confirmSpeedMbps)
+        assertNull(c.confirmScore)
+        assertFalse(c.confirmEligible)
+        assertFalse(c.lastEligible)
+        assertEquals(SampleKind.ROUTINE, c.lastDecisionKind)
+        assertEquals(400_000L, c.lastDecisionAtMs)
+        assertEquals(0.0, c.lastDecisionSpeedMbps, 0.0)
+
+        // A fresh routine sample that is quality-ineligible (latency > 2s) also invalidates CONFIRM.
+        c.confirmSpeedMbps = 7.0
+        c.confirmScore = 30.0
+        c.confirmEligible = true
+        admit(snapshot, n)
+        val p3 = planFor(engine, snapshot, "", nowMs = 800_000L + 2 * hour)!!
+        engine.recordSample(
+            snapshot, sample(key, p3, speedMbps = 9.0, latencyMs = 2500L, nowMs = 800_000L + 2 * hour),
+            nowMs = 800_000L + 2 * hour, nowElapsedMs = 800_000L + 2 * hour, canAffordConfirm = false,
+        )
+        assertNull(c.confirmSpeedMbps)
+        assertFalse(c.confirmEligible)
+    }
+
+    @Test
     fun lowBaselineAllowsRelativeSwitchAndAvoidsLowSpeedQuarantineLoop() {
         val policy = IncrementalSwitchPolicy(SchedulerPolicy())
         val trigger = policy.shouldRequestConfirm(

@@ -491,11 +491,19 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                 if (!ignorableFailure) {
                     candidate.lastTestedAtMs = nowMs
                     candidate.lastTestedElapsedMs = nowElapsedMs
-                    if (sample.testKind == SampleKind.CONFIRM) {
-                        candidate.confirmSpeedMbps = null
-                        candidate.confirmScore = null
-                        candidate.confirmEligible = false
-                    }
+                    // Any definitive ROUTINE/CONFIRM failure invalidates earlier CONFIRM evidence;
+                    // stale confirm scores must not authorize a switch after a failed probe.
+                    candidate.confirmSpeedMbps = null
+                    candidate.confirmScore = null
+                    candidate.confirmEligible = false
+                    candidate.lastDecisionAtMs = nowMs
+                    candidate.lastDecisionKind = sample.testKind
+                    candidate.lastDecisionSpeedMbps = 0.0
+                    candidate.lastDecisionScore = 0.0
+                    candidate.lastScore = 0.0
+                    candidate.lastEligible = false
+                    candidate.lastLabel = ""
+                    candidate.lastStable = false
                     if (candidate.failStreakSlots.addDistinct(liveSlot.slotId)) candidate.failStreak += 1
                     if (candidate.failStreak >= policy.lowSpeedStreakDemote) {
                         quarantine(candidate, nowMs)
@@ -569,6 +577,30 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             nextSlotDueAtMs = snapshot.nextSlotDueAtMs,
             reason = "active calibration committed",
         )
+    }
+
+    /**
+     * Cancelled/aborted slots must not leave previous CONFIRM evidence behind; otherwise a later
+     * tick could still promote the candidate through cached-confirmed deferred switching.
+     */
+    fun invalidateConfirm(snapshot: SchedulerSnapshot, nodeKey: String) {
+        val candidate = snapshot.candidates[nodeKey] ?: return
+        candidate.confirmSpeedMbps = null
+        candidate.confirmScore = null
+        candidate.confirmEligible = false
+        candidate.provisional = false
+        candidate.retestAfterMs = 0L
+        candidate.validSamples.removeAll { it.testKind == SampleKind.CONFIRM }
+        if (candidate.lastDecisionKind == SampleKind.CONFIRM) {
+            candidate.lastDecisionKind = null
+            candidate.lastDecisionAtMs = 0L
+            candidate.lastDecisionSpeedMbps = 0.0
+            candidate.lastDecisionScore = 0.0
+            candidate.lastScore = 0.0
+            candidate.lastEligible = false
+            candidate.lastLabel = ""
+            candidate.lastStable = false
+        }
     }
 
     /** Ends an open slot (e.g. platform decided not to run CONFIRM or aborted before second stage). */
@@ -952,6 +984,12 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             candidate.successRateRecent >= 0.80 &&
             sample.complete &&
             !sample.truncatedByServer
+        if (sample.testKind == SampleKind.ROUTINE && !score.eligible && !candidate.provisional) {
+            // A fresh but quality-ineligible routine sample invalidates any older confirmation.
+            candidate.confirmSpeedMbps = null
+            candidate.confirmScore = null
+            candidate.confirmEligible = false
+        }
         // A successfully downloaded but slow sample is not evidence that the node itself is bad
         // when the whole profile/network baseline is below 2 Mbps. Only demote below the C line
         // when this profile has demonstrated a normal (>= 2 Mbps) baseline; connection failures

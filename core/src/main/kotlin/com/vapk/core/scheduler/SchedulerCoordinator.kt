@@ -2432,6 +2432,12 @@ public class SchedulerCoordinator(
                 ),
             )
             emitQuarantineTransition(plan.nodeKey, plan.nodeName, wasQuarantined, candidate.isQuarantined(input.nowWallMs), candidate)
+            if (signal.isCancelled || routineSample.outcome != SampleOutcome.COMMITTED || routineResult.discarded) {
+                engine.invalidateConfirm(snapshot, plan.nodeKey)
+                if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
+                publishTaskCompleted("槽位已取消 ${plan.nodeName}", snapshot)
+                return SchedulerTickResult("slot_cancelled", message = "槽位已取消")
+            }
             if (routineResult.awaitingConfirm) {
                 publishTaskRunning("正在确认 ${plan.nodeName}（CONFIRM）...", snapshot)
                 val confirmWasQuarantined = candidate.isQuarantined(input.nowWallMs)
@@ -2464,6 +2470,12 @@ public class SchedulerCoordinator(
                     ),
                 )
                 emitQuarantineTransition(plan.nodeKey, plan.nodeName, confirmWasQuarantined, candidate.isQuarantined(input.nowWallMs), candidate)
+                if (signal.isCancelled || confirmSample.outcome != SampleOutcome.COMMITTED || confirmResult.discarded) {
+                    engine.invalidateConfirm(snapshot, plan.nodeKey)
+                    if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
+                    publishTaskCompleted("槽位已取消 ${plan.nodeName}", snapshot)
+                    return SchedulerTickResult("slot_cancelled", message = "槽位已取消")
+                }
             }
         } finally {
             runCatching { session.close() }

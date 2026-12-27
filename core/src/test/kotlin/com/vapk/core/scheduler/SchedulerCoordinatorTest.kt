@@ -976,6 +976,76 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun cancelledRoutineSlotDoesNotProceedToDecisionOrSwitch() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 30.0, lastDecisionSpeedMbps = 5.0,
+                lastDecisionAtMs = now - 1_000L, lastDecisionKind = SampleKind.ROUTINE,
+                lastEligible = true, lastStable = true, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.ACTIVE,
+                confirmScore = 40.0, confirmSpeedMbps = 8.0, confirmEligible = true,
+                lastDecisionScore = 40.0, lastDecisionSpeedMbps = 8.0,
+                lastDecisionAtMs = now - 1_000L, lastDecisionKind = SampleKind.CONFIRM,
+                lastEligible = true, lastTestedAtMs = now - 1_000L,
+                retestAfterMs = now + 60_000L,
+                admittedInCycle = true, screenedLatencyMs = 800L,
+            ).also { c ->
+                c.validSamples.add(
+                    NodeSample(
+                        sampleId = "old-confirm", slotId = "old-slot", subscriptionId = "s1",
+                        profileId = "p", nodeKey = nodeB.uniqueKey(), generation = 1L, slotToken = 1L,
+                        configVersion = 1, testKind = SampleKind.CONFIRM, sampleBytes = 1_048_576L,
+                        latencyMs = 80L, status = 200, bytesRead = 1_048_576L, speedMbps = 8.0,
+                        downloadDurationMs = 1_000L, bodyDurationMs = 1_000L,
+                        responseDurationMs = 1_000L, totalMs = 1_080L, timestampMs = now - 1_000L,
+                        complete = true, expectedBytes = 1_048_576L,
+                    ),
+                )
+            }
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        lateinit var coord: SchedulerCoordinator
+        coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node ->
+                coord.cancelCurrent("manual_switch")
+                probeResult(node, 12.0)
+            },
+            probeConfirm = { node -> probeResult(node, 10.0) },
+        )
+
+        val result = coord.tick(input(now + 1_000L, connected = true))
+
+        assertEquals("slot_cancelled", result.action)
+        assertFalse(result.switched)
+        assertTrue(runtime.switches.isEmpty())
+        val afterCancel = stateStore.snapshots["s1" to "p"]!!
+        assertTrue(afterCancel.inFlight == null)
+        val cancelled = afterCancel.candidates[nodeB.uniqueKey()]!!
+        assertFalse(cancelled.confirmEligible)
+        assertEquals(null, cancelled.confirmSpeedMbps)
+        assertTrue(cancelled.validSamples.none { it.testKind == SampleKind.CONFIRM })
+        // A subsequent tick must not promote the candidate through cached-confirmed deferred switch.
+        val next = coord.tick(input(now + 2_000L, connected = true))
+        assertFalse(next.switched)
+        assertTrue(runtime.switches.isEmpty())
+    }
+
+    @Test
     fun buildPoolKeepsConfirmedEligibleCandidateAfterLaterRoutineOverwrite() {
         val now = 100_000_000L
         val nodeC = ProxyNode(

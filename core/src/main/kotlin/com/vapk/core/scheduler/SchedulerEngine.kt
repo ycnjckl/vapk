@@ -477,8 +477,14 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             val ok = sample.downloadSuccess
             val ignorableFailure = sample.errorClass == ErrorClass.CANCELLED ||
                 sample.errorClass == ErrorClass.PROBE_CORE_START_FAIL
+            val baselineMbps = environmentBaselineMbps(
+                snapshot,
+                nowMs = nowMs,
+                updatedNodeKey = sample.nodeKey,
+                updatedSpeedMbps = if (ok) sample.speedMbps else 0.0,
+            )
             if (ok) {
-                commitSuccess(candidate, sample, liveSlot, nowMs, nowElapsedMs)
+                commitSuccess(candidate, sample, liveSlot, nowMs, nowElapsedMs, baselineMbps)
             } else {
                 candidate.recentOutcomes.add(if (ignorableFailure) AttemptOutcome.DEGRADED else AttemptOutcome.FAILED)
                 candidate.recentOutcomes = candidate.recentOutcomes.takeLast(policy.recentOutcomesWindow).toMutableList()
@@ -547,7 +553,15 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
 
         // ACTIVE_CALIBRATION (only enabled by policy when allowActiveCalibration=true).
         if (sample.downloadSuccess) {
-            commitSuccess(candidate, sample, liveSlot, nowMs, nowElapsedMs)
+            commitSuccess(
+                candidate, sample, liveSlot, nowMs, nowElapsedMs,
+                environmentBaselineMbps(
+                    snapshot,
+                    nowMs = nowMs,
+                    updatedNodeKey = sample.nodeKey,
+                    updatedSpeedMbps = sample.speedMbps,
+                ),
+            )
         }
         finishSlot(snapshot, liveSlot, nowMs, jitterMs)
         return SampleCommitResult(
@@ -631,6 +645,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         val inDwell = (activeState?.lastSwitchSuccessAtMs ?: 0L) > 0L &&
             nowMs - activeState!!.lastSwitchSuccessAtMs < policy.minDwellMs
         val inCooldown = candidate.switchCooldownUntilMs > nowMs
+        val baseline = environmentBaselineMbps(snapshot, nowMs)
         return switchPolicy.decide(
             currentLastScore = lastScore,
             currentLastSpeedMbps = lastSpeed,
@@ -650,6 +665,8 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             autoSelect = autoSelect,
             inDwell = inDwell,
             inCooldown = inCooldown,
+            lowBaselineEnvironment = baseline > 0.0 && baseline < 2.0,
+            candidateQualityUsable = candidate.provisional || candidate.confirmEligible,
         )
     }
 
@@ -848,6 +865,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         val sample = candidate.validSamples.lastOrNull { it.testKind == SampleKind.ROUTINE }
         val speed = sample?.speedMbps ?: 0.0
         val score = sample?.let { candidate.routineScore } ?: 0.0
+        val baseline = environmentBaselineMbps(snapshot, nowMs)
         return switchPolicy.shouldRequestConfirm(
             routineSpeedMbps = speed,
             routineScore = score,
@@ -860,6 +878,8 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             manualLocked = manualLocked,
             autoSelect = autoSelect,
             canAffordConfirm = canAffordConfirm,
+            lowBaselineEnvironment = baseline > 0.0 && baseline < 2.0,
+            candidateQualityUsable = candidate.provisional || candidate.routineEligible,
         )
     }
 
@@ -869,6 +889,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         slot: InFlightSlot,
         nowMs: Long,
         nowElapsedMs: Long,
+        environmentBaselineMbps: Double,
     ) {
         candidate.lastTestedAtMs = nowMs
         candidate.lastTestedElapsedMs = nowElapsedMs
@@ -929,9 +950,15 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             sample.speedMbps >= policy.bootstrapMinSpeedMbps &&
             sample.speedMbps < 2.0 &&
             sample.latencyMs in 1L..2000L &&
+            candidate.successRateRecent >= 0.80 &&
             sample.complete &&
             !sample.truncatedByServer
-        val low = sample.speedMbps < 2.0
+        // A successfully downloaded but slow sample is not evidence that the node itself is bad
+        // when the whole profile/network baseline is below 2 Mbps. Only demote below the C line
+        // when this profile has demonstrated a normal (>= 2 Mbps) baseline; connection failures
+        // are still handled by failStreak above. This prevents the low-baseline quarantine loop.
+        val normalBaseline = environmentBaselineMbps >= 2.0
+        val low = sample.speedMbps < 2.0 && normalBaseline
         val retryingQuarantine = candidate.quarantineUntilMs in 1L..nowMs
         if (low) {
             if (candidate.lowStreakSlots.addDistinct(slot.slotId)) candidate.lowStreak += 1
@@ -947,6 +974,46 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             candidate.quarantineCount = 0
         }
         candidate.lastStable = computeTemporalStable(candidate)
+    }
+
+    /**
+     * Typical recent speed across sampled candidates in this profile, used to distinguish a slow
+     * node from a globally slow network path. Uses the median of the latest recent samples (and
+     * the lower sample for 1-2 candidates) so one old/one-off fast outlier cannot mask a slow
+     * path, while a normal network with many fast samples stays in absolute-threshold mode.
+     */
+    private fun environmentBaselineMbps(
+        snapshot: SchedulerSnapshot,
+        nowMs: Long,
+        updatedNodeKey: String? = null,
+        updatedSpeedMbps: Double = 0.0,
+    ): Double {
+        val minTs = nowMs - policy.nodeSampleTtlMs
+        val speeds = ArrayList<Double>()
+        for (c in snapshot.candidates.values) {
+            if (c.isQuarantined(nowMs)) continue
+            if (c.nodeKey == updatedNodeKey && updatedSpeedMbps > 0.0) {
+                // The just-measured value replaces this candidate's older sample for baseline
+                // purposes; otherwise an in-TTL fast historical sample masks a slow regression.
+                speeds.add(updatedSpeedMbps)
+                continue
+            }
+            val latest = c.validSamples
+                .filter { it.speedSampleValid && it.timestampMs >= minTs }
+                .maxByOrNull { it.timestampMs }
+            if (latest != null) {
+                // Use the latest valid sample per candidate so stale high values in the short
+                // rolling history cannot keep a degraded network labeled "fast".
+                speeds.add(latest.speedMbps)
+            } else if (c.lastDecisionAtMs >= minTs && c.lastDecisionSpeedMbps > 0.0) {
+                speeds.add(c.lastDecisionSpeedMbps)
+            }
+        }
+        if (speeds.isEmpty()) return 0.0
+        val sorted = speeds.sorted()
+        // Median for >=3 candidates rejects a single fast outlier; with 1-2 candidates use the
+        // lower sample so one historical fast outlier cannot mask a slow single-node profile.
+        return if (sorted.size <= 2) sorted.first() else medianDouble(sorted)
     }
 
     private fun quarantine(candidate: NodeCandidateState, nowMs: Long) {

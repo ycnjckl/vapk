@@ -4,7 +4,7 @@ import com.vapk.core.config.AppDefaults
 
 /**
  * Policy precision for incremental node scheduling. Values mirror
- * docs/NODE_SCHEDULING_DESIGN.md v2.1 and are shared by Android and Windows.
+ * docs/NODE_SCHEDULING_DESIGN.md and are shared by Android and Windows.
  */
 data class SchedulerPolicy(
     val slotIntervalMs: Long = AppDefaults.SLOT_INTERVAL_MS,
@@ -127,6 +127,22 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
         else lastKnownSpeedMbps * confidence(ageMs) * sourceFactor(source)
 
     /**
+     * Effective current-node speed baseline. When a node has a measured speed but a zero score
+     * (common in low-baseline networks where the absolute 2 Mbps C line scores 0), keep using its
+     * measured speed as the baseline instead of treating the current node as unknown.
+     */
+    private fun currentSpeedReference(
+        lastKnownSpeedMbps: Double,
+        ageMs: Long,
+        source: CurrentScoreSource,
+    ): Double {
+        if (lastKnownSpeedMbps <= 0.0) return 0.0
+        // Preserve decaying age semantics even for zero-score/legacy speed baselines.
+        if (source == CurrentScoreSource.NONE) return lastKnownSpeedMbps * confidence(ageMs)
+        return referenceSpeed(lastKnownSpeedMbps, ageMs, source)
+    }
+
+    /**
      * Stage-1 ROUTINE gate: decides whether a routine 256KB sample should trigger a
      * same-slot or next-priority CONFIRM 1MiB sample. Budget insufficiency is reported as
      * REJECT_CONFIRM_DEFERRED_BUDGET without switching.
@@ -143,9 +159,19 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
         manualLocked: Boolean,
         autoSelect: Boolean,
         canAffordConfirm: Boolean,
+        lowBaselineEnvironment: Boolean = false,
+        candidateQualityUsable: Boolean = true,
     ): ConfirmTriggerDecision {
-        if (!routineEligible || routineSpeedMbps < 2.0) {
-            return ConfirmTriggerDecision(false, DecisionCode.REJECT_NOT_ELIGIBLE, "routine sample ineligible or below C line")
+        val currentSpeedRef = currentSpeedReference(currentLastSpeedMbps, scoreAgeMs, source)
+        val lowSpeedContext = lowBaselineEnvironment
+        val minSpeed = if (lowSpeedContext) policy.bootstrapMinSpeedMbps else 2.0
+        val eligible = if (lowSpeedContext) {
+            (candidateQualityUsable || routineEligible) && routineSpeedMbps >= minSpeed
+        } else {
+            routineEligible && routineSpeedMbps >= minSpeed
+        }
+        if (!eligible) {
+            return ConfirmTriggerDecision(false, DecisionCode.REJECT_NOT_ELIGIBLE, "routine sample ineligible or below speed floor")
         }
         if (!autoSelect || manualLocked) {
             return ConfirmTriggerDecision(false, DecisionCode.REJECT_MANUAL_LOCK, "manual selection lock active")
@@ -156,8 +182,19 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
         if (!canAffordConfirm) {
             return ConfirmTriggerDecision(false, DecisionCode.REJECT_CONFIRM_DEFERRED_BUDGET, "CONFIRM reserve unavailable")
         }
-        val hasBaseline = source != CurrentScoreSource.NONE && currentLastScore > 0.0 && currentLastSpeedMbps > 0.0
-        if (!hasBaseline) {
+        val hasScoreBaseline = source != CurrentScoreSource.NONE && currentLastScore > 0.0 && currentLastSpeedMbps > 0.0
+        if (lowSpeedContext) {
+            if (currentSpeedRef <= 0.0) {
+                return ConfirmTriggerDecision(true, DecisionCode.CONFIRM_REQUIRED, "NO_CURRENT_BASELINE: low-baseline routine usable")
+            }
+            val ratioOk = routineSpeedMbps >= currentSpeedRef * policy.speedRatioThreshold
+            return if (ratioOk) {
+                ConfirmTriggerDecision(true, DecisionCode.CONFIRM_REQUIRED, "low-speed context: routine clearly faster")
+            } else {
+                ConfirmTriggerDecision(false, DecisionCode.REJECT_MARGIN, "low-speed context: routine below relative threshold")
+            }
+        }
+        if (!hasScoreBaseline && currentSpeedRef <= 0.0) {
             return ConfirmTriggerDecision(true, DecisionCode.CONFIRM_REQUIRED, "NO_CURRENT_BASELINE: routine eligible")
         }
         val effective = effectiveScore(currentLastScore, scoreAgeMs, source)
@@ -190,6 +227,8 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
         autoSelect: Boolean,
         inDwell: Boolean,
         inCooldown: Boolean,
+        lowBaselineEnvironment: Boolean = false,
+        candidateQualityUsable: Boolean = true,
     ): SwitchDecision {
         if (!currentHealthy) {
             return SwitchDecision(
@@ -213,6 +252,20 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
                 reason = "candidate needs CONFIRM 1MiB sample",
             )
         }
+        val confirmedSpeed = candidateConfirmSpeedMbps
+        val lowSpeedContext = lowBaselineEnvironment
+        val speedRef = if (lowSpeedContext) {
+            currentSpeedReference(currentLastSpeedMbps, scoreAgeMs, source)
+        } else {
+            0.0
+        }
+        val speedEligible = if (lowSpeedContext) {
+            // Low-baseline relative mode never bypasses quality: the engine supplies quality
+            // evidence for both eligible fast candidates and provisional slow candidates.
+            candidateQualityUsable && confirmedSpeed >= policy.bootstrapMinSpeedMbps
+        } else {
+            confirmEligible
+        }
         if (inDwell) {
             return SwitchDecision(
                 accepted = false,
@@ -227,7 +280,7 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
                 reason = "switch failure cooldown active",
             )
         }
-        if (!confirmEligible) {
+        if (!speedEligible) {
             return SwitchDecision(
                 accepted = false,
                 decisionCode = DecisionCode.REJECT_NOT_ELIGIBLE,
@@ -239,10 +292,42 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
         val factor = sourceFactor(source)
         val effective = effectiveScore(currentLastScore, scoreAgeMs, source)
         val referenceSpeed = referenceSpeed(currentLastSpeedMbps, scoreAgeMs, source)
-        val hasBaseline = source != CurrentScoreSource.NONE && currentLastScore > 0.0 && currentLastSpeedMbps > 0.0
+        val hasScoreBaseline = source != CurrentScoreSource.NONE && currentLastScore > 0.0 && currentLastSpeedMbps > 0.0
 
-        if (!hasBaseline) {
-            val accepted = candidateConfirmSpeedMbps >= 2.0
+        if (lowSpeedContext) {
+            if (speedRef <= 0.0) {
+                val accepted = candidateQualityUsable &&
+                    confirmedSpeed >= policy.bootstrapMinSpeedMbps
+                return SwitchDecision(
+                    accepted = accepted,
+                    decisionCode = if (accepted) DecisionCode.SWITCH_ACCEPTED else DecisionCode.REJECT_NOT_ELIGIBLE,
+                    reason = if (accepted) {
+                        "NO_CURRENT_BASELINE: low-baseline usable candidate"
+                    } else {
+                        "low-baseline candidate lacks usable quality"
+                    },
+                    currentConfidence = conf,
+                    currentEffectiveScore = effective,
+                    currentReferenceSpeedMbps = 0.0,
+                )
+            }
+            val clearlyFaster = confirmedSpeed >= speedRef * policy.speedRatioThreshold
+            return SwitchDecision(
+                accepted = clearlyFaster,
+                decisionCode = if (clearlyFaster) DecisionCode.SWITCH_ACCEPTED else DecisionCode.REJECT_MARGIN,
+                reason = if (clearlyFaster) {
+                    "low-speed context: confirmed candidate >= ${fmt(policy.speedRatioThreshold)}x reference"
+                } else {
+                    "low-speed context: confirmed ${fmt(confirmedSpeed)} < ${fmt(speedRef * policy.speedRatioThreshold)}"
+                },
+                currentConfidence = conf,
+                currentEffectiveScore = effective,
+                currentReferenceSpeedMbps = speedRef,
+            )
+        }
+
+        if (!hasScoreBaseline) {
+            val accepted = confirmedSpeed >= 2.0
             return SwitchDecision(
                 accepted = accepted,
                 decisionCode = if (accepted) DecisionCode.SWITCH_ACCEPTED else DecisionCode.REJECT_NOT_ELIGIBLE,
@@ -255,7 +340,7 @@ class IncrementalSwitchPolicy(private val policy: SchedulerPolicy = SchedulerPol
 
         val fresh = scoreAgeMs <= policy.activeScoreTtlMs
         val eligibleEffectiveKnownFalse = fresh && !currentLastEligible
-        val clearlyFaster = candidateConfirmSpeedMbps >= referenceSpeed * policy.speedRatioThreshold
+        val clearlyFaster = confirmedSpeed >= referenceSpeed * policy.speedRatioThreshold
         if (eligibleEffectiveKnownFalse) {
             val accepted = temporalStable || clearlyFaster
             return SwitchDecision(

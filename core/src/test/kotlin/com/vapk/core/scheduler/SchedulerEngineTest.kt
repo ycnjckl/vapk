@@ -697,9 +697,107 @@ class SchedulerEngineTest {
     }
 
     @Test
+    fun lowBaselineAllowsRelativeSwitchAndAvoidsLowSpeedQuarantineLoop() {
+        val policy = IncrementalSwitchPolicy(SchedulerPolicy())
+        val trigger = policy.shouldRequestConfirm(
+            routineSpeedMbps = 1.5, routineScore = 0.0, routineEligible = false,
+            currentLastScore = 0.0, currentLastSpeedMbps = 1.0, scoreAgeMs = 0L,
+            source = CurrentScoreSource.NONE, currentHealthy = true, manualLocked = false,
+            autoSelect = true, canAffordConfirm = true,
+            lowBaselineEnvironment = true, candidateQualityUsable = true,
+        )
+        assertTrue(trigger.requestConfirm)
+
+        fun decide(
+            currentSpeed: Double,
+            candidateSpeed: Double,
+            qualityUsable: Boolean = true,
+            lowBaseline: Boolean = true,
+            confirmEligible: Boolean = false,
+        ): SwitchDecision = policy.decide(
+            currentLastScore = 0.0,
+            currentLastSpeedMbps = currentSpeed,
+            scoreAgeMs = 0L,
+            source = CurrentScoreSource.NONE,
+            currentHealthy = true,
+            currentLastEligible = false,
+            currentLastStable = false,
+            candidateRoutineScore = 0.0,
+            candidateRoutineEligible = false,
+            candidateConfirmScore = 0.0,
+            candidateConfirmSpeedMbps = candidateSpeed,
+            confirmValid = true,
+            confirmEligible = confirmEligible,
+            temporalStable = true,
+            manualLocked = false,
+            autoSelect = true,
+            inDwell = false,
+            inCooldown = false,
+            lowBaselineEnvironment = lowBaseline,
+            candidateQualityUsable = qualityUsable,
+        )
+        assertFalse(decide(1.6, 1.7).accepted)
+        assertTrue(decide(1.2, 1.8).accepted)
+        assertTrue(decide(0.0, 1.5).accepted)
+        assertFalse(decide(1.2, 1.8, qualityUsable = false).accepted)
+        assertFalse(decide(1.2, 1.8, qualityUsable = false, confirmEligible = true).accepted)
+        assertFalse(decide(1.2, 1.8, lowBaseline = false).accepted)
+
+        val n = node("slow-ok", "104.8.0.9")
+        val snapshot = snapshotWith(n)
+        val key = n.uniqueKey()
+        admit(snapshot, n)
+        val engine = SchedulerEngine(SchedulerPolicy())
+        val p1 = planFor(engine, snapshot, "", nowMs = 1_000L)!!
+        engine.recordSample(
+            snapshot, sample(key, p1, speedMbps = 1.5, latencyMs = 600L, nowMs = 2_000L),
+            nowMs = 2_000L, nowElapsedMs = 2_000L, canAffordConfirm = false,
+        )
+        val secondNow = snapshot.nextSlotDueAtMs + 2 * hour
+        val p2 = planFor(engine, snapshot, "", nowMs = secondNow)!!
+        engine.recordSample(
+            snapshot, sample(key, p2, speedMbps = 1.4, latencyMs = 650L, nowMs = secondNow),
+            nowMs = secondNow, nowElapsedMs = secondNow, canAffordConfirm = false,
+        )
+        val c = snapshot.candidates[key]!!
+        assertEquals(0L, c.quarantineUntilMs)
+        assertEquals(0, c.lowStreak)
+
+        // A fast in-TTL historical sample on the same node must not mask a slow regression.
+        val regressed = node("regressed", "104.8.0.10")
+        val rs = snapshotWith(regressed)
+        val rk = regressed.uniqueKey()
+        admit(rs, regressed)
+        val rp1 = planFor(engine, rs, "", nowMs = 1_000L)!!
+        engine.recordSample(
+            rs, sample(rk, rp1, speedMbps = 9.0, latencyMs = 500L, nowMs = 2_000L),
+            nowMs = 2_000L, nowElapsedMs = 2_000L, canAffordConfirm = false,
+        )
+        admit(rs, regressed)
+        val rp2 = planFor(engine, rs, "", nowMs = rs.nextSlotDueAtMs)!!
+        engine.recordSample(
+            rs, sample(rk, rp2, speedMbps = 1.4, latencyMs = 600L, nowMs = 400_000L),
+            nowMs = 400_000L, nowElapsedMs = 400_000L, canAffordConfirm = false,
+        )
+        val rc = rs.candidates[rk]!!
+        assertEquals(0L, rc.quarantineUntilMs)
+        assertEquals(0, rc.lowStreak)
+    }
+
+    @Test
     fun lowestScoreStreakOnlyCountsDistinctSlotsAndQuarantineLifecycleBackoff() {
         val n = node("low", "104.8.0.1")
-        val snapshot = snapshotWith(n)
+        val fast = node("fast", "104.8.0.2")
+        val fast2 = node("fast2", "104.8.0.3")
+        val snapshot = snapshotWith(n, fast, fast2)
+        snapshot.candidates[fast.uniqueKey()]!!.apply {
+            lastDecisionSpeedMbps = 9.0
+            lastDecisionAtMs = 1_000L
+        }
+        snapshot.candidates[fast2.uniqueKey()]!!.apply {
+            lastDecisionSpeedMbps = 8.0
+            lastDecisionAtMs = 1_000L
+        }
         val key = n.uniqueKey()
         admit(snapshot, n)
         val engine = SchedulerEngine(SchedulerPolicy())

@@ -16,12 +16,19 @@ object DiagnosticsExporter {
         platform: String = "",
         appVersion: String = "",
         clock: () -> Long = { System.currentTimeMillis() },
-    ): Boolean = runCatching {
-        outFile.parentFile?.mkdirs()
-        val files = diagnosticsDir.listFiles { f -> f.isFile && (f.name.endsWith(".jsonl") || f.name == "meta.json") }
-            ?.sortedBy { it.name }
-            .orEmpty()
-        ZipOutputStream(FileOutputStream(outFile)).use { zip ->
+    ): Boolean {
+        var success = false
+        try {
+            outFile.parentFile?.mkdirs()
+            val files = diagnosticsDir.listFiles { f -> f.isFile && (f.name.endsWith(".jsonl") || f.name == "meta.json") }
+                ?.sortedBy { it.name }
+                .orEmpty()
+            val hasDeepWindow = files.any { f ->
+                f.name.endsWith(".jsonl") && runCatching {
+                    f.useLines { lines -> lines.any { it.contains("\"event\":\"deep_window_started\"") } }
+                }.getOrDefault(false)
+            }
+            ZipOutputStream(FileOutputStream(outFile)).use { zip ->
             val manifest = LinkedHashMap<String, Any?>()
             manifest["schemaVersion"] = 1
             manifest["exportedAt"] = clock()
@@ -30,7 +37,7 @@ object DiagnosticsExporter {
             manifest["redactionApplied"] = redactEndpoints
             manifest["redactEndpoints"] = redactEndpoints
             manifest["xrayIncluded"] = false
-            manifest["deepWindowIncluded"] = false
+            manifest["deepWindowIncluded"] = hasDeepWindow
             manifest["buildInfo"] = "vapk-core"
             manifest["files"] = files.map { it.name }
             zip.putNextEntry(ZipEntry("manifest.json"))
@@ -58,9 +65,15 @@ object DiagnosticsExporter {
                 }
                 zip.closeEntry()
             }
+            }
+            success = outFile.isFile && outFile.length() > 0L
+        } catch (_: Throwable) {
+            success = false
+        } finally {
+            if (!success) runCatching { outFile.delete() }
         }
-        outFile.isFile && outFile.length() > 0L
-    }.getOrDefault(false)
+        return success
+    }
 
     fun clearAll(diagnosticsDir: File): Boolean = runCatching {
         diagnosticsDir.listFiles()?.forEach { f ->

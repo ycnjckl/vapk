@@ -334,9 +334,9 @@ class DiagnosticsFileWriter(
 /** Safe local meta whitelist writer/reader. Never exports raw unknown or sensitive fields. */
 object DiagnosticsMeta {
     private val allowedKeys = setOf(
-        "schemaVersion", "createdAt", "updatedAt", "platform", "appVersion",
-        "diagnosticsDeepEnabled", "deepWindowIncluded", "speedUrlKey", "latencyUrlKey",
-        "redactionApplied", "xrayIncluded",
+        "schemaVersion", "createdAt", "updatedAt", "generatedAt", "platform", "appVersion",
+        "osApi", "deviceModel", "configVersion", "sessionId", "diagnosticsDeepEnabled",
+        "deepWindowIncluded", "speedUrlKey", "latencyUrlKey", "redactionApplied", "redaction", "xrayIncluded",
     )
 
     fun write(dir: File, fields: Map<String, Any?>): Boolean = runCatching {

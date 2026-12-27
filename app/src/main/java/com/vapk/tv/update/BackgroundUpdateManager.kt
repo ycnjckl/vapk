@@ -202,6 +202,8 @@ object BackgroundUpdateManager {
             metaFields = mapOf(
                 "platform" to "android",
                 "appVersion" to appVersion(),
+                "osApi" to "Android ${Build.VERSION.SDK_INT}",
+                "deviceModel" to "${Build.MANUFACTURER} ${Build.MODEL}",
                 "deepWindowIncluded" to false,
                 "xrayIncluded" to false,
             ),

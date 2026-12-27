@@ -262,6 +262,8 @@ object DesktopController {
             metaFields = mapOf(
                 "platform" to "windows",
                 "appVersion" to DesktopStore.APP_VERSION,
+                "osApi" to "${System.getProperty("os.name").orEmpty()} ${System.getProperty("os.version").orEmpty()}",
+                "deviceModel" to "desktop",
                 "deepWindowIncluded" to false,
                 "xrayIncluded" to false,
             ),

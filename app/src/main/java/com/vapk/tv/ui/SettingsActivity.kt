@@ -132,6 +132,12 @@ class SettingsActivity : Activity() {
                 platform = "android",
                 appVersion = appVersion,
             )
+            if (ok) {
+                com.vapk.tv.update.BackgroundUpdateManager.emitDiagnostic(
+                    "scheduler-events/1", "diagnostics_exported",
+                    mapOf("redactionApplied" to true, "fileSize" to out.length()),
+                )
+            }
             AlertDialog.Builder(this)
                 .setTitle("导出诊断包")
                 .setMessage(if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败")

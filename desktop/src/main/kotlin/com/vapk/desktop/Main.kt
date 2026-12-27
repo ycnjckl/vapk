@@ -377,6 +377,12 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                 platform = "windows",
                 appVersion = DesktopStore.APP_VERSION,
             )
+            if (ok) {
+                DesktopController.emitDiagnostic(
+                    "scheduler-events/1", "diagnostics_exported",
+                    mapOf("redactionApplied" to true, "fileSize" to out.length()),
+                )
+            }
             JOptionPane.showMessageDialog(
                 this,
                 if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败",

@@ -518,9 +518,8 @@ class VapkVpnService : VpnService() {
     }
 
     /**
-     * While VPN is connected: every 2 minutes check the active path and fail over through the
-     * ordered pool; refresh when the cached snapshot is older than the configurable interval
-     * (default 60 min) or after two consecutive health failures where no fallback is healthy.
+     * While VPN is connected: tick every minute so 5-minute probe slots land promptly; check the
+     * active path and fail over through the ordered pool when no scheduler probe is running.
      */
     private fun startPeriodicTasks(subscriptionId: String) {
         stopPeriodicTasks()
@@ -555,7 +554,7 @@ class VapkVpnService : VpnService() {
                 // Never run health failover while a full refresh is probing nodes: the probes use
                 // CPU/network and can make the active-path check look temporarily dead, which used
                 // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
-                if (VapkRuntime.state().updateRunning) return@scheduleWithFixedDelay
+                if (VapkRuntime.state().updateRunning || BackgroundUpdateManager.isSchedulerActive()) return@scheduleWithFixedDelay
                 val healthy = ActivePathChecker.check(3000)
                 if (healthy) {
                     healthFailures = 0
@@ -580,7 +579,7 @@ class VapkVpnService : VpnService() {
                 BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
             } catch (_: Throwable) {
             }
-        }, 2, 2, TimeUnit.MINUTES)
+        }, 2, 1, TimeUnit.MINUTES)
     }
 
     /**
@@ -679,6 +678,7 @@ class VapkVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        BackgroundUpdateManager.cancelScheduler("vpn_stop")
         stopPeriodicTasks()
         stopping = true
         VapkRuntime.update {

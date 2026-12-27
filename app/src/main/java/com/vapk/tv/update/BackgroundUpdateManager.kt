@@ -1,6 +1,11 @@
 package com.vapk.tv.update
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import com.vapk.core.config.AppDefaults
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
@@ -14,12 +19,20 @@ import com.vapk.core.refresh.RefreshPreferences
 import com.vapk.core.refresh.RefreshRuntime
 import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.scheduler.SchedulerCoordinator
+import com.vapk.core.scheduler.SchedulerTickInput
+import com.vapk.core.scheduler.SchedulerTickResult
+import com.vapk.core.subscription.HttpSubscriptionFetcher
 import com.vapk.core.subscription.NodeCatalogSnapshot
+import com.vapk.core.subscription.SubscriptionRefreshService
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.NetworkProfileResolver
 import com.vapk.tv.probe.AndroidProbeSession
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.service.VapkVpnService
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -146,6 +159,25 @@ object BackgroundUpdateManager {
 
     private val engine = RefreshEngine(store, runtime, probeFactory)
 
+    private val schedulerStateStore = AppRepository.schedulerStateStore()
+    private val schedulerQueued = AtomicBoolean(false)
+    @Volatile
+    private var schedulerActive = false
+    private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vapk-scheduler").apply { isDaemon = true }
+    }
+    private val schedulerCoordinator: SchedulerCoordinator by lazy {
+        SchedulerCoordinator(
+            store = store,
+            stateStore = schedulerStateStore,
+            runtime = runtime,
+            probeFactory = probeFactory,
+            preferencesProvider = ::refreshPreferences,
+            subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
+            diagnostics = null,
+        )
+    }
+
     private fun refreshPreferences() = AppRepository.loadPreferences().let { prefs ->
         RefreshPreferences(
             autoSelect = prefs.autoSelect,
@@ -165,6 +197,7 @@ object BackgroundUpdateManager {
         onDone: (RefreshOutcome) -> Unit = {},
     ): Boolean {
         if (!refreshQueued.compareAndSet(false, true)) return false
+        cancelScheduler("manual_refresh")
         single.execute {
             val profileId = profileIdOverride ?: currentProfileId()
             val outcome = try {
@@ -210,23 +243,64 @@ object BackgroundUpdateManager {
         maybeRefreshIfStale(subscriptionId)
     }
 
-    /** Shared stale check used by connection startup, app foreground and the periodic timer. */
+    /**
+     * Incremental scheduler tick: fetches/screens when due, runs at most one non-active
+     * ROUTINE/CONFIRM slot per call, and hot-switches only when the core policy accepts.
+     */
+    fun schedulerTick(context: Context, subscriptionId: String) {
+        if (refreshQueued.get()) return
+        if (!schedulerQueued.compareAndSet(false, true)) return
+        schedulerExecutor.execute {
+            try {
+                schedulerActive = true
+                val profileId = currentProfileId()
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val caps = runCatching { cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
+                val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.let { !it } ?: false
+                val roaming = if (Build.VERSION.SDK_INT >= 28) {
+                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false
+                } else false
+                val dayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                val bootId = runCatching {
+                    Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0).toString()
+                }.getOrDefault("0")
+                val state = VapkRuntime.state()
+                val connected = state.connected && state.subscriptionId == subscriptionId
+                val result = schedulerCoordinator.tick(
+                    SchedulerTickInput(
+                        subscriptionId = subscriptionId,
+                        profileId = profileId,
+                        connected = connected,
+                        isMetered = metered,
+                        isRoaming = roaming,
+                        nowWallMs = System.currentTimeMillis(),
+                        nowElapsedMs = SystemClock.elapsedRealtime(),
+                        localDayKey = dayKey,
+                        bootId = bootId,
+                        manualRefresh = false,
+                        currentHealthy = true,
+                    ),
+                )
+                if (result.switched) {
+                    VapkRuntime.setUpdateState(false, result.message.ifBlank { "已切换到更优节点" })
+                }
+            } catch (_: Throwable) {
+            } finally {
+                schedulerActive = false
+                schedulerQueued.set(false)
+            }
+        }
+    }
+
+    fun isSchedulerActive(): Boolean = schedulerActive
+
+    fun cancelScheduler(reason: String) {
+        runCatching { schedulerCoordinator.cancelCurrent(reason) }
+    }
+
+    /** Shared tick entry used by connection startup, app foreground and the periodic timer. */
     fun maybeRefreshIfStale(subscriptionId: String) {
-        val profileId = currentProfileId()
-        val ownPool = AppRepository.loadProfilePool(subscriptionId, profileId)
-        val last = AppRepository.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
-        val now = System.currentTimeMillis()
-        val prefs = AppRepository.loadPreferences()
-        val intervalMinutes = prefs.refreshIntervalMinutes.coerceIn(
-            AppDefaults.REFRESH_INTERVAL_MIN_MINUTES,
-            AppDefaults.REFRESH_INTERVAL_MAX_MINUTES,
-        )
-        val intervalMs = intervalMinutes * 60_000L
-        // No own pool, or an empty "attempted" marker, always needs a fresh attempt even if the
-        // marker timestamp is recent; never keep reusing a dead seed or stay empty forever.
-        if (ownPool != null && ownPool.nodes.isNotEmpty() && last > 0L && now - last < intervalMs) return
-        if (refreshQueued.get() || VapkRuntime.state().updateRunning) return
-        refreshWithCooldown(VapkRuntime.context(), subscriptionId, profileId)
+        schedulerTick(VapkRuntime.context(), subscriptionId)
     }
 
     fun updateRules(context: Context, onDone: (RuleUpdateResult) -> Unit = {}) {

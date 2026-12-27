@@ -18,14 +18,21 @@ import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.rules.GfwListParser
 import com.vapk.core.rules.RuleAssetUpdater
+import com.vapk.core.scheduler.SchedulerCoordinator
+import com.vapk.core.scheduler.SchedulerTickInput
 import com.vapk.core.startup.CachedNodeEntry
 import com.vapk.core.startup.StartupPlan
 import com.vapk.core.startup.StartupPlanner
+import com.vapk.core.subscription.HttpSubscriptionFetcher
 import com.vapk.core.subscription.NodeCatalogSnapshot
+import com.vapk.core.subscription.SubscriptionRefreshService
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -240,6 +247,63 @@ object DesktopController {
             DesktopProbeSession(nodes, preferences)
         },
     )
+
+    private val schedulerStateStore = DesktopStore.schedulerStateStore()
+    private val schedulerQueued = AtomicBoolean(false)
+    @Volatile
+    private var schedulerActive = false
+    private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vapk-scheduler").apply { isDaemon = true }
+    }
+    private val schedulerCoordinator: SchedulerCoordinator by lazy {
+        SchedulerCoordinator(
+            store = refreshStore,
+            stateStore = schedulerStateStore,
+            runtime = refreshRuntime,
+            probeFactory = ProbeSessionFactory { nodes, preferences -> DesktopProbeSession(nodes, preferences) },
+            preferencesProvider = ::refreshPreferences,
+            subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
+            diagnostics = null,
+        )
+    }
+
+    fun schedulerTick(subscriptionId: String) {
+        if (refreshQueued.get()) return
+        if (!schedulerQueued.compareAndSet(false, true)) return
+        schedulerExecutor.execute {
+            try {
+                schedulerActive = true
+                val profileId = DesktopStore.currentProfileId()
+                val dayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                val result = schedulerCoordinator.tick(
+                    SchedulerTickInput(
+                        subscriptionId = subscriptionId,
+                        profileId = profileId,
+                        connected = DesktopRuntime.state().running,
+                        isMetered = false,
+                        isRoaming = false,
+                        nowWallMs = System.currentTimeMillis(),
+                        nowElapsedMs = System.nanoTime() / 1_000_000L,
+                        localDayKey = dayKey,
+                        bootId = "desktop",
+                        manualRefresh = false,
+                        currentHealthy = true,
+                    ),
+                )
+                if (result.switched) {
+                    DesktopRuntime.setUpdateState(false, result.message.ifBlank { "已切换到更优节点" })
+                }
+            } catch (_: Throwable) {
+            } finally {
+                schedulerActive = false
+                schedulerQueued.set(false)
+            }
+        }
+    }
+
+    fun cancelScheduler(reason: String) {
+        runCatching { schedulerCoordinator.cancelCurrent(reason) }
+    }
 
     private fun refreshPreferences(): RefreshPreferences = DesktopStore.loadPrefs().let { prefs ->
         RefreshPreferences(
@@ -625,7 +689,9 @@ object DesktopController {
             try {
                 // Never health-failover while a refresh is probing; probes can make the active
                 // path look temporarily dead and used to switch nodes mid-refresh.
-                if (shuttingDown || !DesktopRuntime.state().running || DesktopRuntime.state().updateRunning) {
+                if (shuttingDown || !DesktopRuntime.state().running ||
+                    DesktopRuntime.state().updateRunning || schedulerActive
+                ) {
                     return@scheduleWithFixedDelay
                 }
                 val profileId = DesktopNetworkProfile.currentProfileId()
@@ -661,7 +727,7 @@ object DesktopController {
                 maybeRefreshIfStale(subscriptionId)
             } catch (_: Throwable) {
             }
-        }, 2, 2, TimeUnit.MINUTES)
+        }, 2, 1, TimeUnit.MINUTES)
     }
 
     private fun handleProfileChange(subscriptionId: String, profileId: String) {
@@ -880,16 +946,18 @@ object DesktopController {
 
     fun maybeRefreshIfStale(subscriptionId: String) {
         val profileId = DesktopStore.currentProfileId()
-        val ownPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
-        val last = DesktopStore.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
-        val now = System.currentTimeMillis()
-        val prefs = DesktopStore.loadPrefs()
-        val intervalMs = prefs.refreshIntervalMinutes * 60_000L
-        // No own pool, or an empty "attempted" marker, always needs a fresh attempt even if the
-        // marker timestamp is recent; never keep reusing a dead seed or stay empty forever.
-        if (ownPool != null && ownPool.nodes.isNotEmpty() && last > 0L && now - last < intervalMs) return
-        if (refreshQueued.get() || DesktopRuntime.state().updateRunning) return
-        requestProfileRefresh(subscriptionId, profileId)
+        if (!DesktopRuntime.state().running) {
+            val ownPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
+            val last = DesktopStore.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
+            val now = System.currentTimeMillis()
+            val prefs = DesktopStore.loadPrefs()
+            val intervalMs = prefs.refreshIntervalMinutes * 60_000L
+            if (ownPool != null && ownPool.nodes.isNotEmpty() && last > 0L && now - last < intervalMs) return
+            if (refreshQueued.get() || DesktopRuntime.state().updateRunning) return
+            requestProfileRefresh(subscriptionId, profileId)
+            return
+        }
+        schedulerTick(subscriptionId)
     }
 
     fun refreshActive() {
@@ -906,6 +974,7 @@ object DesktopController {
     @Suppress("UNUSED_PARAMETER")
     fun refreshSubscription(subscriptionId: String, notifyIfRunning: Boolean = false): Boolean {
         if (!refreshQueued.compareAndSet(false, true)) return false
+        cancelScheduler("manual_refresh")
         DesktopRuntime.update { it.copy(lastError = null) }
         refreshExecutor.execute {
             val profileId = DesktopStore.currentProfileId()

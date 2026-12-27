@@ -408,9 +408,14 @@ public class SchedulerCoordinator(
         store.saveNodeCatalog(input.subscriptionId, merged)
         // Keep the scheduler snapshot's manual lock aligned with persisted preferences if the
         // user cleared or changed the manual key outside the node-switch path.
-        snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
+        val manualKey = store.getManualNodeKey(input.subscriptionId)
+        snapshot.manualNodeKey = manualKey
+        val autoSelect = store.loadAutoSelect()
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
-        val candidates = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
+        val selected = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
+        val candidates = if (!autoSelect && manualKey != null) {
+            selected.sortedByDescending { it.uniqueKey() == manualKey }
+        } else selected
         if (candidates.isEmpty()) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
@@ -533,7 +538,7 @@ public class SchedulerCoordinator(
             val sample = toSample(snapshot, plan, res, SampleKind.ROUTINE, policy.routineSampleBytes, cand, input.nowWallMs)
             engine.recordSample(
                 snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
-                canAffordConfirm = false, currentHealthy = true, autoSelect = true,
+                canAffordConfirm = false, currentHealthy = true, autoSelect = autoSelect,
             )
             if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
             if (res.complete && res.score.speedMbps >= policy.bootstrapMinSpeedMbps) {
@@ -542,7 +547,10 @@ public class SchedulerCoordinator(
                 }
             }
         }
-        val chosen = best ?: run {
+        val manualChoice = if (!autoSelect && manualKey != null) {
+            results[manualKey]?.takeIf { it.complete && it.score.speedMbps >= policy.bootstrapMinSpeedMbps }?.let { manualKey to it }
+        } else null
+        val chosen = manualChoice ?: best ?: run {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("failed", message = "本轮未找到可用节点")
         }
@@ -1145,7 +1153,8 @@ public class SchedulerCoordinator(
                 val existingMember = c.nodeKey in existingKeys && !isSeed
                 val routableNew = ownSampled && notQuarantined && (
                     (allowRoutineEntries && (c.lastEligible || c.provisional)) ||
-                        (c.lastDecisionKind == SampleKind.CONFIRM && (c.lastEligible || c.provisional))
+                        c.provisional ||
+                        (c.lastDecisionKind == SampleKind.CONFIRM && c.lastEligible)
                     )
                 isActive || (existingMember && notQuarantined) || routableNew
             }

@@ -392,6 +392,7 @@ class RelativeTop8EngineTest {
         val decoded = SchedulerSnapshotCodec.decode(v1)
         assertNotNull(decoded)
         decoded!!
+        assertEquals(2, decoded.schemaVersion)
         assertEquals(3.0, decoded.activeRefSpeedMbps!!, 1e-9)
         assertEquals(ActiveRefSource.LEGACY_STALE, decoded.activeRefSource)
         assertTrue(decoded.latestFetchedKeys.contains(decoded.activeNodeKey))

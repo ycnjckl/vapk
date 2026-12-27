@@ -20,7 +20,7 @@ object SchedulerSnapshotCodec {
 
     private fun toMap(s: SchedulerSnapshot): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>()
-        out["schemaVersion"] = s.schemaVersion
+        out["schemaVersion"] = SCHEMA_VERSION
         out["subscriptionId"] = s.subscriptionId
         out["profileId"] = s.profileId
         out["coordinatorEpoch"] = s.coordinatorEpoch
@@ -204,7 +204,9 @@ object SchedulerSnapshotCodec {
         val snapshot = SchedulerSnapshot(
             subscriptionId = str(m, "subscriptionId") ?: error("missing subscriptionId"),
             profileId = str(m, "profileId") ?: error("missing profileId"),
-            schemaVersion = int(m, "schemaVersion") ?: SCHEMA_VERSION,
+            // Reading v1 migrates the in-memory snapshot to current schema so the next save
+            // upgrades the persisted file to v2 (old fields remain dual-written).
+            schemaVersion = SCHEMA_VERSION,
             coordinatorEpoch = long(m, "coordinatorEpoch") ?: 0L,
             subscriptionEpoch = long(m, "subscriptionEpoch") ?: 0L,
             profileGeneration = long(m, "profileGeneration") ?: 1L,

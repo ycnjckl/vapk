@@ -27,6 +27,8 @@ object SchedulerSnapshotCodec {
         out["profileGeneration"] = s.profileGeneration
         out["configVersion"] = s.configVersion
         out["configFingerprint"] = s.configFingerprint
+        out["ownerBootId"] = s.ownerBootId
+        out["ownerSessionId"] = s.ownerSessionId
         out["selectionVersion"] = s.selectionVersion
         out["fetchGeneration"] = s.fetchGeneration
         out["state"] = s.state.name
@@ -174,6 +176,8 @@ object SchedulerSnapshotCodec {
             profileGeneration = long(m, "profileGeneration") ?: 1L,
             configVersion = int(m, "configVersion") ?: 1,
             configFingerprint = str(m, "configFingerprint").orEmpty(),
+            ownerBootId = str(m, "ownerBootId").orEmpty(),
+            ownerSessionId = str(m, "ownerSessionId").orEmpty(),
             selectionVersion = long(m, "selectionVersion") ?: 0L,
             fetchGeneration = long(m, "fetchGeneration") ?: 0L,
             state = enumOr(m, "state", SchedulerState.IDLE),

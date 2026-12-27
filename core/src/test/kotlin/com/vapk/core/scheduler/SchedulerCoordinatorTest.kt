@@ -349,6 +349,49 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun abandonedPersistedSlotIsRecoveredWithoutPenalty() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val events = ArrayList<String>()
+        val snap = SchedulerSnapshot.create("s1", "p", now - 60_000L).apply {
+            state = SchedulerState.WARMUP
+            activeNodeKey = nodeA.uniqueKey()
+            warmupSlotsRemaining = 3
+            ownerSessionId = "old-session"
+            ownerBootId = "old-boot"
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY)
+            inFlight = InFlightSlot(
+                slotId = "old-slot",
+                nodeKey = nodeB.uniqueKey(),
+                token = 7L,
+                kind = SampleKind.ROUTINE,
+                role = SlotRole.NEW,
+                startedAtMs = now - 60_000L,
+                generation = 1L,
+                slotIntervalMs = 300_000L,
+                isNewQueue = true,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, _ -> events.add(event) },
+        )
+
+        val result = coord.tick(input(now, connected = false).copy(bootId = "new-boot"))
+
+        assertEquals("idle_disconnected", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(null, saved.inFlight)
+        assertEquals(3, saved.warmupSlotsRemaining)
+        assertTrue(saved.nextSlotDueAtMs >= now)
+        assertTrue(events.contains("slot_recovered_abandoned"))
+        assertTrue(saved.candidates.values.sumOf { it.failStreak } == 0)
+    }
+
+    @Test
     fun periodicSlotProbesConfirmsAndHotSwitchesToFasterCandidate() {
         val now = 100_000_000L
         val threeHours = 3 * 3_600_000L

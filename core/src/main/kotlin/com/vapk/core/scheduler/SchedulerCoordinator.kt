@@ -112,6 +112,7 @@ public class SchedulerCoordinator(
     private val diagnostics: DiagnosticsSink? = null,
     private val subscriptionService: String = "sub",
     private val allowActiveCalibrationProvider: () -> Boolean = { false },
+    private val sessionId: String = java.util.UUID.randomUUID().toString(),
 ) {
     @Volatile
     private var activeSignal: CancellationSignal? = null
@@ -287,6 +288,9 @@ public class SchedulerCoordinator(
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
+        snapshot.ownerSessionId = sessionId
+        if (input.bootId.isNotEmpty()) snapshot.ownerBootId = input.bootId
+        recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_refresh")
         if (!input.connected || !hasUsablePool || snapshot.activeNodeKey == null) {
             return runBootstrap(input, snapshot)
         }
@@ -320,6 +324,7 @@ public class SchedulerCoordinator(
         if (previous != null && previous != snapshot.activeNodeKey) {
             snapshot.activeNodeKey = previous
         }
+        snapshot.ownerSessionId = sessionId
         snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
         engine.recordFailoverResult(snapshot, successKey, true, nowMs)
         snapshot.state = SchedulerState.PROBING
@@ -366,6 +371,7 @@ public class SchedulerCoordinator(
             snapshot.candidates[nodeKey] = candidate
         }
         activeSignal?.cancel()
+        snapshot.ownerSessionId = sessionId
         snapshot.activeNodeKey = nodeKey
         snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
         if (store.loadAutoSelect()) snapshot.autoSelectedNodeKey = nodeKey
@@ -387,6 +393,34 @@ public class SchedulerCoordinator(
             mapOf("nodeId" to DiagnosticsPrivacy.stableShortHash(nodeKey), "nodeName" to candidate.node.name),
         )
         return true
+    }
+
+    private fun recoverAbandonedSlot(
+        snapshot: SchedulerSnapshot,
+        nowMs: Long,
+        bootId: String,
+        phase: String,
+    ) {
+        val slot = snapshot.inFlight ?: return
+        val sameOwner = snapshot.ownerSessionId == sessionId &&
+            (bootId.isEmpty() || snapshot.ownerBootId == bootId)
+        val reason = if (sameOwner) "abandoned_slot" else "process_or_boot_changed"
+        snapshot.inFlight = null
+        // Do not charge the node, do not consume a warmup slot, and do not catch up missed slots:
+        // schedule the next slot forward from now.
+        snapshot.nextSlotDueAtMs = nowMs + policy.slotOverflowGuardMs
+        snapshot.lastUpdatedAtMs = nowMs
+        emit(
+            "scheduler-events/1", "slot_recovered_abandoned",
+            mapOf(
+                "slotId" to slot.slotId,
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(slot.nodeKey),
+                "reason" to reason,
+                "phase" to phase,
+                "discardedOutcome" to SampleOutcome.DISCARDED_ABORTED.name,
+                "nextSlotDueAtMs" to snapshot.nextSlotDueAtMs,
+            ),
+        )
     }
 
     private fun runBootstrap(input: SchedulerTickInput, snapshot: SchedulerSnapshot): SchedulerTickResult {
@@ -646,6 +680,9 @@ public class SchedulerCoordinator(
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
+        recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "tick")
+        snapshot.ownerSessionId = sessionId
+        snapshot.ownerBootId = input.bootId
         snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
         if (!input.connected) {
             stopDeepWindow("vpn_disconnected")

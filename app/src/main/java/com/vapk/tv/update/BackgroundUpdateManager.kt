@@ -242,13 +242,7 @@ object BackgroundUpdateManager {
         )
     }
 
-    private fun buildTickInput(
-        context: Context,
-        subscriptionId: String,
-        profileId: String,
-        connected: Boolean,
-        manualRefresh: Boolean,
-    ): SchedulerTickInput {
+    private fun networkMeteredRoaming(context: Context): Pair<Boolean, Boolean> {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val activeCaps = runCatching { cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
         // While our VPN is the default network its capabilities may not mirror the underlying
@@ -270,6 +264,17 @@ object BackgroundUpdateManager {
         val roaming = if (Build.VERSION.SDK_INT >= 28) {
             caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false
         } else false
+        return metered to roaming
+    }
+
+    private fun buildTickInput(
+        context: Context,
+        subscriptionId: String,
+        profileId: String,
+        connected: Boolean,
+        manualRefresh: Boolean,
+    ): SchedulerTickInput {
+        val (metered, roaming) = networkMeteredRoaming(context)
         val dayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
         val bootId = runCatching {
             Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0).toString()
@@ -467,16 +472,18 @@ object BackgroundUpdateManager {
         if (!state.connected) return "请先连接 Vapk 后再开始深度诊断"
         val subId = state.subscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return "当前没有活动订阅"
         val nodeKey = state.activeNodeKey
-        schedulerExecutor.execute {
-            runCatching {
-                schedulerCoordinator.startDeepWindow(
-                    nowMs = System.currentTimeMillis(),
-                    nodeKey = nodeKey,
-                    nowElapsedMs = SystemClock.elapsedRealtime(),
-                    trigger = "manual",
-                )
-            }
-        }
+        val (metered, roaming) = networkMeteredRoaming(VapkRuntime.context())
+        val started = runCatching {
+            schedulerCoordinator.startDeepWindow(
+                nowMs = System.currentTimeMillis(),
+                nodeKey = nodeKey,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+                trigger = "manual",
+                isMetered = metered,
+                isRoaming = roaming,
+            )
+        }.getOrDefault(false)
+        if (!started) return "无法开始深度诊断：请确认诊断开关已开启，且当前非计量/漫游或测试预算充足"
         schedulerTick(VapkRuntime.context(), subId)
         return "已开始 15 分钟深度诊断（每 2 分钟采样当前节点，自动停止）"
     }

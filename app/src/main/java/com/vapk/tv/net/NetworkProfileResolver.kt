@@ -28,6 +28,7 @@ object NetworkProfileResolver {
         val interfaceName: String? = null,
         val subnets: List<String> = emptyList(),
         val gateways: List<String> = emptyList(),
+        val validated: Boolean = true,
     )
 
     data class AddressInfo(val address: InetAddress?, val prefixLength: Int)
@@ -56,6 +57,7 @@ object NetworkProfileResolver {
     /** Pure mapping from a usable snapshot to a resolution; never falls back to DEFAULT_PROFILE_ID. */
     fun resolutionOf(snapshot: Snapshot?): ProfileResolution {
         if (snapshot == null) return ProfileResolution.NoNetwork()
+        if (!snapshot.validated) return ProfileResolution.NoNetwork("unvalidated")
         val normalizedEmpty = snapshot.transport.isBlank() &&
             snapshot.interfaceName.isNullOrBlank() &&
             snapshot.subnets.all { it.isBlank() } &&
@@ -175,6 +177,7 @@ object NetworkProfileResolver {
 
     private fun isUsable(caps: NetworkCapabilities): Boolean =
         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
             !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
 
     private fun transportOf(caps: NetworkCapabilities): Pair<String, Int> = when {
@@ -202,6 +205,7 @@ object NetworkProfileResolver {
             interfaceName = interfaceName,
             subnets = subnets,
             gateways = gateways,
+            validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
         )
     }
 }

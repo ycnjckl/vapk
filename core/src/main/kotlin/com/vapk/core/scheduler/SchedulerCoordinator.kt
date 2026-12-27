@@ -1,6 +1,7 @@
 package com.vapk.core.scheduler
 
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.probe.CancellationSignal
@@ -225,9 +226,30 @@ public class SchedulerCoordinator(
         durationMinutes: Int = policy.deepWindowMinutes,
         nowElapsedMs: Long = 0L,
         trigger: String = "manual",
+        isMetered: Boolean = false,
+        isRoaming: Boolean = false,
     ): Boolean {
         if (!diagnosticsEnabledProvider() || !deepDiagnosticsAllowedProvider()) return false
+        if (isMetered && !policy.deepAllowedOnMetered) {
+            emit("scheduler-events/1", "deep_window_rejected", mapOf("reason" to "metered"))
+            return false
+        }
+        if (isRoaming && !policy.deepAllowedOnRoaming) {
+            emit("scheduler-events/1", "deep_window_rejected", mapOf("reason" to "roaming"))
+            return false
+        }
         val key = nodeKey ?: runtime.activeNodeKey() ?: return false
+        val snapshot = lastLoadedSnapshot
+        if (snapshot != null) {
+            val sub = store.loadSubscription(snapshot.subscriptionId)
+            if (sub != null && sub.quotaLimited) {
+                val budgetBytes = sub.dailyTestBudgetMb.coerceAtLeast(0).toLong() * 1024L * 1024L
+                if (budgetBytes <= 0L || snapshot.budget.usedBytes + policy.deepWindowReserveBytes > budgetBytes) {
+                    emit("scheduler-events/1", "deep_window_rejected", mapOf("reason" to "budget", "reserveBytes" to policy.deepWindowReserveBytes))
+                    return false
+                }
+            }
+        }
         val durationMs = durationMinutes.coerceAtLeast(1) * 60_000L
         deepUntilWallMs = nowMs + durationMs
         deepUntilElapsedMs = if (nowElapsedMs > 0L) nowElapsedMs + durationMs else 0L
@@ -405,7 +427,7 @@ public class SchedulerCoordinator(
                     "totalMs" to res.totalMs,
                     "errorClass" to res.errorClass.name,
                     "environment" to res.environment.name,
-                    "outcome" to if (res.complete) "COMMITTED" else if (res.errorClass == ErrorClass.CANCELLED) "DISCARDED_ABORTED" else "FAILED",
+                    "outcome" to if (res.complete) "COMMITTED" else "DISCARDED_ABORTED",
                     "complete" to res.complete,
                 ),
             )
@@ -433,9 +455,12 @@ public class SchedulerCoordinator(
             stateStore.deleteSchedulerSnapshot(input.subscriptionId, input.profileId)
             return SchedulerTickResult("subscription_deleted", message = "订阅已删除")
         }
+        if (store.currentProfileResolution() !is ProfileResolution.Resolved) {
+            return SchedulerTickResult("hold_network", message = "当前无可用网络或网络环境解析失败")
+        }
+        recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_refresh")
         snapshot.ownerSessionId = sessionId
         if (input.bootId.isNotEmpty()) snapshot.ownerBootId = input.bootId
-        recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_refresh")
         if (!input.connected || !hasUsablePool || snapshot.activeNodeKey == null) {
             return runBootstrap(input, snapshot)
         }
@@ -865,6 +890,15 @@ public class SchedulerCoordinator(
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
         recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "tick")
+        val resolution = store.currentProfileResolution()
+        if (input.profileId == NetworkProfile.DEFAULT_PROFILE_ID && resolution !is ProfileResolution.Resolved) {
+            stopDeepWindow("network_unresolved")
+            return if (input.connected) {
+                SchedulerTickResult("hold_network", message = "network profile unresolved")
+            } else {
+                SchedulerTickResult("idle_disconnected")
+            }
+        }
         snapshot.ownerSessionId = sessionId
         snapshot.ownerBootId = input.bootId
         snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
@@ -874,15 +908,26 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("idle_disconnected")
         }
-        val resolution = store.currentProfileResolution()
         if (resolution !is ProfileResolution.Resolved) {
             val wasPaused = snapshot.state == SchedulerState.PAUSED && snapshot.holdReason == HoldReason.NO_NETWORK
+            stopDeepWindow("network_unresolved")
             engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.NO_NETWORK, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
             emit(
                 "scheduler-events/1", "network_hold",
-                mapOf("resolution" to resolution.javaClass.simpleName, "holdReason" to HoldReason.NO_NETWORK.name),
+                mapOf(
+                    "resolution" to resolution.javaClass.simpleName,
+                    "reason" to when (resolution) {
+                        is ProfileResolution.NoNetwork -> resolution.reason.orEmpty()
+                        is ProfileResolution.Failed -> resolution.reason.orEmpty()
+                        else -> ""
+                    },
+                    "holdReason" to HoldReason.NO_NETWORK.name,
+                ),
             )
+            if (resolution is ProfileResolution.Failed) {
+                emit("scheduler-events/1", "network_resolve_failed", mapOf("error" to (resolution.reason ?: "unknown")))
+            }
             if (!wasPaused) {
                 emit("scheduler-events/1", "paused", mapOf("holdReason" to HoldReason.NO_NETWORK.name))
             }

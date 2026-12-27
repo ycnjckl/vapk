@@ -355,16 +355,15 @@ object DesktopController {
         val state = DesktopRuntime.state()
         if (!state.running) return "请先连接 Vapk 后再开始深度诊断"
         val nodeKey = state.activeNodeKey ?: return "当前没有活动节点"
-        schedulerExecutor.execute {
-            runCatching {
-                schedulerCoordinator.startDeepWindow(
-                    nowMs = System.currentTimeMillis(),
-                    nodeKey = nodeKey,
-                    nowElapsedMs = System.nanoTime() / 1_000_000L,
-                    trigger = "manual",
-                )
-            }
-        }
+        val started = runCatching {
+            schedulerCoordinator.startDeepWindow(
+                nowMs = System.currentTimeMillis(),
+                nodeKey = nodeKey,
+                nowElapsedMs = System.nanoTime() / 1_000_000L,
+                trigger = "manual",
+            )
+        }.getOrDefault(false)
+        if (!started) return "无法开始深度诊断：请确认诊断开关已开启，且测试预算充足"
         val sub = DesktopStore.activeSubscription()
         if (sub != null) schedulerTick(sub.id)
         return "已开始 15 分钟深度诊断（每 2 分钟采样当前节点，自动停止）"

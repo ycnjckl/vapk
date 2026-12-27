@@ -100,6 +100,20 @@ class NetworkProfileResolverTest {
     }
 
     @Test
+    fun unvalidatedNetworkIsNotResolvedForScheduling() {
+        val unvalidated = NetworkProfileResolver.Snapshot(
+            transport = "wifi",
+            interfaceName = "wlan0",
+            subnets = listOf("c0a80100/24"),
+            gateways = listOf("192.168.1.1"),
+            validated = false,
+        )
+        val result = NetworkProfileResolver.resolutionOf(unvalidated)
+        assertTrue(result is ProfileResolution.NoNetwork)
+        assertEquals("unvalidated", (result as ProfileResolution.NoNetwork).reason)
+    }
+
+    @Test
     fun resolutionDoesNotFoldEmptyNetworkIntoDefaultProfile() {
         assertTrue(NetworkProfileResolver.resolutionOf(null) is ProfileResolution.NoNetwork)
         assertTrue(NetworkProfileResolver.resolutionOf(NetworkProfileResolver.Snapshot()) is ProfileResolution.NoNetwork)

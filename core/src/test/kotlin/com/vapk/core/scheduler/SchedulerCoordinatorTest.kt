@@ -643,6 +643,27 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun deepWindowRejectsMeteredRoamingAndInsufficientQuotaBudgetAtStart() {
+        val now = 100_000_000L
+        val store = FakeStore(config(quota = true, budgetMb = 1))
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val coord = coordinator(store, stateStore, runtime)
+        assertFalse(coord.startDeepWindow(now, nodeA.uniqueKey(), nowElapsedMs = now, isMetered = true))
+        assertFalse(coord.startDeepWindow(now, nodeA.uniqueKey(), nowElapsedMs = now, isRoaming = true))
+
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            budget = DailyBudgetState("20261227", now, now, 1_000_000L, "boot")
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        // Quota-limited subscription with 1MB budget cannot reserve the 8-sample DEEP window.
+        val prefs = coordinator(store, stateStore, runtime)
+        prefs.tick(input(now, connected = true)) // loads lastLoadedSnapshot
+        assertFalse(prefs.startDeepWindow(now, nodeA.uniqueKey(), nowElapsedMs = now))
+    }
+
+    @Test
     fun deepWindowRespectsDiagnosticsSwitchesAndStopsWhenDisabled() {
         val now = 100_000_000L
         val store = FakeStore(config())

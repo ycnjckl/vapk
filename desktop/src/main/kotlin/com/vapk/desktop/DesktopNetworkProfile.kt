@@ -142,7 +142,7 @@ object DesktopNetworkProfile {
     private fun resolveSnapshot(): Snapshot {
         val interfaces = enumerateInterfaces()
         if (interfaces.isEmpty()) return Snapshot()
-        val routes = fetchDefaultRoutes()
+        val routes = fetchDefaultRoutes() ?: throw java.io.IOException("failed to resolve default route")
         val matched = interfaces.map { info ->
             val route = routes.firstOrNull { route ->
                 (route.interfaceName != null && route.interfaceName.equals(info.name, ignoreCase = true)) ||
@@ -202,12 +202,17 @@ object DesktopNetworkProfile {
         return out
     }
 
-    private fun fetchDefaultRoutes(): List<RouteEntry> {
+    private fun fetchDefaultRoutes(): List<RouteEntry>? {
         val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
-        return if (os.contains("win")) {
-            parseWindowsRoutePrint(runCommand("route", "print", "-4").orEmpty())
+        val output = if (os.contains("win")) {
+            runCommand("route", "print", "-4")
         } else {
-            parseIpRouteDefault(runCommand("ip", "route", "show", "default").orEmpty())
+            runCommand("ip", "route", "show", "default")
+        } ?: return null
+        return if (os.contains("win")) {
+            parseWindowsRoutePrint(output)
+        } else {
+            parseIpRouteDefault(output)
         }
     }
 

@@ -161,7 +161,7 @@ object BackgroundUpdateManager {
                 VapkVpnService.reloadWithPool(subscriptionId, profileId, pool, nodeKey)
             }
             if (!ok) return false
-            if (ActivePathChecker.check(3000)) {
+            if (ActivePathChecker.check()) {
                 VapkRuntime.update { it.copy(lastHealthHealthy = true) }
                 return true
             }
@@ -606,7 +606,7 @@ object BackgroundUpdateManager {
         }
         val ok = VapkVpnService.switchNode(nodeKey, profileId)
         if (!ok) return false
-        if (ActivePathChecker.check(3000)) {
+        if (ActivePathChecker.check()) {
             VapkRuntime.update { it.copy(lastHealthHealthy = true) }
             return true
         }

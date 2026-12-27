@@ -85,6 +85,48 @@ object UiKit {
             ).apply { topMargin = dp(context, 6) }
         }
 
+    /**
+     * Large two-level card used by the "节点与评分" list. Title is bold and prominent; subtitle
+     * holds status/test timestamps/endpoint details. Only pool nodes pass clickable=true.
+     */
+    fun nodeCard(
+        context: Context,
+        title: String,
+        subtitle: String,
+        titleColor: Int = TEXT,
+        clickable: Boolean = false,
+        onClick: (() -> Unit)? = null,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(context, 18), dp(context, 12), dp(context, 18), dp(context, 12))
+        background = focusableBackground(context)
+        minimumHeight = dp(context, 112)
+        isFocusable = clickable
+        isClickable = clickable
+        isFocusableInTouchMode = false
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(context, 8) }
+        addView(TextView(context).apply {
+            text = title
+            textSize = 19f
+            setTextColor(titleColor)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setLineSpacing(0f, 1.1f)
+        })
+        addView(TextView(context).apply {
+            text = subtitle
+            textSize = 14f
+            setTextColor(MUTED)
+            setLineSpacing(0f, 1.15f)
+            setPadding(0, dp(context, 4), 0, 0)
+        })
+        if (clickable && onClick != null) {
+            setOnClickListener { onClick() }
+        }
+    }
+
     fun actionButton(context: Context, label: String, onClick: () -> Unit): Button =
         button(context, label, null, onClick).apply {
             layoutParams = LinearLayout.LayoutParams(

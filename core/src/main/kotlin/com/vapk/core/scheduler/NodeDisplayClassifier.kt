@@ -1,0 +1,323 @@
+package com.vapk.core.scheduler
+
+import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.NodeScoreRecord
+import com.vapk.core.model.ProxyNode
+
+enum class NodeDisplayGroup(val title: String) {
+    POOL("进池（优选池）"),
+    ADMITTED("待测队列"),
+    PENDING_SCREEN("待筛选"),
+    TESTED("已测候选（未进池）"),
+    UNTESTED("未测候选"),
+}
+
+data class NodeDisplayItem(
+    val node: ProxyNode,
+    val nodeKey: String,
+    val group: NodeDisplayGroup,
+    val poolRank: Int? = null,
+    val active: Boolean = false,
+    val manualLocked: Boolean = false,
+    val inFlight: Boolean = false,
+    val inFlightKind: SampleKind? = null,
+    val status: String,
+    val detail: String,
+    val label: String,
+    val speedMbps: Double,
+    val latencyMs: Long,
+    val scoreValue: Double,
+    val eligible: Boolean,
+    val provisional: Boolean,
+    val stable: Boolean,
+    val confirmEligible: Boolean,
+    val sampledAtMs: Long,
+    val lastTestedAtMs: Long,
+    val screenedLatencyMs: Long?,
+    val quarantineUntilMs: Long,
+    val retestAfterMs: Long,
+    val source: NodeSource?,
+)
+
+data class NodeDisplaySection(
+    val group: NodeDisplayGroup,
+    val items: List<NodeDisplayItem>,
+)
+
+data class NodeDisplaySummary(
+    val totalCandidates: Int,
+    val poolCount: Int,
+    val admittedCount: Int,
+    val pendingCount: Int,
+    val testedCount: Int,
+    val untestedCount: Int,
+)
+
+data class NodeDisplayCatalog(
+    val sections: List<NodeDisplaySection>,
+    val summary: NodeDisplaySummary,
+) {
+    fun items(group: NodeDisplayGroup): List<NodeDisplayItem> =
+        sections.firstOrNull { it.group == group }?.items.orEmpty()
+}
+
+/**
+ * Shared pure classifier for the "节点与评分" page so Android and Windows show the same
+ * scheduler categories, status reasons, and test timestamps.
+ */
+object NodeDisplayClassifier {
+    fun classify(
+        snapshot: SchedulerSnapshot?,
+        pool: CandidatePool?,
+        scores: List<NodeScoreRecord>,
+        activeKey: String?,
+        manualKey: String?,
+        autoSelect: Boolean,
+        nowMs: Long,
+    ): NodeDisplayCatalog {
+        val candidates = snapshot?.candidates.orEmpty()
+        val scoreByKey = scores.associateBy { it.nodeKey }
+        val poolNodes = pool?.nodes.orEmpty()
+        val poolKeys = poolNodes.map { it.uniqueKey() }.toMutableSet()
+        val visiblePoolNodes = ArrayList<ProxyNode>()
+        val activePoolNode = activeKey?.let { candidates[it]?.node }
+        if (activePoolNode != null && activeKey !in poolKeys) {
+            visiblePoolNodes.add(activePoolNode)
+            poolKeys.add(activeKey)
+        }
+        visiblePoolNodes.addAll(poolNodes)
+        val uniquePoolNodes = visiblePoolNodes.distinctBy { it.uniqueKey() }
+        val assigned = HashSet<String>()
+
+        fun buildItem(
+            node: ProxyNode,
+            key: String,
+            group: NodeDisplayGroup,
+            poolRank: Int?,
+        ): NodeDisplayItem {
+            val candidate = candidates[key]
+            val record = scoreByKey[key]
+            val active = key == activeKey
+            val manual = !autoSelect && key == manualKey
+            val inFlight = snapshot?.inFlight?.nodeKey == key
+            val inFlightKind = if (inFlight) snapshot?.inFlight?.kind else null
+            val label = candidate?.lastLabel?.takeIf { it.isNotBlank() } ?: record?.label.orEmpty()
+            val speed = candidate?.lastDecisionSpeedMbps ?: record?.speedMbps ?: 0.0
+            val latency = candidate?.routineMedianLatencyMs?.takeIf { it > 0L }
+                ?: record?.latencyMs
+                ?: -1L
+            val scoreValue = candidate?.lastDecisionScore ?: record?.score ?: 0.0
+            val eligible = candidate?.lastEligible ?: record?.eligible ?: false
+            val provisional = candidate?.provisional ?: false
+            val stable = candidate?.lastStable ?: record?.stable ?: false
+            val confirmEligible = candidate?.confirmEligible ?: false
+            val lastTested = candidate?.lastTestedAtMs ?: record?.timestamp ?: 0L
+            val sampledAt = candidate?.lastDecisionAtMs?.takeIf { it > 0L }
+                ?: lastTested.takeIf { it > 0L }
+                ?: record?.timestamp?.takeIf { it > 0L }
+                ?: 0L
+            val quarantineUntil = candidate?.quarantineUntilMs ?: 0L
+            val retestAfter = candidate?.retestAfterMs ?: 0L
+            val screenedLatency = candidate?.screenedLatencyMs
+            val source = candidate?.source ?: if (group == NodeDisplayGroup.POOL) NodeSource.LEGACY else null
+            val quarantined = quarantineUntil > nowMs
+
+            val status: String
+            val detail: String
+            when {
+                quarantined -> {
+                    status = "隔离中"
+                    detail = quarantineReason(candidate?.lastQuarantineReason)
+                }
+                group == NodeDisplayGroup.POOL -> {
+                    status = when {
+                        active && manual -> "当前节点（手动锁定）"
+                        active && autoSelect -> "当前节点（自动）"
+                        active -> "当前节点"
+                        manual -> "优选池（手动锁定）"
+                        else -> "优选池"
+                    }
+                    detail = poolRank?.let { "优选池排名 #$it" } ?: "当前优选池"
+                }
+                group == NodeDisplayGroup.ADMITTED -> {
+                    if (inFlight) {
+                        status = when (inFlightKind) {
+                            SampleKind.CONFIRM -> "正在确认"
+                            SampleKind.ACTIVE_CALIBRATION -> "正在校准"
+                            else -> "正在测速"
+                        }
+                        detail = "调度槽位执行中"
+                    } else {
+                        status = "待测队列"
+                        detail = if (retestAfter > nowMs) "等待复测" else "等待测速"
+                    }
+                }
+                group == NodeDisplayGroup.PENDING_SCREEN -> {
+                    status = "待筛选"
+                    detail = screenedLatency?.let { "延迟筛选通过 ${it} ms，等待测速" } ?: "等待延迟筛选"
+                }
+                group == NodeDisplayGroup.TESTED -> {
+                    when {
+                        confirmEligible -> {
+                            status = "已确认候选"
+                            detail = "已有 CONFIRM 证据，等待切换条件满足"
+                        }
+                        eligible -> {
+                            status = "已测合格"
+                            detail = "未进入当前优选池（可能被更高分节点替换）"
+                        }
+                        provisional -> {
+                            status = "临时可用"
+                            detail = "低速临时可用（低于 2 Mbps C 线），未进池"
+                        }
+                        else -> {
+                            status = "已测未达标"
+                            detail = failureReason(candidate, record, speed, latency)
+                        }
+                    }
+                }
+                else -> {
+                    status = "未测候选"
+                    detail = when {
+                        screenedLatency != null -> "已通过延迟筛选 ${screenedLatency} ms，等待测速"
+                        source == NodeSource.FRESH -> "新订阅候选，等待筛选"
+                        else -> "等待筛选/测速"
+                    }
+                }
+            }
+            return NodeDisplayItem(
+                node = node,
+                nodeKey = key,
+                group = group,
+                poolRank = poolRank,
+                active = active,
+                manualLocked = manual,
+                inFlight = inFlight,
+                inFlightKind = inFlightKind,
+                status = status,
+                detail = detail,
+                label = label,
+                speedMbps = speed,
+                latencyMs = latency,
+                scoreValue = scoreValue,
+                eligible = eligible,
+                provisional = provisional,
+                stable = stable,
+                confirmEligible = confirmEligible,
+                sampledAtMs = sampledAt,
+                lastTestedAtMs = lastTested,
+                screenedLatencyMs = screenedLatency,
+                quarantineUntilMs = quarantineUntil,
+                retestAfterMs = retestAfter,
+                source = source,
+            )
+        }
+
+        val poolItems = uniquePoolNodes.mapIndexed { index, node ->
+            val key = node.uniqueKey()
+            assigned.add(key)
+            buildItem(node, key, NodeDisplayGroup.POOL, index + 1)
+        }
+
+        val admittedItems = ArrayList<NodeDisplayItem>()
+        for (key in snapshot?.admittedKeys.orEmpty()) {
+            if (key in assigned) continue
+            val candidate = candidates[key] ?: continue
+            assigned.add(key)
+            admittedItems.add(buildItem(candidate.node, key, NodeDisplayGroup.ADMITTED, null))
+        }
+
+        val pendingItems = ArrayList<NodeDisplayItem>()
+        for (key in snapshot?.screenedPending.orEmpty()) {
+            if (key in assigned) continue
+            val candidate = candidates[key] ?: continue
+            assigned.add(key)
+            pendingItems.add(buildItem(candidate.node, key, NodeDisplayGroup.PENDING_SCREEN, null))
+        }
+
+        val testedItems = ArrayList<NodeDisplayItem>()
+        val untestedItems = ArrayList<NodeDisplayItem>()
+        for (candidate in candidates.values) {
+            val key = candidate.nodeKey
+            if (key in assigned) continue
+            assigned.add(key)
+            val tested = candidate.lastTestedAtMs > 0L || candidate.lastDecisionAtMs > 0L
+            if (tested) {
+                testedItems.add(buildItem(candidate.node, key, NodeDisplayGroup.TESTED, null))
+            } else {
+                untestedItems.add(buildItem(candidate.node, key, NodeDisplayGroup.UNTESTED, null))
+            }
+        }
+        testedItems.sortWith(
+            compareByDescending<NodeDisplayItem> { it.eligible }
+                .thenByDescending { it.provisional }
+                .thenByDescending { it.scoreValue }
+                .thenByDescending { it.sampledAtMs }
+                .thenBy { it.node.name }
+                .thenBy { "${it.node.server}:${it.node.port}" },
+        )
+        untestedItems.sortWith(
+            compareBy<NodeDisplayItem> { it.screenedLatencyMs == null }
+                .thenBy { it.screenedLatencyMs ?: Long.MAX_VALUE }
+                .thenBy { it.node.name }
+                .thenBy { "${it.node.server}:${it.node.port}" },
+        )
+
+        val sections = listOf(
+            NodeDisplaySection(NodeDisplayGroup.POOL, poolItems),
+            NodeDisplaySection(NodeDisplayGroup.ADMITTED, admittedItems),
+            NodeDisplaySection(NodeDisplayGroup.PENDING_SCREEN, pendingItems),
+            NodeDisplaySection(NodeDisplayGroup.TESTED, testedItems),
+            NodeDisplaySection(NodeDisplayGroup.UNTESTED, untestedItems),
+        )
+        val summary = NodeDisplaySummary(
+            totalCandidates = maxOf(candidates.size, poolItems.size),
+            poolCount = poolItems.size,
+            admittedCount = admittedItems.size,
+            pendingCount = pendingItems.size,
+            testedCount = testedItems.size,
+            untestedCount = untestedItems.size,
+        )
+        return NodeDisplayCatalog(sections, summary)
+    }
+
+    private fun quarantineReason(raw: String?): String = when (raw) {
+        "probe_failure" -> "连续测速失败，等待隔离结束后复测"
+        "low_speed" -> "连续低速，等待隔离结束后复测"
+        "quarantine_retry_low" -> "隔离复测仍低速"
+        "health_failover" -> "健康检查失败触发回退"
+        null, "" -> "节点暂时不可用，等待隔离结束后复测"
+        else -> raw
+    }
+
+    private fun failureReason(
+        candidate: NodeCandidateState?,
+        record: NodeScoreRecord?,
+        speedMbps: Double,
+        latencyMs: Long,
+    ): String {
+        val raw = record?.reason.orEmpty().trim()
+        if (raw.isNotEmpty() && raw != "ok" && raw != "quarantined") return translateReason(raw)
+        if (speedMbps <= 0.0) return "无有效下载样本"
+        if (latencyMs <= 0L) return "延迟样本缺失"
+        if (latencyMs > 2_000L) return "延迟超过 2000 ms"
+        if (speedMbps < 2.0) return "速度低于 2 Mbps"
+        if (candidate != null && candidate.successRateRecent < 0.80) return "成功率低于 80%"
+        return "综合评分未达标"
+    }
+
+    private fun translateReason(raw: String): String =
+        raw.split(';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("；") { part ->
+                when (part) {
+                    "no download sample" -> "无有效下载样本"
+                    "speed below minimum" -> "速度低于最低要求"
+                    "latency exceeds limit or missing" -> "延迟超限或缺失"
+                    "success rate below minimum" -> "成功率低于最低阈值"
+                    "ok" -> "正常"
+                    else -> part
+                }
+            }
+}

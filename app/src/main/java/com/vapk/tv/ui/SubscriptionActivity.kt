@@ -261,23 +261,12 @@ class SubscriptionActivity : Activity() {
             setOnFocusChangeListener { _, focused -> setTextColor(if (focused) 0xFFFFFFFF.toInt() else UiKit.TEXT) }
         }
         advanced.addView(quotaCheck)
-        advanced.addView(helper("开启后会减少重复刷新和测速，更省流量；没有流量限制的订阅不要开启。"))
+        advanced.addView(helper("开启后会降低刷新/测速频率并受每日测速预算保护，更省流量；没有流量限制的订阅不要开启。拉取周期在“设置 → 刷新间隔”中统一控制。"))
 
         val quotaFields = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (quotaCheck.isChecked) View.VISIBLE else View.GONE
         }
-        quotaFields.addView(fieldLabel("缓存刷新间隔（小时）"))
-        val intervalEdit = EditText(this).apply {
-            hint = "默认 12"
-            setText((existing?.updateIntervalHours ?: 12).toString())
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setTextColor(UiKit.TEXT)
-            setHintTextColor(UiKit.MUTED)
-        }
-        quotaFields.addView(intervalEdit)
-        quotaFields.addView(helper("开启省流量模式后，多久才重新拉取一次订阅，默认 12 小时。"))
-
         quotaFields.addView(fieldLabel("每日测速流量上限（MB）"))
         val budgetEdit = EditText(this).apply {
             hint = "默认 100"
@@ -306,7 +295,6 @@ class SubscriptionActivity : Activity() {
                     return@setPositiveButton
                 }
                 val refresh = refreshEdit.text.toString().toIntOrNull()?.coerceIn(SubscriptionConfig.MIN_REFRESH_COUNT, SubscriptionConfig.MAX_REFRESH_COUNT) ?: 1
-                val interval = intervalEdit.text.toString().toIntOrNull()?.coerceIn(1, 168) ?: 12
                 val ruleMode: RuleMode
                 val preserveProviderRules: Boolean
                 when (ruleSpinner.selectedItemPosition) {
@@ -331,7 +319,9 @@ class SubscriptionActivity : Activity() {
                     name = name,
                     url = url,
                     refreshCount = refresh,
-                    updateIntervalHours = interval,
+                    // Legacy field retained for compatibility; the incremental scheduler uses
+                    // the global refreshIntervalMinutes setting instead.
+                    updateIntervalHours = existing?.updateIntervalHours ?: 12,
                     ruleMode = ruleMode,
                     quotaLimited = quotaCheck.isChecked,
                     dailyTestBudgetMb = budgetEdit.text.toString().toIntOrNull()?.coerceIn(1, 2000) ?: 100,

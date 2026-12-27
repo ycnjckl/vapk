@@ -1,5 +1,6 @@
 package com.vapk.tv.xray
 
+import com.vapk.core.config.HealthDefaults
 import com.vapk.core.net.SocksHttpClient
 
 /**
@@ -10,7 +11,7 @@ object ActivePathChecker {
     private const val SOCKS_PORT = 10808
     private const val PROBE_URL = "http://cp.cloudflare.com/generate_204"
 
-    fun check(timeoutMs: Int = 3000): Boolean {
+    fun check(timeoutMs: Int = HealthDefaults.TIMEOUT_MS.toInt()): Boolean {
         return try {
             val res = SocksHttpClient.request(
                 socksPort = SOCKS_PORT,

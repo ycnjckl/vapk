@@ -1,6 +1,7 @@
 package com.vapk.desktop
 
 import com.vapk.core.config.DesktopXrayBuildRequest
+import com.vapk.core.config.HealthDefaults
 import com.vapk.core.config.XrayConfigBuilder
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
@@ -1014,7 +1015,7 @@ object DesktopController {
         throw IOException("Xray 核心启动超时（端口 $port）" + if (tail.isBlank()) "" else "\n$tail")
     }
 
-    private fun healthCheck(prefs: DesktopPrefs, timeoutMs: Int = 5000): Boolean {
+    private fun healthCheck(prefs: DesktopPrefs, timeoutMs: Int = HealthDefaults.TIMEOUT_MS.toInt()): Boolean {
         return try {
             val res = SocksHttpClient.request(
                 socksPort = prefs.socksPort,
@@ -1033,119 +1034,132 @@ object DesktopController {
         stopPeriodic()
         val ex = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "vapk-periodic").apply { isDaemon = true } }
         periodic = ex
-        ex.scheduleWithFixedDelay({
-            val taskGeneration = lifecycleGeneration.get()
-            try {
-                // Never health-failover while a refresh is probing; probes can make the active
-                // path look temporarily dead and used to switch nodes mid-refresh.
-                if (!isLifecycleAlive(taskGeneration) ||
-                    DesktopRuntime.state().updateRunning || schedulerActive || refreshQueued.get()
-                ) {
-                    return@scheduleWithFixedDelay
-                }
-                val resolution = DesktopNetworkProfile.resolveProfile()
-                val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
-                    ?: return@scheduleWithFixedDelay
-                if (profileId != activeProfileId) {
-                    val previousProfileId = activeProfileId
-                    val accepted = synchronized(lifecycleLock) {
-                        if (!isLifecycleAlive(taskGeneration)) {
-                            false
-                        } else {
-                            // Drop the old profile's pool before switching: its nodes must never be
-                            // used for failover or demotion under the new profile.
-                            activeProfileId = profileId
-                            activePool = null
-                            activePoolProfileId = null
-                            healthFailures = 0
-                            synchronized(recentHealthLatencies) { recentHealthLatencies.clear() }
-                            true
-                        }
-                    }
-                    if (!accepted) return@scheduleWithFixedDelay
-                    emitDiagnostic(
-                        "network-events/1", "network_event",
-                        mapOf(
-                            "source" to "desktop_poll",
-                            "resolutionStatus" to "RESOLVED",
-                            "profileIdBefore" to (previousProfileId ?: ""),
-                            "profileIdAfter" to profileId,
-                            "callbackKind" to "profile_changed",
-                        ),
-                    )
-                    val hasOwnPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
-                        ?.nodes?.isNotEmpty() == true
-                    handleProfileChange(subscriptionId, profileId, taskGeneration)
-                    if (hasOwnPool && isLifecycleAlive(taskGeneration)) {
-                        maybeRefreshIfStale(subscriptionId, taskGeneration)
-                    }
-                    return@scheduleWithFixedDelay
-                }
-                val prefs = DesktopStore.loadPrefs()
-                val activeKeyBefore = DesktopRuntime.state().activeNodeKey
-                val activeNameBefore = DesktopRuntime.state().activeNodeName
-                val healthStarted = System.currentTimeMillis()
-                val healthy = healthCheck(prefs, 5000)
-                if (!isLifecycleAlive(taskGeneration)) return@scheduleWithFixedDelay
-                DesktopRuntime.update { it.copy(lastHealthHealthy = healthy) }
-                val healthMs = (System.currentTimeMillis() - healthStarted).coerceAtLeast(0L)
-                if (healthy) healthFailures = 0 else healthFailures += 1
-                val failuresForEvent = healthFailures
-                var healthAction = "none"
-                if (!healthy) {
-                    if (healthFailures < 2) {
-                        // Require consecutive failures before a disruptive pool failover; a single
-                        // 5s timeout may be transient congestion.
-                        healthAction = "retry_pending"
-                    } else {
-                        val failedKey = DesktopRuntime.state().activeNodeKey
-                        val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey, taskGeneration)
-                        if (fallback) {
-                            healthAction = "failover_started"
-                        } else {
-                            healthAction = "refresh_requested"
-                            if (isLifecycleAlive(taskGeneration)) {
-                                requestProfileRefresh(subscriptionId, profileId, taskGeneration)
+        fun scheduleNext(delayMs: Long) {
+            if (periodic !== ex || ex.isShutdown) return
+            runCatching {
+                ex.schedule({
+                    val taskGeneration = lifecycleGeneration.get()
+                    var nextDelayMs = HealthDefaults.PERIOD_MS
+                    try {
+                        // Never health-failover while a refresh is probing; probes can make the active
+                        // path look temporarily dead and used to switch nodes mid-refresh.
+                        if (isLifecycleAlive(taskGeneration) &&
+                            !(DesktopRuntime.state().updateRunning || schedulerActive || refreshQueued.get())
+                        ) {
+                            val resolution = DesktopNetworkProfile.resolveProfile()
+                            val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
+                            if (profileId != null) {
+                                if (profileId != activeProfileId) {
+                                    val previousProfileId = activeProfileId
+                                    val accepted = synchronized(lifecycleLock) {
+                                        if (!isLifecycleAlive(taskGeneration)) {
+                                            false
+                                        } else {
+                                            // Drop the old profile's pool before switching: its nodes must never be
+                                            // used for failover or demotion under the new profile.
+                                            activeProfileId = profileId
+                                            activePool = null
+                                            activePoolProfileId = null
+                                            healthFailures = 0
+                                            synchronized(recentHealthLatencies) { recentHealthLatencies.clear() }
+                                            true
+                                        }
+                                    }
+                                    if (accepted) {
+                                        emitDiagnostic(
+                                            "network-events/1", "network_event",
+                                            mapOf(
+                                                "source" to "desktop_poll",
+                                                "resolutionStatus" to "RESOLVED",
+                                                "profileIdBefore" to (previousProfileId ?: ""),
+                                                "profileIdAfter" to profileId,
+                                                "callbackKind" to "profile_changed",
+                                            ),
+                                        )
+                                        val hasOwnPool = DesktopStore.loadProfilePool(subscriptionId, profileId)
+                                            ?.nodes?.isNotEmpty() == true
+                                        handleProfileChange(subscriptionId, profileId, taskGeneration)
+                                        if (hasOwnPool && isLifecycleAlive(taskGeneration)) {
+                                            maybeRefreshIfStale(subscriptionId, taskGeneration)
+                                        }
+                                    }
+                                } else {
+                                    val prefs = DesktopStore.loadPrefs()
+                                    val activeKeyBefore = DesktopRuntime.state().activeNodeKey
+                                    val activeNameBefore = DesktopRuntime.state().activeNodeName
+                                    val healthStarted = System.currentTimeMillis()
+                                    val healthy = healthCheck(prefs)
+                                    if (isLifecycleAlive(taskGeneration)) {
+                                        DesktopRuntime.update { it.copy(lastHealthHealthy = healthy) }
+                                        val healthMs = (System.currentTimeMillis() - healthStarted).coerceAtLeast(0L)
+                                        if (healthy) healthFailures = 0 else healthFailures += 1
+                                        val failuresForEvent = healthFailures
+                                        var healthAction = "none"
+                                        if (!healthy) {
+                                            if (healthFailures < 2) {
+                                                // Require consecutive failures before a disruptive pool failover;
+                                                // retry quickly after the first failure instead of waiting 60s.
+                                                healthAction = "retry_pending"
+                                                nextDelayMs = HealthDefaults.RETRY_AFTER_FIRST_FAILURE_MS
+                                            } else {
+                                                val failedKey = DesktopRuntime.state().activeNodeKey
+                                                val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey, taskGeneration)
+                                                if (fallback) {
+                                                    healthAction = "failover_started"
+                                                } else {
+                                                    healthAction = "refresh_requested"
+                                                    if (isLifecycleAlive(taskGeneration)) {
+                                                        requestProfileRefresh(subscriptionId, profileId, taskGeneration)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        val sortedRecent = synchronized(recentHealthLatencies) { recentHealthLatencies.sorted() }
+                                        val baselineMedianMs = when {
+                                            sortedRecent.isEmpty() -> 0L
+                                            sortedRecent.size % 2 == 1 -> sortedRecent[sortedRecent.size / 2]
+                                            else -> (sortedRecent[sortedRecent.size / 2 - 1] + sortedRecent[sortedRecent.size / 2]) / 2L
+                                        }
+                                        emitDiagnostic(
+                                            "health/1", "active_health",
+                                            mapOf(
+                                                "healthy" to healthy,
+                                                "latencyMs" to healthMs,
+                                                "timeoutMs" to HealthDefaults.TIMEOUT_MS.toInt(),
+                                                "consecutiveFailures" to failuresForEvent,
+                                                "action" to healthAction,
+                                                "activeNodeId" to (activeKeyBefore?.let {
+                                                    DiagnosticsPrivacy.stableShortHash(it)
+                                                } ?: ""),
+                                                "activeNodeName" to activeNameBefore,
+                                                "errorClass" to if (healthy) "NONE" else "HEALTH_FAILED",
+                                                "baselineMedianMs" to baselineMedianMs,
+                                                "duringProbeWindow" to false,
+                                            ),
+                                        )
+                                        synchronized(recentHealthLatencies) {
+                                            recentHealthLatencies.addLast(healthMs.coerceAtMost(HealthDefaults.BASELINE_SAMPLE_CAP_MS))
+                                            while (recentHealthLatencies.size > 20) recentHealthLatencies.removeFirst()
+                                        }
+                                        if (!healthy && failuresForEvent >= 2 &&
+                                            (healthAction == "failover_started" || healthAction == "refresh_requested")
+                                        ) {
+                                            healthFailures = 0
+                                        }
+                                        if (isLifecycleAlive(taskGeneration)) maybeRefreshIfStale(subscriptionId, taskGeneration)
+                                    }
+                                }
                             }
                         }
+                    } catch (_: Throwable) {
+                        nextDelayMs = HealthDefaults.PERIOD_MS
+                    } finally {
+                        if (periodic === ex && !ex.isShutdown) scheduleNext(nextDelayMs)
                     }
-                }
-                val sortedRecent = synchronized(recentHealthLatencies) { recentHealthLatencies.sorted() }
-                val baselineMedianMs = when {
-                    sortedRecent.isEmpty() -> 0L
-                    sortedRecent.size % 2 == 1 -> sortedRecent[sortedRecent.size / 2]
-                    else -> (sortedRecent[sortedRecent.size / 2 - 1] + sortedRecent[sortedRecent.size / 2]) / 2L
-                }
-                emitDiagnostic(
-                    "health/1", "active_health",
-                    mapOf(
-                        "healthy" to healthy,
-                        "latencyMs" to healthMs,
-                        "timeoutMs" to 5000,
-                        "consecutiveFailures" to failuresForEvent,
-                        "action" to healthAction,
-                        "activeNodeId" to (activeKeyBefore?.let {
-                            DiagnosticsPrivacy.stableShortHash(it)
-                        } ?: ""),
-                        "activeNodeName" to activeNameBefore,
-                        "errorClass" to if (healthy) "NONE" else "HEALTH_FAILED",
-                        "baselineMedianMs" to baselineMedianMs,
-                        "duringProbeWindow" to false,
-                    ),
-                )
-                synchronized(recentHealthLatencies) {
-                    recentHealthLatencies.addLast(healthMs.coerceAtMost(5000L))
-                    while (recentHealthLatencies.size > 20) recentHealthLatencies.removeFirst()
-                }
-                if (!healthy && failuresForEvent >= 2 &&
-                    (healthAction == "failover_started" || healthAction == "refresh_requested")
-                ) {
-                    healthFailures = 0
-                }
-                if (isLifecycleAlive(taskGeneration)) maybeRefreshIfStale(subscriptionId, taskGeneration)
-            } catch (_: Throwable) {
+                }, delayMs, TimeUnit.MILLISECONDS)
             }
-        }, 5, 60, TimeUnit.SECONDS)
+        }
+        scheduleNext(HealthDefaults.WINDOWS_INITIAL_DELAY_MS)
     }
 
     private fun handleProfileChange(

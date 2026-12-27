@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import com.vapk.core.config.HealthDefaults
 import com.vapk.core.config.XrayBuildRequest
 import com.vapk.core.config.XrayBuildResult
 import com.vapk.core.model.CandidatePool
@@ -353,7 +354,7 @@ class VapkVpnService : VpnService() {
         Thread(Runnable {
             var updateStateRaised = false
             try {
-            var healthy = ActivePathChecker.check(3000)
+            var healthy = ActivePathChecker.check()
             var effectiveKey = selectedKey
             var abortedForProfileChange = false
             if (healthy) {
@@ -389,7 +390,7 @@ class VapkVpnService : VpnService() {
                     val switched = switchToNodeKey(next, profileId)
                     if (switched) {
                         Thread.sleep(300)
-                        if (ActivePathChecker.check(3000)) {
+                        if (ActivePathChecker.check()) {
                             if (!profileMatches(profileId)) {
                                 abortedForProfileChange = true
                                 break
@@ -686,101 +687,113 @@ class VapkVpnService : VpnService() {
         periodicScheduler = executor
         var healthFailures = 0
         val recentHealthLatencies = java.util.ArrayDeque<Long>()
-        executor.scheduleWithFixedDelay({
-            try {
-                if (stopping || !isConnected()) return@scheduleWithFixedDelay
-                val resolution = NetworkProfileResolver.resolveProfile(applicationContext)
-                val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
-                    ?: return@scheduleWithFixedDelay
-                if (profileId != activeProfileId) {
-                    activeProfileId = profileId
-                    activePool = null
-                    activePoolProfileId = null
-                    activeTagsByKey = emptyMap()
-                    VapkRuntime.update {
-                        it.copy(
-                            activePool = null,
-                            tagsByNodeKey = emptyMap(),
-                            nodeKeyByTag = emptyMap(),
-                        )
-                    }
-                    healthFailures = 0
-                    recentHealthLatencies.clear()
-                    val hasOwnPool = AppRepository.loadProfilePool(subscriptionId, profileId)
-                        ?.nodes?.isNotEmpty() == true
-                    handleProfileChange(subscriptionId, profileId)
-                    if (hasOwnPool) BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
-                    return@scheduleWithFixedDelay
-                }
-                // Never run health failover while a full refresh is probing nodes: the probes use
-                // CPU/network and can make the active-path check look temporarily dead, which used
-                // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
-                if (VapkRuntime.state().updateRunning || BackgroundUpdateManager.isRefreshActive()) return@scheduleWithFixedDelay
-                val healthStarted = SystemClock.elapsedRealtime()
-                val activeKeyBefore = activeNodeKey
-                val activeNameBefore = VapkRuntime.state().activeNodeName
-                val healthy = ActivePathChecker.check(3000)
-                val healthDurationMs = (SystemClock.elapsedRealtime() - healthStarted).coerceAtLeast(0L)
-                VapkRuntime.update { it.copy(lastHealthHealthy = healthy) }
-                if (healthy) healthFailures = 0 else healthFailures += 1
-                val failuresForEvent = healthFailures
-                var healthAction = "none"
-                if (!healthy) {
-                    if (healthFailures < 2) {
-                        // A single 3s timeout can be transient congestion; wait for the next
-                        // periodic check before ordering a disruptive pool failover.
-                        healthAction = "retry_pending"
-                    } else {
-                        // Confirmed consecutive failures: try the next nodes in the persisted
-                        // ordered pool immediately so a TV that is playing video recovers without
-                        // waiting for the next full refresh.
-                        val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
-                        if (fallbackKey != null) {
-                            healthAction = "failover_started"
-                        } else {
-                            healthAction = "refresh_requested"
-                            BackgroundUpdateManager.refreshWithCooldown(
-                                applicationContext,
-                                subscriptionId,
-                                profileId,
-                            )
+        fun scheduleNext(delayMs: Long) {
+            if (stopping || periodicScheduler !== executor || executor.isShutdown) return
+            runCatching {
+                executor.schedule({
+                    var nextDelayMs = HealthDefaults.PERIOD_MS
+                    try {
+                        if (!stopping && isConnected()) {
+                            val resolution = NetworkProfileResolver.resolveProfile(applicationContext)
+                            val profileId = (resolution as? ProfileResolution.Resolved)?.profileId
+                            if (profileId != null) {
+                                if (profileId != activeProfileId) {
+                                    activeProfileId = profileId
+                                    activePool = null
+                                    activePoolProfileId = null
+                                    activeTagsByKey = emptyMap()
+                                    VapkRuntime.update {
+                                        it.copy(
+                                            activePool = null,
+                                            tagsByNodeKey = emptyMap(),
+                                            nodeKeyByTag = emptyMap(),
+                                        )
+                                    }
+                                    healthFailures = 0
+                                    recentHealthLatencies.clear()
+                                    val hasOwnPool = AppRepository.loadProfilePool(subscriptionId, profileId)
+                                        ?.nodes?.isNotEmpty() == true
+                                    handleProfileChange(subscriptionId, profileId)
+                                    if (hasOwnPool) BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
+                                } else if (!(VapkRuntime.state().updateRunning || BackgroundUpdateManager.isRefreshActive())) {
+                                    // Never run health failover while a full refresh is probing nodes:
+                                    // probes can make the active path look temporarily dead.
+                                    val healthStarted = SystemClock.elapsedRealtime()
+                                    val activeKeyBefore = activeNodeKey
+                                    val activeNameBefore = VapkRuntime.state().activeNodeName
+                                    val healthy = ActivePathChecker.check()
+                                    val healthDurationMs = (SystemClock.elapsedRealtime() - healthStarted).coerceAtLeast(0L)
+                                    VapkRuntime.update { it.copy(lastHealthHealthy = healthy) }
+                                    if (healthy) healthFailures = 0 else healthFailures += 1
+                                    val failuresForEvent = healthFailures
+                                    var healthAction = "none"
+                                    if (!healthy) {
+                                        if (healthFailures < 2) {
+                                            // First failure is often transient: retry quickly instead of
+                                            // leaving a broken path until the next 60s check.
+                                            healthAction = "retry_pending"
+                                            nextDelayMs = HealthDefaults.RETRY_AFTER_FIRST_FAILURE_MS
+                                        } else {
+                                            // Confirmed consecutive failures: try the next nodes in the
+                                            // persisted ordered pool immediately.
+                                            val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
+                                            if (fallbackKey != null) {
+                                                healthAction = "failover_started"
+                                            } else {
+                                                healthAction = "refresh_requested"
+                                                BackgroundUpdateManager.refreshWithCooldown(
+                                                    applicationContext,
+                                                    subscriptionId,
+                                                    profileId,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val sortedRecent = recentHealthLatencies.sorted()
+                                    val baselineMedianMs = when {
+                                        sortedRecent.isEmpty() -> 0L
+                                        sortedRecent.size % 2 == 1 -> sortedRecent[sortedRecent.size / 2]
+                                        else -> (sortedRecent[sortedRecent.size / 2 - 1] + sortedRecent[sortedRecent.size / 2]) / 2L
+                                    }
+                                    BackgroundUpdateManager.emitDiagnostic(
+                                        "health/1", "active_health",
+                                        mapOf(
+                                            "healthy" to healthy,
+                                            "latencyMs" to healthDurationMs,
+                                            "timeoutMs" to HealthDefaults.TIMEOUT_MS.toInt(),
+                                            "consecutiveFailures" to failuresForEvent,
+                                            "action" to healthAction,
+                                            "activeNodeId" to (activeKeyBefore?.let {
+                                                com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(it)
+                                            } ?: ""),
+                                            "activeNodeName" to activeNameBefore,
+                                            "errorClass" to if (healthy) "NONE" else "HEALTH_FAILED",
+                                            "baselineMedianMs" to baselineMedianMs,
+                                            "duringProbeWindow" to false,
+                                        ),
+                                    )
+                                    recentHealthLatencies.addLast(healthDurationMs.coerceAtMost(HealthDefaults.BASELINE_SAMPLE_CAP_MS))
+                                    while (recentHealthLatencies.size > 20) recentHealthLatencies.removeFirst()
+                                    if (!healthy && failuresForEvent >= 2 &&
+                                        (healthAction == "failover_started" || healthAction == "refresh_requested")
+                                    ) {
+                                        healthFailures = 0
+                                    }
+                                    BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        nextDelayMs = HealthDefaults.PERIOD_MS
+                    } finally {
+                        if (!stopping && periodicScheduler === executor && !executor.isShutdown) {
+                            scheduleNext(nextDelayMs)
                         }
                     }
-                }
-                val sortedRecent = recentHealthLatencies.sorted()
-                val baselineMedianMs = when {
-                    sortedRecent.isEmpty() -> 0L
-                    sortedRecent.size % 2 == 1 -> sortedRecent[sortedRecent.size / 2]
-                    else -> (sortedRecent[sortedRecent.size / 2 - 1] + sortedRecent[sortedRecent.size / 2]) / 2L
-                }
-                BackgroundUpdateManager.emitDiagnostic(
-                    "health/1", "active_health",
-                    mapOf(
-                        "healthy" to healthy,
-                        "latencyMs" to healthDurationMs,
-                        "timeoutMs" to 3000,
-                        "consecutiveFailures" to failuresForEvent,
-                        "action" to healthAction,
-                        "activeNodeId" to (activeKeyBefore?.let {
-                            com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(it)
-                        } ?: ""),
-                        "activeNodeName" to activeNameBefore,
-                        "errorClass" to if (healthy) "NONE" else "HEALTH_FAILED",
-                        "baselineMedianMs" to baselineMedianMs,
-                        "duringProbeWindow" to false,
-                    ),
-                )
-                recentHealthLatencies.addLast(healthDurationMs.coerceAtMost(3000L))
-                while (recentHealthLatencies.size > 20) recentHealthLatencies.removeFirst()
-                if (!healthy && failuresForEvent >= 2 &&
-                    (healthAction == "failover_started" || healthAction == "refresh_requested")
-                ) {
-                    healthFailures = 0
-                }
-                BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
-            } catch (_: Throwable) {
+                }, delayMs, TimeUnit.MILLISECONDS)
             }
-        }, 2, 1, TimeUnit.MINUTES)
+        }
+        scheduleNext(HealthDefaults.ANDROID_INITIAL_DELAY_MS)
     }
 
     /**
@@ -867,7 +880,7 @@ class VapkVpnService : VpnService() {
                 }
                 Thread.sleep(300)
                 if (!profileMatches(profileId)) return null
-                if (ActivePathChecker.check(3000)) {
+                if (ActivePathChecker.check()) {
                     if (!profileMatches(profileId)) return null
                     recordAutoSelection(subscriptionId, key)
                     // Remove failed nodes so the healthy fallback is now rank #1 of the persisted pool

@@ -3,6 +3,9 @@ package com.vapk.desktop
 import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.RuleMode
 import com.vapk.core.net.SocksHttpClient
+import com.vapk.core.scheduler.NodeDisplayClassifier
+import com.vapk.core.scheduler.NodeDisplayGroup
+import com.vapk.core.scheduler.NodeSource
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.awt.BorderLayout
@@ -662,12 +665,9 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val advanced = Ui.panel().apply { isVisible = false }
         val refreshField = Ui.field((existing?.refreshCount ?: 1).toString())
         val quotaCheck = Ui.checkBox("这是按流量计费的订阅（省流量模式）", existing?.quotaLimited ?: false)
-        val intervalField = Ui.field((existing?.updateIntervalHours ?: 12).toString())
         val budgetField = Ui.field((existing?.dailyTestBudgetMb ?: 100).toString())
         val quotaPanel = Ui.panel()
-        quotaPanel.add(Ui.fieldBlock("缓存刷新间隔（小时）", intervalField, "开启省流量模式后，多久才重新拉取一次订阅，默认 12 小时。"))
-        quotaPanel.add(Ui.spacer(4))
-        quotaPanel.add(Ui.fieldBlock("每日测速流量上限（MB）", budgetField, "省流量模式下，每天用于测速的流量上限，默认 100 MB。"))
+        quotaPanel.add(Ui.fieldBlock("每日测速流量上限（MB）", budgetField, "省流量模式下，每天用于测速的流量上限，默认 100 MB；刷新周期以设置中的自动刷新间隔为准。"))
         quotaPanel.isVisible = quotaCheck.isSelected
         quotaCheck.addActionListener {
             quotaPanel.isVisible = quotaCheck.isSelected
@@ -677,7 +677,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advanced.add(Ui.fieldBlock("刷新次数", refreshField, "每轮向服务商请求的次数。优选池会保留历史最优节点并逐轮合并测试，一般保持 1 即可。"))
         advanced.add(Ui.spacer(4))
         advanced.add(quotaCheck)
-        advanced.add(Ui.hint("开启后会减少重复刷新和测速，更省流量；没有流量限制的订阅不要开启。"))
+        advanced.add(Ui.hint("开启后会降低刷新/测速频率并受每日测速预算保护，更省流量；没有流量限制的订阅不要开启。拉取周期在“设置”里统一控制。"))
         advanced.add(quotaPanel)
 
         val advancedToggle = Ui.checkBox("更多选项（一般不用改）")
@@ -709,7 +709,9 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                 name = name,
                 url = url,
                 refreshCount = refreshField.text.trim().toIntOrNull()?.coerceIn(1, 10) ?: 1,
-                updateIntervalHours = intervalField.text.trim().toIntOrNull()?.coerceIn(1, 168) ?: 12,
+                // Legacy field retained for compatibility; the incremental scheduler uses
+                // the global refreshIntervalMinutes setting instead.
+                updateIntervalHours = existing?.updateIntervalHours ?: 12,
                 ruleMode = ruleMode,
                 quotaLimited = quotaCheck.isSelected,
                 dailyTestBudgetMb = budgetField.text.trim().toIntOrNull()?.coerceIn(1, 2000) ?: 100,
@@ -743,7 +745,6 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val prefs = DesktopStore.loadPrefs()
         val pool = sub?.let { DesktopStore.loadPool(it.id) }
         val scores = sub?.let { DesktopStore.loadScores(it.id) }.orEmpty()
-        val scoreByKey = scores.associateBy { it.nodeKey }
         val state = DesktopRuntime.state()
         val currentKey = state.activeNodeKey ?: DesktopStore.getManualNodeKey(sub?.id.orEmpty())
         nodesListPanel.removeAll()
@@ -755,58 +756,132 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             nodesListPanel.repaint()
             return
         }
+        val snapshot = runCatching {
+            DesktopStore.schedulerStateStore().loadSchedulerSnapshot(sub.id, DesktopStore.currentProfileId())
+        }.getOrNull()
+        val nowMs = System.currentTimeMillis()
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot = snapshot,
+            pool = pool,
+            scores = scores,
+            activeKey = currentKey,
+            manualKey = DesktopStore.getManualNodeKey(sub.id),
+            autoSelect = prefs.autoSelect,
+            nowMs = nowMs,
+        )
+        val summary = catalog.summary
         val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
-        val currentName = pool?.nodes?.firstOrNull { it.uniqueKey() == currentKey }?.name ?: "未选择"
-        nodesHeader.text = "${sub.name} · 已测试 ${scores.size} 个节点 · $modeText · 当前节点 $currentName"
+        val currentEntry = catalog.items(NodeDisplayGroup.POOL).firstOrNull { it.active || it.nodeKey == currentKey }
+        val currentName = currentEntry?.node?.name ?: "未选择"
+        val healthText = when {
+            !state.running -> "未连接"
+            state.lastHealthHealthy -> "健康正常"
+            else -> "健康异常（等待复检/回退）"
+        }
+        nodesHeader.text = "<html><b>${escapeHtml(sub.name)}</b> · $modeText · 当前节点：${escapeHtml(currentName)}<br>" +
+            "进池 ${summary.poolCount} · 待测 ${summary.admittedCount} · 待筛选 ${summary.pendingCount} · " +
+            "已测候选 ${summary.testedCount} · 未测 ${summary.untestedCount} · 候选合计 ${summary.totalCandidates}<br>" +
+            "连接：${if (state.running) "已连接" else "未连接"} · 当前健康：$healthText</html>"
+        nodesHeader.font = Ui.font(13)
         autoButton.text = if (prefs.autoSelect) "自动选择：开（速度优先）" else "自动选择：关（手动锁定中）"
-        val nodes = pool?.nodes.orEmpty()
-        if (nodes.isEmpty()) {
+        val poolItems = catalog.items(NodeDisplayGroup.POOL)
+        if (poolItems.isEmpty() && summary.totalCandidates == 0) {
             nodesListPanel.add(Ui.hint("暂无节点，请先刷新订阅。"))
         } else {
             val pendingGeoIps = LinkedHashSet<String>()
-            val items = nodes.map { it to scoreByKey[it.uniqueKey()] }
-            items.forEach { (node, score) ->
-                val key = node.uniqueKey()
-                val speed = if (score != null) String.format(Locale.US, "%.1f Mbps", score.speedMbps) else "--"
-                val latency = if (score != null && score.latencyMs > 0) "${score.latencyMs} ms" else "--"
-                val grade = if (score != null) "[${score.label}]" else "[未测]"
-                val mark = if (key == currentKey) "● " else "  "
-                val manual = if (!prefs.autoSelect && key == currentKey) " [手动]" else ""
-                val stableTag = if (score?.stable == true) " [稳定]" else ""
-                val reason = if (score != null && !score.eligible) "  (${score.reason})" else ""
-                val cachedRegion = DesktopLocationServices.ipLocation.cached(node.server)
-                if (cachedRegion == null) pendingGeoIps.add(node.server)
-                val region = cachedRegion ?: "查询中..."
-                val exitCached = DesktopLocationServices.exitRegion.cached(node)
-                val regionExit = exitCached?.label
-                    ?: if (DesktopLocationServices.exitRegion.isRunning()) "检测中..." else "未检测"
-                val line1 = escapeHtml("$mark$manual$stableTag$grade  $speed  $latency  ${node.name}$reason")
-                val line2 = escapeHtml("出口：$regionExit | 节点IP：$region · ${node.server}:${node.port}")
-                val b = Ui.button(
-                    "<html><b>$line1</b><br><span style='font-size:9px;color:#AAB6C3;'>$line2</span></html>",
-                    alignLeft = true,
-                ) {
-                    DesktopController.selectNode(key)
-                    reloadNodes()
-                }.apply {
-                    maximumSize = Dimension(Int.MAX_VALUE, 68)
-                    preferredSize = Dimension(0, 68)
-                    font = Ui.font(13)
+            for (group in NodeDisplayGroup.values()) {
+                val items = catalog.items(group)
+                nodesListPanel.add(Ui.spacer(8))
+                nodesListPanel.add(Ui.label("${group.title}（${items.size}）", 16, Ui.ACCENT, true))
+                if (items.isEmpty()) {
+                    nodesListPanel.add(Ui.hint("暂无"))
+                    continue
                 }
-                nodesListPanel.add(b)
-                nodesListPanel.add(Ui.spacer(4))
+                items.forEach { item ->
+                    val isPool = group == NodeDisplayGroup.POOL
+                    val quarantined = item.quarantineUntilMs > nowMs
+                    val grade = item.label.ifBlank { if (item.lastTestedAtMs > 0L) "--" else "未测" }
+                    val title = buildString {
+                        if (item.active) append("● ")
+                        else if (isPool) append("#${item.poolRank ?: 0} ")
+                        else append("· ")
+                        append("[$grade]  ")
+                        append(if (item.speedMbps > 0.0) String.format(Locale.US, "%.1f Mbps", item.speedMbps) else "--")
+                        append(" · ${if (item.latencyMs > 0L) "${item.latencyMs} ms" else "--"}")
+                        append(" · ${item.node.name}")
+                        if (item.stable) append(" [稳定]")
+                        if (item.manualLocked) append(" [手动]")
+                    }
+                    val statusLine = buildString {
+                        append("状态：${item.status}")
+                        if (item.detail.isNotBlank()) append("（${item.detail}）")
+                        append(" · 测速时间：${formatNodeTime(item.sampledAtMs)}")
+                        if (quarantined) append(" · 隔离至 ${formatNodeTime(item.quarantineUntilMs)}")
+                        if (item.retestAfterMs > nowMs) append(" · 复测等待至 ${formatNodeTime(item.retestAfterMs)}")
+                    }
+                    val endpoint = "${item.node.server}:${item.node.port}"
+                    val detailLine = if (isPool) {
+                        val cachedRegion = DesktopLocationServices.ipLocation.cached(item.node.server)
+                        if (cachedRegion == null) pendingGeoIps.add(item.node.server)
+                        val region = cachedRegion ?: "查询中..."
+                        val exitCached = DesktopLocationServices.exitRegion.cached(item.node)
+                        val regionExit = exitCached?.label
+                            ?: if (DesktopLocationServices.exitRegion.isRunning()) "检测中..." else "未检测"
+                        "出口：$regionExit | 节点IP：$region · $endpoint"
+                    } else {
+                        val sourceLabel = when (item.source) {
+                            NodeSource.FRESH -> "新订阅"
+                            NodeSource.ACTIVE -> "历史活跃"
+                            NodeSource.LEGACY -> "历史"
+                            NodeSource.SCREENED_PENDING -> "延迟筛选"
+                            NodeSource.HISTORICAL -> "历史候选"
+                            NodeSource.CATALOG -> "节点目录"
+                            NodeSource.SEED -> "种子"
+                            null -> "未知"
+                        }
+                        "节点：$endpoint · 来源：$sourceLabel"
+                    }
+                    val titleColor = when {
+                        item.active -> "#7ADFA0"
+                        quarantined -> "#E06C75"
+                        else -> "#F2F5F8"
+                    }
+                    val html = "<html><b><span style='font-size:15px;color:$titleColor;'>${escapeHtml(title)}</span></b><br>" +
+                        "<span style='font-size:11px;color:#AAB6C3;'>${escapeHtml(statusLine)}<br>${escapeHtml(detailLine)}</span></html>"
+                    val card = Ui.nodeCard(html, onClick = if (isPool) {
+                        {
+                            DesktopController.selectNode(item.nodeKey)
+                            reloadNodes()
+                        }
+                    } else null)
+                    nodesListPanel.add(card)
+                    nodesListPanel.add(Ui.spacer(6))
+                }
             }
+            val poolNodes = poolItems.map { it.node }
             if (pendingGeoIps.isNotEmpty()) {
                 DesktopLocationServices.ipLocation.resolveAsync(pendingGeoIps) {
                     SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
                 }
             }
-            DesktopLocationServices.exitRegion.detectAsync(nodes, forceRefresh = false) {
-                SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
+            if (poolNodes.isNotEmpty()) {
+                DesktopLocationServices.exitRegion.detectAsync(poolNodes, forceRefresh = false) {
+                    SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
+                }
             }
         }
         nodesListPanel.revalidate()
         nodesListPanel.repaint()
+    }
+
+    private fun formatNodeTime(ms: Long): String {
+        if (ms <= 0L) return "--"
+        val now = java.util.Calendar.getInstance()
+        val then = java.util.Calendar.getInstance().apply { timeInMillis = ms }
+        val sameDay = now.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
+            now.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
+        val pattern = if (sameDay) "HH:mm:ss" else "MM-dd HH:mm"
+        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms))
     }
 
     override fun onStateChanged(state: DesktopState) {

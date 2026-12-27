@@ -90,6 +90,33 @@ object Ui {
         addActionListener { onClick() }
     }
 
+    /** Larger read-only/clickable card for the node list; HTML provides title + detail lines. */
+    fun nodeCard(html: String, onClick: (() -> Unit)? = null): JButton =
+        JButton(html).apply {
+            font = Ui.font(14)
+            foreground = TEXT
+            background = CARD
+            isOpaque = true
+            isContentAreaFilled = true
+            isBorderPainted = true
+            border = BorderFactory.createCompoundBorder(
+                LineBorder(if (onClick != null) BORDER else Color(0x2A, 0x36, 0x45), 1, true),
+                EmptyBorder(10, 14, 10, 14),
+            )
+            isFocusPainted = false
+            horizontalAlignment = JButton.LEFT
+            alignmentX = Component.LEFT_ALIGNMENT
+            maximumSize = Dimension(Int.MAX_VALUE, 92)
+            preferredSize = Dimension(0, 92)
+            if (onClick != null) {
+                cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+                addActionListener { onClick() }
+            } else {
+                isFocusable = false
+                cursor = Cursor.getDefaultCursor()
+            }
+        }
+
     fun fullButton(text: String, primary: Boolean = false, onClick: () -> Unit): JButton =
         button(text, primary, true, onClick).apply {
             maximumSize = Dimension(Int.MAX_VALUE, 46)

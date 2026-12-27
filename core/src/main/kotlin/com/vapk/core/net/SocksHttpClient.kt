@@ -84,7 +84,6 @@ object SocksHttpClient {
         maxBodyBytes: Long = 25L * 1024L * 1024L,
         connectTimeoutMs: Int = 10_000,
         readTimeoutMs: Int = 20_000,
-        ipv4First: Boolean = true,
     ): HttpProbeResult {
         var current = URI(url)
         val timeoutMs = (connectTimeoutMs + readTimeoutMs).coerceAtLeast(1_000)
@@ -101,7 +100,6 @@ object SocksHttpClient {
                 captureBody = true,
                 signal = null,
                 headers = headers,
-                ipv4First = ipv4First,
                 connectTimeoutMs = connectTimeoutMs,
             )
             val location = r.location
@@ -116,6 +114,52 @@ object SocksHttpClient {
             } else {
                 return HttpProbeResult(
                     r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
+                    r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
+                )
+            }
+        }
+        throw IOException("too many redirects")
+    }
+
+    /** Direct IPv4-only GET streaming the response body into [sink]; used for rule assets. */
+    fun directDownloadToStream(
+        url: String,
+        sink: java.io.OutputStream,
+        headers: Map<String, String> = emptyMap(),
+        maxBodyBytes: Long = 100L * 1024L * 1024L,
+        connectTimeoutMs: Int = 20_000,
+        readTimeoutMs: Int = 60_000,
+    ): HttpProbeResult {
+        var current = URI(url)
+        val timeoutMs = (connectTimeoutMs + readTimeoutMs).coerceAtLeast(1_000)
+        val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        repeat(5) { hop ->
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) throw SocketTimeoutException("request deadline exceeded")
+            val r = requestOnce(
+                socksPort = null,
+                uri = current,
+                readBody = true,
+                maxBodyBytes = maxBodyBytes,
+                timeoutMs = remainingMs,
+                captureBody = false,
+                signal = null,
+                headers = headers,
+                connectTimeoutMs = connectTimeoutMs,
+                bodySink = sink,
+            )
+            val location = r.location
+            if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
+                current = current.resolve(location.replace(" ", "%20"))
+                if (hop == 4) {
+                    return HttpProbeResult(
+                        r.status, r.bytesRead, r.totalMs, null, r.bodyDurationMs, r.responseDurationMs,
+                        r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
+                    )
+                }
+            } else {
+                return HttpProbeResult(
+                    r.status, r.bytesRead, r.totalMs, null, r.bodyDurationMs, r.responseDurationMs,
                     r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
                 )
             }
@@ -145,8 +189,8 @@ object SocksHttpClient {
         captureBody: Boolean,
         signal: CancellationSignal?,
         headers: Map<String, String> = emptyMap(),
-        ipv4First: Boolean = false,
         connectTimeoutMs: Int = timeoutMs,
+        bodySink: java.io.OutputStream? = null,
     ): RawResult {
         val host = uri.host ?: throw IOException("invalid URL host: $uri")
         val https = uri.scheme.equals("https", ignoreCase = true)
@@ -219,10 +263,9 @@ object SocksHttpClient {
                 }
                 socks
             } else {
-                val addresses: List<InetAddress> = InetAddress.getAllByName(host).let { list ->
-                    if (ipv4First) list.sortedBy { if (it is Inet4Address) 0 else 1 } else list.toList()
-                }
-                if (addresses.isEmpty()) throw IOException("no address for $host")
+                val addresses: List<InetAddress> = InetAddress.getAllByName(host)
+                    .filterIsInstance<Inet4Address>()
+                if (addresses.isEmpty()) throw IOException("no IPv4 address for $host")
                 var connected: Socket? = null
                 var lastError: Throwable? = null
                 for (addr in addresses) {
@@ -360,6 +403,7 @@ object SocksHttpClient {
                             break@outer
                         }
                         if (bodyOut != null) bodyOut.write(buf, 0, n)
+                        bodySink?.write(buf, 0, n)
                         total += n
                         remainingChunk -= n
                     }
@@ -388,6 +432,7 @@ object SocksHttpClient {
                     val n = dataIn.read(buf, 0, want)
                     if (n < 0) break
                     if (bodyOut != null) bodyOut.write(buf, 0, n)
+                    bodySink?.write(buf, 0, n)
                     total += n
                 }
                 hitClientCap = maxBodyBytes > 0 && total >= maxBodyBytes

@@ -1,11 +1,10 @@
 package com.vapk.core.rules
 
+import com.vapk.core.net.SocksHttpClient
 import com.vapk.core.subscription.HttpSubscriptionFetcher
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 
 data class RuleAssetUpdateResult(
     val gfwlistUpdated: Boolean,
@@ -92,35 +91,25 @@ object RuleAssetUpdater {
     }
 
     fun downloadToFile(url: String, target: File, maxBytes: Long): Long {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "vapk/0.1")
-            setRequestProperty("Accept-Encoding", "identity")
-        }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            target.parentFile?.mkdirs()
-            conn.inputStream.use { input ->
-                FileOutputStream(target).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read < 0) break
-                        total += read
-                        if (total > maxBytes) throw IOException("response exceeds ${maxBytes / 1024 / 1024} MB limit")
-                        out.write(buf, 0, read)
-                    }
-                    out.fd.sync()
-                    return total
-                }
-            }
-        } finally {
-            conn.disconnect()
+        target.parentFile?.mkdirs()
+        FileOutputStream(target).use { out ->
+            val result = SocksHttpClient.directDownloadToStream(
+                url = url,
+                sink = out,
+                headers = mapOf(
+                    "User-Agent" to "vapk/0.1",
+                    "Accept-Encoding" to "identity",
+                ),
+                maxBodyBytes = maxBytes,
+                connectTimeoutMs = 20_000,
+                readTimeoutMs = 60_000,
+            )
+            out.flush()
+            runCatching { out.fd.sync() }
+            if (result.status !in 200..299) throw IOException("HTTP ${result.status}")
+            if (result.truncatedByLimit) throw IOException("response exceeds ${maxBytes / 1024 / 1024} MB limit")
+            if (result.truncatedByServer) throw IOException("response truncated")
+            return result.bytesRead
         }
     }
 

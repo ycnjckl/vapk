@@ -1,10 +1,6 @@
 package com.vapk.core.net
 
 import com.vapk.core.config.SimpleJson
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -74,87 +70,67 @@ class IpLocationService(
         }
     }
 
+    private fun fetchJson(url: String): String? {
+        val result = SocksHttpClient.directRequest(
+            url = url,
+            headers = mapOf("User-Agent" to "vapk/0.1"),
+            maxBodyBytes = 256L * 1024L,
+            connectTimeoutMs = 4_500,
+            readTimeoutMs = 4_500,
+        )
+        if (result.status !in 200..299) return null
+        if (result.truncatedByLimit || result.truncatedByServer) return null
+        return result.body
+    }
+
     private fun fetchIpWhois(ip: String): String? {
-        val conn = (URL("https://ipwho.is/$ip?lang=zh-CN").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 4500
-            readTimeout = 4500
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "vapk/0.1")
-        }
-        try {
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.use { BufferedReader(InputStreamReader(it)).readText() }
-            val o = SimpleJson.parseObject(body) ?: return null
-            if (!SimpleJson.optBoolean(o, "success")) return null
-            val country = SimpleJson.optString(o, "country")
-            val region = SimpleJson.optString(o, "region")
-            val city = SimpleJson.optString(o, "city")
-            val connObj = o["connection"] as? Map<*, *>
-            @Suppress("UNCHECKED_CAST")
-            val connMap = connObj as? Map<String, Any?>
-            val isp = (SimpleJson.optString(connMap, "isp").ifBlank { SimpleJson.optString(connMap, "org") }).trim()
-            val parts = ArrayList<String>()
-            if (country.isNotBlank()) parts.add(country)
-            if (region.isNotBlank()) parts.add(region)
-            if (city.isNotBlank() && !parts.contains(city)) parts.add(city)
-            if (isp.isNotBlank()) parts.add(isp)
-            return parts.joinToString(" · ").ifBlank { null }
-        } finally {
-            runCatching { conn.disconnect() }
-        }
+        val body = fetchJson("https://ipwho.is/$ip?lang=zh-CN") ?: return null
+        val o = SimpleJson.parseObject(body) ?: return null
+        if (!SimpleJson.optBoolean(o, "success")) return null
+        val country = SimpleJson.optString(o, "country")
+        val region = SimpleJson.optString(o, "region")
+        val city = SimpleJson.optString(o, "city")
+        val connObj = o["connection"] as? Map<*, *>
+        @Suppress("UNCHECKED_CAST")
+        val connMap = connObj as? Map<String, Any?>
+        val isp = (SimpleJson.optString(connMap, "isp").ifBlank { SimpleJson.optString(connMap, "org") }).trim()
+        val parts = ArrayList<String>()
+        if (country.isNotBlank()) parts.add(country)
+        if (region.isNotBlank()) parts.add(region)
+        if (city.isNotBlank() && !parts.contains(city)) parts.add(city)
+        if (isp.isNotBlank()) parts.add(isp)
+        return parts.joinToString(" · ").ifBlank { null }
     }
 
     private fun fetchIpInfo(ip: String): String? {
-        val conn = (URL("https://ipinfo.io/$ip/json").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 4500
-            readTimeout = 4500
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "vapk/0.1")
-        }
-        try {
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.use { BufferedReader(InputStreamReader(it)).readText() }
-            val o = SimpleJson.parseObject(body) ?: return null
-            val country = SimpleJson.optString(o, "country")
-            val region = SimpleJson.optString(o, "region")
-            val city = SimpleJson.optString(o, "city")
-            val org = SimpleJson.optString(o, "org").replace(Regex("^AS\\d+\\s+"), "")
-            if (country.isEmpty() && city.isEmpty() && org.isEmpty()) return null
-            val parts = ArrayList<String>()
-            parts.add(countryZh[country.uppercase()] ?: country)
-            if (city.isNotBlank()) parts.add(city)
-            if (region.isNotBlank() && !region.equals(city, ignoreCase = true)) parts.add(region)
-            if (org.isNotBlank()) parts.add(org)
-            val label = parts.filter { it.isNotBlank() }.joinToString(" · ")
-            val anycast = SimpleJson.optBoolean(o, "anycast")
-            return if (anycast) "$label · Anycast" else label
-        } finally {
-            runCatching { conn.disconnect() }
-        }
+        val body = fetchJson("https://ipinfo.io/$ip/json") ?: return null
+        val o = SimpleJson.parseObject(body) ?: return null
+        val country = SimpleJson.optString(o, "country")
+        val region = SimpleJson.optString(o, "region")
+        val city = SimpleJson.optString(o, "city")
+        val org = SimpleJson.optString(o, "org").replace(Regex("^AS\\d+\\s+"), "")
+        if (country.isEmpty() && city.isEmpty() && org.isEmpty()) return null
+        val parts = ArrayList<String>()
+        parts.add(countryZh[country.uppercase()] ?: country)
+        if (city.isNotBlank()) parts.add(city)
+        if (region.isNotBlank() && !region.equals(city, ignoreCase = true)) parts.add(region)
+        if (org.isNotBlank()) parts.add(org)
+        val label = parts.filter { it.isNotBlank() }.joinToString(" · ")
+        val anycast = SimpleJson.optBoolean(o, "anycast")
+        return if (anycast) "$label · Anycast" else label
     }
 
     private fun fetchIpApi(ip: String): String? {
-        val conn = (URL("http://ip-api.com/json/$ip?lang=zh-CN&fields=status,country,regionName,city,isp").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 4500
-            readTimeout = 4500
-            requestMethod = "GET"
-            setRequestProperty("User-Agent", "vapk/0.1")
-        }
-        try {
-            if (conn.responseCode !in 200..299) return null
-            val body = conn.inputStream.use { BufferedReader(InputStreamReader(it)).readText() }
-            val o = SimpleJson.parseObject(body) ?: return null
-            if (SimpleJson.optString(o, "status") != "success") return null
-            val parts = listOf(
-                SimpleJson.optString(o, "country"),
-                SimpleJson.optString(o, "regionName"),
-                SimpleJson.optString(o, "city"),
-                SimpleJson.optString(o, "isp"),
-            ).filter { it.isNotBlank() }
-            return parts.joinToString(" · ").ifBlank { null }
-        } finally {
-            runCatching { conn.disconnect() }
-        }
+        val body = fetchJson("http://ip-api.com/json/$ip?lang=zh-CN&fields=status,country,regionName,city,isp") ?: return null
+        val o = SimpleJson.parseObject(body) ?: return null
+        if (SimpleJson.optString(o, "status") != "success") return null
+        val parts = listOf(
+            SimpleJson.optString(o, "country"),
+            SimpleJson.optString(o, "regionName"),
+            SimpleJson.optString(o, "city"),
+            SimpleJson.optString(o, "isp"),
+        ).filter { it.isNotBlank() }
+        return parts.joinToString(" · ").ifBlank { null }
     }
 
     companion object {

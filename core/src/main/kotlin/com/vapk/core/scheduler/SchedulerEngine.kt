@@ -263,22 +263,18 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         }
         promoteNewQueue(snapshot, activeNodeKey, nowMs)
 
-        val pendingCandidates = snapshot.candidates.values.filter { c ->
-            val liveActive = activeNodeKey ?: snapshot.activeNodeKey
-            c.nodeKey != liveActive &&
-                !c.isQuarantined(nowMs) &&
-                snapshot.admittedKeys.contains(c.nodeKey)
-        }
+        val liveActive = activeNodeKey ?: snapshot.activeNodeKey
         val newKey = snapshot.admittedKeys.firstOrNull { key ->
-            key != activeNodeKey && key in snapshot.screenedPending &&
+            key != liveActive &&
+                key in snapshot.screenedPending &&
                 snapshot.candidates[key]?.let { !it.isQuarantined(nowMs) } == true
         }
 
         val quarantineCandidates = snapshot.candidates.values
-            .filter { it.nodeKey != activeNodeKey && it.quarantineRetestDue(nowMs) && it.retestAfterMs <= nowMs }
+            .filter { it.nodeKey != liveActive && it.quarantineRetestDue(nowMs) && it.retestAfterMs <= nowMs }
         val lowSuspectCandidates = snapshot.candidates.values
             .filter { c ->
-                c.nodeKey != activeNodeKey &&
+                c.nodeKey != liveActive &&
                     (c.lowSuspect || c.failStreak > 0) &&
                     !c.isQuarantined(nowMs) &&
                     !c.admittedInCycle &&
@@ -287,7 +283,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             }
         val overdueRetest = snapshot.candidates.values
             .filter { c ->
-                c.nodeKey != activeNodeKey &&
+                c.nodeKey != liveActive &&
                     !c.isQuarantined(nowMs) &&
                     !c.admittedInCycle &&
                     c.retestAfterMs <= nowMs &&
@@ -300,7 +296,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             ?: overdueRetest
             ?: snapshot.candidates.values
                 .filter { c ->
-                    c.nodeKey != activeNodeKey &&
+                    c.nodeKey != liveActive &&
                         !c.isQuarantined(nowMs) &&
                         !c.admittedInCycle &&
                         c.retestAfterMs <= nowMs &&
@@ -311,8 +307,11 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
 
         val reserveRetestSlot = policy.retestReserveDenominator > 0 &&
             snapshot.slotCounter % policy.retestReserveDenominator.toLong() == (policy.retestReserveDenominator - 1).toLong()
-        val useRetest = retestCandidate != null &&
-            (newKey == null || quarantineCandidates.isNotEmpty() || overdueRetest != null || reserveRetestSlot)
+        // When a fresh queue exists, only the periodic reserve slot (or an empty new queue) may
+        // run retests (quarantine retry first). Otherwise overdue/low-suspect retests could
+        // permanently starve newly admitted nodes. When no new node is pending, retests use every
+        // slot as before.
+        val useRetest = retestCandidate != null && (newKey == null || reserveRetestSlot)
         val chosen = if (useRetest) retestCandidate else newKey?.let { snapshot.candidates[it] } ?: retestCandidate
         if (chosen == null) {
             snapshot.state = SchedulerState.IDLE_NO_CANDIDATES

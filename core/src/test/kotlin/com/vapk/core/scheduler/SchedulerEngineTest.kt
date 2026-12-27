@@ -468,6 +468,48 @@ class SchedulerEngineTest {
     }
 
     @Test
+    fun newQueueIsNotStarvedByOverdueOrQuarantineRetests() {
+        val now = 10 * hour
+        val snapshot = SchedulerSnapshot.create("s", "p", 0)
+        snapshot.state = SchedulerState.PROBING
+        snapshot.slotCounter = 0L
+        val fresh = node("fresh", "104.4.1.1")
+        val overdue = node("overdue", "104.4.1.2")
+        val quarantined = node("quarantined", "104.4.1.3")
+        snapshot.candidates[fresh.uniqueKey()] = NodeCandidateState(
+            node = fresh, nodeKey = fresh.uniqueKey(), screenedLatencyMs = 900L, admittedInCycle = true,
+        )
+        snapshot.screenedPending.add(fresh.uniqueKey())
+        snapshot.admittedKeys.add(fresh.uniqueKey())
+        snapshot.candidates[overdue.uniqueKey()] = NodeCandidateState(
+            node = overdue, nodeKey = overdue.uniqueKey(), lastTestedAtMs = now - 4 * hour,
+        )
+        snapshot.candidates[quarantined.uniqueKey()] = NodeCandidateState(
+            node = quarantined, nodeKey = quarantined.uniqueKey(),
+            lastTestedAtMs = now - 2 * hour, quarantineUntilMs = now - 60_000L, quarantineCount = 1,
+        )
+        val engine = SchedulerEngine(SchedulerPolicy())
+
+        // Slots 1 and 2 go to the new queue despite overdue/quarantine retests being due.
+        val p1 = planFor(engine, snapshot, "", nowMs = now)!!
+        assertEquals(SlotRole.NEW, p1.role)
+        assertEquals(fresh.uniqueKey(), p1.nodeKey)
+        snapshot.inFlight = null
+        val p2 = planFor(engine, snapshot, "", nowMs = now)!!
+        assertEquals(SlotRole.NEW, p2.role)
+        assertEquals(fresh.uniqueKey(), p2.nodeKey)
+        snapshot.inFlight = null
+        // Slot 3 is the reserved retest slot; quarantine retry has priority over overdue.
+        val p3 = planFor(engine, snapshot, "", nowMs = now)!!
+        assertEquals(SlotRole.QUARANTINE_RETRY, p3.role)
+        assertEquals(quarantined.uniqueKey(), p3.nodeKey)
+        snapshot.inFlight = null
+        val p4 = planFor(engine, snapshot, "", nowMs = now)!!
+        assertEquals(SlotRole.NEW, p4.role)
+        assertEquals(fresh.uniqueKey(), p4.nodeKey)
+    }
+
+    @Test
     fun routineThenSameSlotConfirmCommitsWithoutMixingMediansAndClosesSlot() {
         val n = node("fast", "104.4.0.1")
         val snapshot = snapshotWith(n)

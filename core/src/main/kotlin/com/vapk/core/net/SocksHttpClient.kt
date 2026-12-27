@@ -6,6 +6,8 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -76,6 +78,51 @@ object SocksHttpClient {
         throw IOException("too many redirects")
     }
 
+    fun directRequest(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxBodyBytes: Long = 25L * 1024L * 1024L,
+        connectTimeoutMs: Int = 10_000,
+        readTimeoutMs: Int = 20_000,
+        ipv4First: Boolean = true,
+    ): HttpProbeResult {
+        var current = URI(url)
+        val timeoutMs = (connectTimeoutMs + readTimeoutMs).coerceAtLeast(1_000)
+        val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        repeat(5) { hop ->
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) throw SocketTimeoutException("request deadline exceeded")
+            val r = requestOnce(
+                socksPort = null,
+                uri = current,
+                readBody = true,
+                maxBodyBytes = maxBodyBytes,
+                timeoutMs = remainingMs,
+                captureBody = true,
+                signal = null,
+                headers = headers,
+                ipv4First = ipv4First,
+                connectTimeoutMs = connectTimeoutMs,
+            )
+            val location = r.location
+            if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
+                current = current.resolve(location.replace(" ", "%20"))
+                if (hop == 4) {
+                    return HttpProbeResult(
+                        r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
+                        r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
+                    )
+                }
+            } else {
+                return HttpProbeResult(
+                    r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
+                    r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
+                )
+            }
+        }
+        throw IOException("too many redirects")
+    }
+
     private data class RawResult(
         val status: Int,
         val bytesRead: Long,
@@ -90,13 +137,16 @@ object SocksHttpClient {
     )
 
     private fun requestOnce(
-        socksPort: Int,
+        socksPort: Int?,
         uri: URI,
         readBody: Boolean,
         maxBodyBytes: Long,
         timeoutMs: Int,
         captureBody: Boolean,
         signal: CancellationSignal?,
+        headers: Map<String, String> = emptyMap(),
+        ipv4First: Boolean = false,
+        connectTimeoutMs: Int = timeoutMs,
     ): RawResult {
         val host = uri.host ?: throw IOException("invalid URL host: $uri")
         val https = uri.scheme.equals("https", ignoreCase = true)
@@ -123,69 +173,111 @@ object SocksHttpClient {
         signal?.onCancel(closeOnCancel)
         try {
             signal?.throwIfCancelled()
-            raw = Socket()
-            if (signal?.isCancelled == true) {
-                raw.close()
-                throw ProbeCancelledException()
-            }
-            raw.soTimeout = timeoutMs
-            raw.tcpNoDelay = true
-            raw.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs.coerceAtMost(5000))
-            signal?.throwIfCancelled()
-            val out = BufferedOutputStream(raw.getOutputStream())
-            val inp = BufferedInputStream(raw.getInputStream())
-
-            // SOCKS5 no-auth greeting.
-            out.write(byteArrayOf(5, 1, 0))
-            out.flush()
-            val greeting = readExact(inp, 2)
-            if (greeting[0].toInt() != 5 || greeting[1].toInt() != 0) throw IOException("SOCKS auth rejected")
-            // CONNECT target domain.
-            val hostBytes = host.toByteArray(StandardCharsets.US_ASCII)
-            val connect = ByteArray(4 + 1 + hostBytes.size + 2)
-            connect[0] = 5
-            connect[1] = 1
-            connect[2] = 0
-            connect[3] = 3
-            connect[4] = hostBytes.size.toByte()
-            hostBytes.copyInto(connect, 5)
-            connect[5 + hostBytes.size] = ((port shr 8) and 0xFF).toByte()
-            connect[6 + hostBytes.size] = (port and 0xFF).toByte()
-            out.write(connect)
-            out.flush()
-
-            val header = readExact(inp, 4)
-            if (header[0].toInt() != 5 || header[1].toInt() != 0) throw IOException("SOCKS connect failed: ${header[1]}")
-            when (header[3].toInt()) {
-                1 -> readExact(inp, 4 + 2)
-                3 -> {
-                    val len = readExact(inp, 1)[0].toInt() and 0xFF
-                    readExact(inp, len + 2)
+            val baseSocket: Socket = if (socksPort != null) {
+                val socks = Socket()
+                raw = socks
+                if (signal?.isCancelled == true) {
+                    socks.close()
+                    throw ProbeCancelledException()
                 }
-                4 -> readExact(inp, 16 + 2)
-                else -> throw IOException("unsupported SOCKS address type")
-            }
+                socks.soTimeout = remainingMs()
+                socks.tcpNoDelay = true
+                socks.connect(InetSocketAddress("127.0.0.1", socksPort), remainingMs().coerceAtMost(5000))
+                signal?.throwIfCancelled()
+                val out = BufferedOutputStream(socks.getOutputStream())
+                val inp = BufferedInputStream(socks.getInputStream())
 
+                // SOCKS5 no-auth greeting.
+                out.write(byteArrayOf(5, 1, 0))
+                out.flush()
+                val greeting = readExact(inp, 2)
+                if (greeting[0].toInt() != 5 || greeting[1].toInt() != 0) throw IOException("SOCKS auth rejected")
+                // CONNECT target domain.
+                val hostBytes = host.toByteArray(StandardCharsets.US_ASCII)
+                val connect = ByteArray(4 + 1 + hostBytes.size + 2)
+                connect[0] = 5
+                connect[1] = 1
+                connect[2] = 0
+                connect[3] = 3
+                connect[4] = hostBytes.size.toByte()
+                hostBytes.copyInto(connect, 5)
+                connect[5 + hostBytes.size] = ((port shr 8) and 0xFF).toByte()
+                connect[6 + hostBytes.size] = (port and 0xFF).toByte()
+                out.write(connect)
+                out.flush()
+
+                val header = readExact(inp, 4)
+                if (header[0].toInt() != 5 || header[1].toInt() != 0) throw IOException("SOCKS connect failed: ${header[1]}")
+                when (header[3].toInt()) {
+                    1 -> readExact(inp, 4 + 2)
+                    3 -> {
+                        val len = readExact(inp, 1)[0].toInt() and 0xFF
+                        readExact(inp, len + 2)
+                    }
+                    4 -> readExact(inp, 16 + 2)
+                    else -> throw IOException("unsupported SOCKS address type")
+                }
+                socks
+            } else {
+                val addresses: List<InetAddress> = InetAddress.getAllByName(host).let { list ->
+                    if (ipv4First) list.sortedBy { if (it is Inet4Address) 0 else 1 } else list.toList()
+                }
+                if (addresses.isEmpty()) throw IOException("no address for $host")
+                var connected: Socket? = null
+                var lastError: Throwable? = null
+                for (addr in addresses) {
+                    val remaining = remainingMs()
+                    val candidate = Socket()
+                    candidate.soTimeout = remaining
+                    candidate.tcpNoDelay = true
+                    try {
+                        val connectBudget = if (connectTimeoutMs > 0) {
+                            minOf(connectTimeoutMs.toLong(), remaining.toLong()).toInt().coerceAtLeast(1)
+                        } else {
+                            remaining
+                        }
+                        candidate.connect(InetSocketAddress(addr, port), connectBudget)
+                        connected = candidate
+                        break
+                    } catch (e: Throwable) {
+                        runCatching { candidate.close() }
+                        lastError = e
+                    }
+                }
+                val ok = connected ?: throw IOException("connect failed to $host", lastError)
+                raw = ok
+                ok
+            }
+            signal?.throwIfCancelled()
             val dataSocket: Socket = if (https) {
                 val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val ssl = sslFactory.createSocket(raw, host, port, true) as SSLSocket
+                val ssl = sslFactory.createSocket(baseSocket, host, port, true) as SSLSocket
                 ssl.soTimeout = remainingMs()
                 val params = ssl.sslParameters
                 params.endpointIdentificationAlgorithm = "HTTPS"
                 ssl.sslParameters = params
                 ssl.startHandshake()
                 ssl
-            } else raw
+            } else baseSocket
             socket = dataSocket
             dataSocket.soTimeout = remainingMs()
             val dataOut = BufferedOutputStream(socket.getOutputStream())
             val dataIn = BufferedInputStream(socket.getInputStream())
             val hostHeader = if ((https && port != 443) || (!https && port != 80)) "$host:$port" else host
-            val req = "GET $path HTTP/1.1\r\n" +
-                "Host: $hostHeader\r\n" +
-                "User-Agent: $USER_AGENT\r\n" +
-                "Accept: */*\r\n" +
-                "Connection: close\r\n\r\n"
+            val provided = headers.keys.map { it.trim().lowercase() }.toSet()
+            val reqBuilder = StringBuilder()
+            reqBuilder.append("GET ").append(path).append(" HTTP/1.1\r\n")
+            reqBuilder.append("Host: ").append(hostHeader).append("\r\n")
+            if ("user-agent" !in provided) reqBuilder.append("User-Agent: ").append(USER_AGENT).append("\r\n")
+            if ("accept" !in provided) reqBuilder.append("Accept: */*\r\n")
+            if ("connection" !in provided) reqBuilder.append("Connection: close\r\n")
+            for ((rawName, rawValue) in headers) {
+                val name = rawName.trim().replace(":", "").takeIf { it.isNotEmpty() } ?: continue
+                val value = rawValue.replace("\r", "").replace("\n", "")
+                reqBuilder.append(name).append(": ").append(value).append("\r\n")
+            }
+            reqBuilder.append("\r\n")
+            val req = reqBuilder.toString()
             val requestStarted = System.nanoTime()
             dataOut.write(req.toByteArray(StandardCharsets.US_ASCII))
             dataOut.flush()

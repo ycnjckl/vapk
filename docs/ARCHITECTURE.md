@@ -1,6 +1,6 @@
 # Vapk 架构说明
 
-版本：0.3（2026-12-25 更新：多网络画像与节点目录、profile 显式提交守卫）
+版本：0.4（2026-12-27 更新：增量调度协调器、诊断文件 sink 与 failover 状态同步）
 
 ## 1. 模块划分
 
@@ -13,8 +13,10 @@ core (纯 Kotlin/JVM，Android / Windows 共用)
   scoring/      下载速度优先评分、等级、迟滞切换、稳定性评估
   rules/        gfwlist 解析、Clash 规则到 Xray 路由转换、规则资源下载校验
   config/       Xray JSON 配置生成（TUN / SOCKS / 出站 / 路由 / API / balancer）、共享默认值与迁移
-  probe/        探针结果模型与探针计算
-  refresh/      RefreshEngine + 平台适配接口（显式 profileId 的存储/运行时/探针会话）
+  probe/        探针结果模型、取消信号、body 计时/校准计算与 SharedProbeSession
+  refresh/      RefreshStore/RefreshRuntime/ProbeSession 平台适配接口；RefreshEngine 仅保留兼容与测试
+  scheduler/    IncrementalSwitchPolicy、SchedulerEngine、SchedulerCoordinator、快照 codec、
+                SchedulerStateStore、结构化诊断/脱敏/JSONL 文件 sink/导出
   net/          SOCKS HTTP 客户端、节点 IP 归属地服务、出口地区检测服务
   startup/      冷启动节点规划
 
@@ -40,7 +42,7 @@ desktop (Windows)
 - 需要同时服务 Android 与 Windows 的能力必须优先放在 `core/`，平台层只做适配器。
 - 节点测速统一由 `core/probe/SharedProbeSession.kt` + `ProbeCalculator.kt` 负责（同一套请求、超时、body 计时与诊断格式）；Android/Windows 只负责启动临时 Xray 核心并暴露每节点本地 SOCKS 端口。
 - Android/Windows 共用的默认配置、URL、迁移规则集中维护在 `core/config/AppDefaults.kt` 与 `PreferenceMigrations.kt`。
-- 订阅刷新/测速/稳定性/裁剪/选点/热切换统一由 `core/refresh/RefreshEngine.kt` 编排，平台不再各自维护 `doRefresh`。
+- 运行时订阅刷新/采样/切换统一由 `core/scheduler/SchedulerCoordinator.kt` 编排：Android `BackgroundUpdateManager` 与 Windows `DesktopController` 只提供调度线程、网络状态、存储与热切换运行时；旧 `RefreshEngine` 仅保留兼容/测试用途。稳态每次 tick 最多单飞 1 个非当前节点（ROUTINE 256KB + 同槽 CONFIRM，若触发），当前节点不进入常规下载队列；冷启动/空池走 Bootstrap Wave，首连成功后取消剩余并发。
 - 规则下载校验统一由 `core/rules/RuleAssetUpdater.kt` 处理。
 - 失败节点降级统一由 `core/subscription/NodePoolMaintenance.kt` 处理。
 - 网络画像 ID 生成、subnet 掩码与 profile 保留策略统一由 `core/profile/` 提供；Android/Desktop 只做平台指纹采集与存储适配。

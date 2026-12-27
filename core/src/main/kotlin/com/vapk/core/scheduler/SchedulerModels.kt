@@ -249,6 +249,7 @@ data class SchedulerSnapshot(
     var subscriptionEpoch: Long = 0L,
     var profileGeneration: Long = 1L,
     var configVersion: Int = 1,
+    var configFingerprint: String = "",
     var selectionVersion: Long = 0L,
     var fetchGeneration: Long = 0L,
     var state: SchedulerState = SchedulerState.IDLE,

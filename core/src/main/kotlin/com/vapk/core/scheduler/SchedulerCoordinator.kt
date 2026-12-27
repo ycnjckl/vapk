@@ -398,6 +398,7 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "当前网络下已暂停节点测速")
         }
         val prefs = preferencesProvider()
+        applyConfigFingerprint(snapshot, prefs, input.nowWallMs)
         val fetched = try {
             subscriptionServiceFactory().refresh(sub, 1)
         } catch (t: Throwable) {
@@ -699,6 +700,7 @@ public class SchedulerCoordinator(
         }
 
         val prefs = preferencesProvider()
+        applyConfigFingerprint(snapshot, prefs, input.nowWallMs)
         val profileOk = store.currentProfileId() == input.profileId
         if (!profileOk) {
             stateStore.saveSchedulerSnapshot(snapshot)
@@ -1196,6 +1198,64 @@ public class SchedulerCoordinator(
             )
         }
         store.saveProfileScores(subscriptionId, profileId, scores)
+    }
+
+    private fun applyConfigFingerprint(
+        snapshot: SchedulerSnapshot,
+        prefs: RefreshPreferences,
+        nowWallMs: Long,
+    ) {
+        val raw = listOf(
+            prefs.latencyTestUrl,
+            prefs.speedTestUrl,
+            prefs.speedTestBytes.toString(),
+            policy.routineSampleBytes.toString(),
+            policy.confirmSampleBytes.toString(),
+        ).joinToString("|")
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        val fingerprint = digest.take(8).joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
+        val previous = snapshot.configFingerprint
+        if (previous.isEmpty()) {
+            snapshot.configFingerprint = fingerprint
+            return
+        }
+        if (previous == fingerprint) return
+        snapshot.configFingerprint = fingerprint
+        snapshot.configVersion += 1
+        snapshot.profileGeneration += 1
+        snapshot.inFlight = null
+        val retestAnchor = nowWallMs - policy.maxRetestAgeMs - 1L
+        for (c in snapshot.candidates.values) {
+            c.validSamples.clear()
+            c.confirmSpeedMbps = null
+            c.confirmScore = null
+            c.confirmEligible = false
+            c.routineMedianSpeedMbps = 0.0
+            c.routineMedianLatencyMs = -1L
+            c.routineScore = 0.0
+            c.routineEligible = false
+            c.lastDecisionKind = null
+            c.lastDecisionAtMs = 0L
+            if (c.source != NodeSource.SEED && c.source != NodeSource.HISTORICAL) {
+                c.source = if (c.lastScore > 0.0) NodeSource.LEGACY else NodeSource.FRESH
+            }
+            c.lastTestedAtMs = retestAnchor
+            c.retestAfterMs = 0L
+            c.lowStreak = 0
+            c.failStreak = 0
+            c.lowStreakSlots.clear()
+            c.failStreakSlots.clear()
+            c.quarantineUntilMs = 0L
+            c.quarantineCount = 0
+        }
+        emit(
+            "scheduler-events/1", "config_changed",
+            mapOf(
+                "configVersion" to snapshot.configVersion,
+                "profileGeneration" to snapshot.profileGeneration,
+                "configFingerprint" to fingerprint,
+            ),
+        )
     }
 
     private fun emit(schema: String, event: String, fields: Map<String, Any?>) {

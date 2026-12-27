@@ -187,6 +187,7 @@ class SchedulerCoordinatorTest {
         probeRoutine: (ProxyNode) -> ProbeResult = { probeResult(it) },
         probeConfirm: (ProxyNode) -> ProbeResult = { probeResult(it) },
         diagnostics: DiagnosticsSink? = null,
+        prefsProvider: () -> RefreshPreferences = { RefreshPreferences(autoSelect = true) },
     ): SchedulerCoordinator = SchedulerCoordinator(
         store = store,
         stateStore = stateStore,
@@ -202,7 +203,7 @@ class SchedulerCoordinatorTest {
                 override fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): Long = 60L
             }
         },
-        preferencesProvider = { RefreshPreferences(autoSelect = true) },
+        preferencesProvider = prefsProvider,
         subscriptionServiceFactory = {
             SubscriptionRefreshService(object : SubscriptionFetcher {
                 override fun fetch(url: String, headers: Map<String, String>): String = yaml
@@ -345,6 +346,34 @@ class SchedulerCoordinatorTest {
         assertTrue(res.discarded)
         assertEquals(before, snapshot.candidates[nodeB.uniqueKey()]!!.failStreak)
         assertTrue(nodeB.uniqueKey() in snapshot.screenedPending)
+    }
+
+    @Test
+    fun changedProbeConfigInvalidatesSamplesAndVersions() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        var prefs = RefreshPreferences(autoSelect = true, speedTestUrl = "https://speed.example/a")
+        val coord = coordinator(store, stateStore, runtime, prefsProvider = { prefs })
+        val bootstrap = coord.manualRefresh(input(1_000L, connected = false, manual = true), hasUsablePool = false)
+        assertEquals(bootstrap.message, "bootstrap_ready", bootstrap.action)
+        val before = stateStore.snapshots["s1" to "p"]!!
+        val v0 = before.configVersion
+        val g0 = before.profileGeneration
+        assertTrue(before.configFingerprint.isNotEmpty())
+        assertTrue(before.candidates.values.any { it.validSamples.isNotEmpty() })
+        runtime.connected = true
+        runtime.currentKey = before.activeNodeKey
+
+        prefs = prefs.copy(speedTestUrl = "https://speed.example/b")
+        coord.tick(input(2_000L, connected = true))
+
+        val after = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(v0 + 1, after.configVersion)
+        assertEquals(g0 + 1, after.profileGeneration)
+        assertTrue(after.candidates.values.all { it.validSamples.isEmpty() })
+        assertTrue(after.candidates.values.none { it.source == NodeSource.ACTIVE })
+        assertTrue(after.candidates.values.any { it.lastDecisionAtMs == 0L })
     }
 
     @Test

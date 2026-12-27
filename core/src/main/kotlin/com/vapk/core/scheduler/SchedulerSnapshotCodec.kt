@@ -26,6 +26,7 @@ object SchedulerSnapshotCodec {
         out["subscriptionEpoch"] = s.subscriptionEpoch
         out["profileGeneration"] = s.profileGeneration
         out["configVersion"] = s.configVersion
+        out["configFingerprint"] = s.configFingerprint
         out["selectionVersion"] = s.selectionVersion
         out["fetchGeneration"] = s.fetchGeneration
         out["state"] = s.state.name
@@ -172,6 +173,7 @@ object SchedulerSnapshotCodec {
             subscriptionEpoch = long(m, "subscriptionEpoch") ?: 0L,
             profileGeneration = long(m, "profileGeneration") ?: 1L,
             configVersion = int(m, "configVersion") ?: 1,
+            configFingerprint = str(m, "configFingerprint").orEmpty(),
             selectionVersion = long(m, "selectionVersion") ?: 0L,
             fetchGeneration = long(m, "fetchGeneration") ?: 0L,
             state = enumOr(m, "state", SchedulerState.IDLE),

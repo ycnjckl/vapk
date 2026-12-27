@@ -106,6 +106,22 @@ interface RefreshRuntime {
     fun activeNodeKey(): String?
     fun isConnectedTo(subscriptionId: String): Boolean
     fun setUpdateState(running: Boolean, status: String)
+
+    /**
+     * Rich three-line background status used by Android TV and Windows desktop:
+     * current executing step, previous completed step, and scheduler/queue summary.
+     * Default keeps legacy/test runtimes working through [setUpdateState].
+     */
+    fun updateTaskStatus(
+        running: Boolean,
+        current: String,
+        previous: String,
+        detail: String,
+    ) {
+        val text = if (running) current else previous.ifBlank { "空闲" }
+        setUpdateState(running, text)
+    }
+
     fun switchToNode(subscriptionId: String, profileId: String, pool: CandidatePool, nodeKey: String): Boolean
     fun updateActiveScore(profileId: String, record: NodeScoreRecord)
 

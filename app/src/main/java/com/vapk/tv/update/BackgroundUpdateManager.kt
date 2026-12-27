@@ -139,6 +139,13 @@ object BackgroundUpdateManager {
         override fun setUpdateState(running: Boolean, status: String) =
             VapkRuntime.setUpdateState(running, status)
 
+        override fun updateTaskStatus(
+            running: Boolean,
+            current: String,
+            previous: String,
+            detail: String,
+        ) = VapkRuntime.setTaskStatus(running, current, previous, detail)
+
         override fun switchToNode(
             subscriptionId: String,
             profileId: String,
@@ -472,12 +479,11 @@ object BackgroundUpdateManager {
                 }
                 val state = VapkRuntime.state()
                 val connected = state.connected && state.subscriptionId == subscriptionId
-                val result = schedulerCoordinator.tick(
+                // Core publishes the detailed current/previous/detail task status itself; keep
+                // the previous summary instead of overwriting it with a shorter legacy message.
+                schedulerCoordinator.tick(
                     buildTickInput(context, subscriptionId, profileId, connected, manualRefresh = false),
                 )
-                if (result.switched) {
-                    VapkRuntime.setUpdateState(false, result.message.ifBlank { "已切换到更优节点" })
-                }
             } catch (_: Throwable) {
             } finally {
                 schedulerActive = false

@@ -825,8 +825,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         }
     }
 
-    private fun renderState(state: DesktopState) {
-        if (!::statusLabel.isInitialized) return
+    private fun renderState(state: DesktopState) {        if (!::statusLabel.isInitialized) return
         statusLabel.text = when {
             state.running -> "● 已连接"
             state.connecting -> "◌ 连接中..."
@@ -853,7 +852,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                 SwingUtilities.invokeLater { if (isDisplayable) renderState(DesktopRuntime.state()) }
             }
         }
-        updateLabel.text = "后台任务：${state.updateStatus}"
+        updateLabel.text = taskStatusHtml(state)
         errorLabel.text = state.lastError?.let { "提示：$it" } ?: ""
         val prefs = DesktopStore.loadPrefs()
         localProxyLabel.text = "本地代理：SOCKS5 127.0.0.1:${prefs.socksPort} · HTTP 127.0.0.1:${prefs.httpPort}"
@@ -869,11 +868,24 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         } else {
             "默认关闭。Chrome 插件管理代理时不用打开；偶尔需要系统代理时再勾选。"
         }
-        if (::subsStatus.isInitialized) subsStatus.text = "后台任务：${state.updateStatus}"
+        if (::subsStatus.isInitialized) subsStatus.text = taskStatusHtml(state)
         if (::nodesHeader.isInitialized && lastStatusText != state.updateStatus) {
             // Node list header is refreshed by transitions; keep a light hint in the update label.
         }
         lastStatusText = state.updateStatus
+    }
+
+    private fun taskStatusHtml(state: DesktopState): String {
+        val current = if (state.updateRunning) {
+            state.updateCurrent.ifBlank { state.updateStatus }.ifBlank { "执行中..." }
+        } else {
+            "空闲"
+        }
+        val previous = state.updatePrevious.ifBlank { "暂无已完成任务" }
+        val detail = state.updateDetail.ifBlank { "等待任务" }
+        return "<html><b>后台任务：${escapeHtml(current)}</b><br>" +
+            "上一条：${escapeHtml(previous)}<br>" +
+            "调度：${escapeHtml(detail)}</html>"
     }
 
     private fun setupTray() {

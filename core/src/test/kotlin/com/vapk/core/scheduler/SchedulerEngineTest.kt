@@ -343,6 +343,36 @@ class SchedulerEngineTest {
     }
 
     @Test
+    fun prioritizeFreshScreeningReplacesOldPendingAndFrontloadsAdmittedQueue() {
+        val old = (1..4).map { node("old$it", "104.3.0.$it") }
+        val fresh = (1..2).map { node("fresh$it", "104.4.0.$it") }
+        val snapshot = SchedulerSnapshot.create("s", "p", 0).apply { activeNodeKey = null }
+        val engine = SchedulerEngine(SchedulerPolicy(screenedPendingMax = 4, newQueueMax = 2))
+        old.forEachIndexed { index, n ->
+            snapshot.candidates[n.uniqueKey()] = NodeCandidateState(
+                node = n,
+                nodeKey = n.uniqueKey(),
+                screenedLatencyMs = 900L + index,
+                lastScreenedAtMs = 1_000L + index,
+            )
+            snapshot.screenedPending.add(n.uniqueKey())
+            snapshot.admittedKeys.add(n.uniqueKey())
+        }
+        val latencies = fresh.associate { it.uniqueKey() to 700L as Long? }
+        val result = engine.applyScreening(snapshot, fresh, latencies, nowMs = 5_000L, prioritizeFreshKeys = fresh.map { it.uniqueKey() }.toSet())
+
+        assertEquals(2, result.keptKeys.size)
+        assertEquals(2, result.admittedKeys.size)
+        assertEquals(2, result.evictedKeys.size)
+        assertTrue(result.evictedKeys.all { it in old.map { n -> n.uniqueKey() } })
+        assertEquals(fresh.map { it.uniqueKey() }, snapshot.admittedKeys)
+        assertEquals(fresh.map { it.uniqueKey() }, snapshot.screenedPending.take(2))
+        assertEquals(4, snapshot.screenedPending.size)
+        assertTrue(result.evictedKeys.none { it in snapshot.screenedPending })
+        assertTrue(result.evictedKeys.none { it in snapshot.admittedKeys })
+    }
+
+    @Test
     fun forceRefreshScreensRecentAndActiveNodesInCatalogOrder() {
         val activeNode = node("cursor", "104.2.0.1")
         val other = node("other", "104.1.0.9")

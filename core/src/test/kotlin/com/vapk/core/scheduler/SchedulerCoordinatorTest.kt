@@ -171,22 +171,36 @@ class SchedulerCoordinatorTest {
         var connected = false
         val switches = ArrayList<String>()
         val statuses = ArrayList<String>()
+        val taskUpdates = ArrayList<String>()
         val syncedPools = ArrayList<CandidatePool>()
+        val scoreUpdates = ArrayList<NodeScoreRecord>()
+        var onSwitch: ((String) -> Unit)? = null
 
         override fun activeNodeKey(): String? = currentKey
         override fun isConnectedTo(subscriptionId: String): Boolean = connected
         override fun setUpdateState(running: Boolean, status: String) { statuses.add(status) }
+        override fun updateTaskStatus(
+            running: Boolean,
+            current: String,
+            previous: String,
+            detail: String,
+        ) {
+            taskUpdates.add("$running|$current|$previous|$detail")
+        }
         override fun switchToNode(
             subscriptionId: String,
             profileId: String,
             pool: CandidatePool,
             nodeKey: String,
         ): Boolean {
+            onSwitch?.invoke(nodeKey)
             switches.add(nodeKey)
             currentKey = nodeKey
             return true
         }
-        override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {}
+        override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {
+            scoreUpdates.add(record)
+        }
         override fun syncActivePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
             syncedPools.add(pool)
         }
@@ -768,6 +782,11 @@ class SchedulerCoordinatorTest {
         }
         stateStore.saveSchedulerSnapshot(snap)
         var confirmCalls = 0
+        runtime.onSwitch = { key ->
+            val saved = store.scores["s1" to "p"]?.firstOrNull { it.nodeKey == key }
+            assertNotNull("score must be persisted before platform switch", saved)
+            assertTrue("fresh confirm score should be visible at switch time", saved!!.speedMbps > 40.0)
+        }
         val coord = coordinator(
             store, stateStore, runtime,
             probeRoutine = { node -> probeResult(node, if (node.name == "B") 40.0 else 1.0) },
@@ -781,10 +800,74 @@ class SchedulerCoordinatorTest {
         assertEquals(listOf(nodeB.uniqueKey()), runtime.switches)
         assertEquals(nodeB.uniqueKey(), runtime.currentKey)
         assertTrue("expected same-slot CONFIRM", confirmCalls >= 1)
+        assertTrue(
+            "active score must be pushed to runtime after switch",
+            runtime.scoreUpdates.any { it.nodeKey == nodeB.uniqueKey() && it.speedMbps > 40.0 },
+        )
+        assertTrue(
+            "three-line status must report running probe and completed switch summary",
+            runtime.taskUpdates.any { it.startsWith("true|正在测速 B") } &&
+                runtime.taskUpdates.any { it.contains("|空闲|已切换到 B") },
+        )
         val saved = stateStore.snapshots["s1" to "p"]!!
         assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
         assertEquals(nodeB.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
         assertTrue(saved.candidates[nodeB.uniqueKey()]!!.lastSwitchSuccessAtMs > 0L)
+    }
+
+    @Test
+    fun confirmedCandidateRejectedByDwellIsDeferredAndSwitchesWhenDwellExpires() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastScore = 30.0, lastDecisionScore = 30.0, lastDecisionSpeedMbps = 5.0,
+                lastDecisionAtMs = now - 1_000L, lastDecisionKind = SampleKind.ROUTINE,
+                lastEligible = true, lastStable = true, lastTestedAtMs = now - 1_000L,
+                lastSwitchSuccessAtMs = now - 350_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastEligible = true, lastStable = true, lastTestedAtMs = now - 1_000L,
+                lastDecisionAtMs = now - 1_000L,
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        var routineCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> routineCalls++; probeResult(node, 3.0) },
+            probeConfirm = { node -> probeResult(node, 45.0) },
+        )
+
+        val first = coord.tick(input(now + 1_000L, connected = true))
+
+        assertEquals("slot_done", first.action)
+        assertFalse(first.switched)
+        val afterFirst = stateStore.snapshots["s1" to "p"]!!
+        val deferred = afterFirst.candidates[nodeB.uniqueKey()]!!
+        assertTrue("confirmed candidate must be deferred until dwell ends", deferred.retestAfterMs >= now - 350_000L + 600_000L)
+        assertEquals(1, routineCalls)
+
+        // Dwell expires; no new probe slot is due yet, but the deferred confirmed candidate must
+        // be reconsidered and switched without disappearing until the 2h TTL.
+        val second = coord.tick(input(deferred.retestAfterMs + 1_000L, connected = true))
+
+        assertEquals("switched", second.action)
+        assertTrue(second.switched)
+        assertEquals(nodeB.uniqueKey(), runtime.currentKey)
+        assertEquals(nodeB.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
+        assertEquals(1, routineCalls)
     }
 
     @Test

@@ -227,6 +227,55 @@ public class SchedulerCoordinator(
     @Volatile
     private var deepSamples: Int = 0
 
+    private var statusPrevious: String = "暂无已完成任务"
+    private var statusDetail: String = "调度：等待任务"
+
+    private fun queueDetail(snapshot: SchedulerSnapshot?): String {
+        if (snapshot == null) return "调度：等待首次刷新"
+        val admitted = snapshot.admittedKeys.size
+        val pending = snapshot.screenedPending.size
+        val candidates = snapshot.candidates.size
+        val deep = if (deepUntilWallMs > 0L) " · 深度诊断进行中" else ""
+        return "调度：待测队列 $admitted · 待筛选 $pending · 候选 $candidates$deep"
+    }
+
+    private fun publishTaskRunning(current: String, snapshot: SchedulerSnapshot?) {
+        statusDetail = queueDetail(snapshot)
+        runCatching {
+            runtime.updateTaskStatus(
+                running = true,
+                current = current,
+                previous = statusPrevious,
+                detail = statusDetail,
+            )
+        }
+    }
+
+    private fun publishTaskCompleted(previous: String, snapshot: SchedulerSnapshot?) {
+        if (previous.isNotBlank()) statusPrevious = previous
+        statusDetail = queueDetail(snapshot)
+        runCatching {
+            runtime.updateTaskStatus(
+                running = false,
+                current = "空闲",
+                previous = statusPrevious,
+                detail = statusDetail,
+            )
+        }
+    }
+
+    private fun publishTaskIdle(snapshot: SchedulerSnapshot?) {
+        statusDetail = queueDetail(snapshot)
+        runCatching {
+            runtime.updateTaskStatus(
+                running = false,
+                current = "空闲",
+                previous = statusPrevious,
+                detail = statusDetail,
+            )
+        }
+    }
+
     fun isDeepActive(nowMs: Long = System.currentTimeMillis()): Boolean = deepUntilWallMs > nowMs
 
     fun startDeepWindow(
@@ -358,13 +407,16 @@ public class SchedulerCoordinator(
             val node = snapshot.candidates[key]?.node ?: store.loadNodeCatalog(input.subscriptionId).nodes.firstOrNull { it.uniqueKey() == key }
             if (node == null) {
                 stopDeepWindow("active_node_missing")
+                publishTaskCompleted("深度诊断已停止：当前节点不存在", lastLoadedSnapshot)
                 return SchedulerTickResult("deep_stopped_node_missing")
             }
+            publishTaskRunning("正在深度诊断采样 ${node.name}...", snapshot)
             val ok = runDeepSample(node, key, snapshot, sub, input)
             if (!ok) {
                 // A single failed diagnostic sample does not end the explicit window; wait for the
                 // next 2-minute sample or another stop condition (budget/network/switch/expiry).
                 deepLastSampleAtMs = now
+                publishTaskCompleted("深度诊断采样失败 ${node.name}（稍后重试）", snapshot)
                 return SchedulerTickResult("deep_probe_failed")
             }
             synchronized(deepLock) {
@@ -373,6 +425,7 @@ public class SchedulerCoordinator(
                     deepSamples += 1
                 }
             }
+            publishTaskCompleted("深度诊断采样完成 ${node.name}（累计 ${deepSamples} 次）", snapshot)
             return SchedulerTickResult("deep_sample")
         }
         return SchedulerTickResult("deep_waiting")
@@ -536,6 +589,8 @@ public class SchedulerCoordinator(
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
+        lastLoadedSnapshot = snapshot
+        publishTaskRunning("正在拉取订阅（全量刷新）...", snapshot)
         recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "manual_full_refresh")
         snapshot.ownerSessionId = sessionId
         if (input.bootId.isNotEmpty()) snapshot.ownerBootId = input.bootId
@@ -585,6 +640,7 @@ public class SchedulerCoordinator(
                 ),
             )
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("全量刷新失败：拉取订阅失败", snapshot)
             return SchedulerTickResult("fetch_failed", message = "拉取订阅失败：${t.javaClass.simpleName}")
         }
         snapshot.fetchFailureCount = 0
@@ -615,6 +671,7 @@ public class SchedulerCoordinator(
         val freshNodes = fetched.pool.nodes.distinctBy { it.uniqueKey() }
         if (freshNodes.isEmpty()) {
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("全量刷新失败：订阅没有可用节点", snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
         // Full refresh scans the newly fetched subscription nodes AND the existing optimized pool
@@ -657,7 +714,7 @@ public class SchedulerCoordinator(
                 "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
             ),
         )
-        runCatching { runtime.setUpdateState(true, "正在全量刷新 0/${scanNodes.size}...") }
+        publishTaskRunning("正在全量刷新 0/${scanNodes.size}（逐节点测速）...", snapshot)
         for (chunk in scanNodes.chunked(waveSize)) {
             if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
             if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
@@ -688,6 +745,10 @@ public class SchedulerCoordinator(
             }
             val signal = CancellationSignal()
             activeSignal = signal
+            publishTaskRunning(
+                "正在全量刷新 $testedCount/${scanNodes.size}：${waveNodes.joinToString("、") { it.name }}",
+                snapshot,
+            )
             val coreStartedMs = System.nanoTime() / 1_000_000L
             emitProbeCore("probe_core_started", "full_refresh", waveNodes.size, coreStartedMs)
             val session = try {
@@ -738,6 +799,7 @@ public class SchedulerCoordinator(
                         "usable" to usableCount,
                     ),
                 )
+                publishTaskCompleted("全量刷新已取消（已完成 $testedCount/${scanNodes.size}）", snapshot)
                 return SchedulerTickResult("cancelled", message = "已取消")
             }
             for ((node, res) in waveResults) {
@@ -783,7 +845,7 @@ public class SchedulerCoordinator(
                     },
                 )
             }
-            runCatching { runtime.setUpdateState(true, "正在全量刷新 $testedCount/${scanNodes.size}...") }
+            publishTaskRunning("正在全量刷新 $testedCount/${scanNodes.size}（可用 $usableCount）...", snapshot)
             emit(
                 "scheduler-events/1", "full_refresh_progress",
                 mapOf("tested" to testedCount, "total" to scanNodes.size, "usable" to usableCount),
@@ -829,6 +891,7 @@ public class SchedulerCoordinator(
                     "fullRefresh" to true,
                 ),
             )
+            publishTaskCompleted(message, snapshot)
             return SchedulerTickResult("failed", message = message)
         }
         snapshot.activeNodeKey = chosenKey
@@ -849,6 +912,7 @@ public class SchedulerCoordinator(
             if (autoSelect && runtime.isConnectedTo(input.subscriptionId)) {
                 val current = runtime.activeNodeKey() ?: currentActive
                 if (current != null && current != chosenKey) {
+                    publishTaskRunning("正在切换节点到 ${snapshot.candidates[chosenKey]?.node?.name ?: chosenKey}...", snapshot)
                     val ok = runCatching {
                         runtime.switchToNode(input.subscriptionId, input.profileId, pool, chosenKey)
                     }.getOrDefault(false)
@@ -870,6 +934,9 @@ public class SchedulerCoordinator(
                 } else {
                     runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
                 }
+            }
+            snapshot.activeNodeKey?.let { activeKey ->
+                candidateScoreRecord(snapshot, activeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
             }
         }
         stateStore.saveSchedulerSnapshot(snapshot)
@@ -897,10 +964,12 @@ public class SchedulerCoordinator(
             if (switched) append("，已切换")
             if (budgetStopped) append("（预算不足提前停止）")
         }
+        val completion = "全量刷新完成：测速 $testedCount/${scanNodes.size} 个，可用 $usableCount 个，当前 ${finalCand?.node?.name ?: "-"}（$speedText Mbps）$notes"
+        publishTaskCompleted(completion, snapshot)
         return SchedulerTickResult(
             action = "full_refresh_done",
             switched = switched,
-            message = "全量刷新完成：测速 $testedCount/${scanNodes.size} 个，可用 $usableCount 个，当前 ${finalCand?.node?.name ?: "-"}（$speedText Mbps）$notes",
+            message = completion,
         )
     }
 
@@ -1033,16 +1102,22 @@ public class SchedulerCoordinator(
     }
 
     private fun runBootstrap(input: SchedulerTickInput, snapshot: SchedulerSnapshot): SchedulerTickResult {
+        lastLoadedSnapshot = snapshot
         val sub = store.loadSubscription(input.subscriptionId)
-            ?: return SchedulerTickResult("failed", message = "未找到订阅")
+            ?: run {
+                publishTaskCompleted("更新失败：未找到订阅", snapshot)
+                return SchedulerTickResult("failed", message = "未找到订阅")
+            }
         if ((input.isRoaming && !policy.bootstrapAllowedOnRoaming) ||
             (input.isMetered && !policy.bootstrapAllowedOnMetered)
         ) {
+            publishTaskCompleted("当前网络下已暂停节点测速", snapshot)
             return SchedulerTickResult("failed", message = "当前网络下已暂停节点测速")
         }
         val prefs = preferencesProvider()
         val bootstrapEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
         applyConfigFingerprint(snapshot, prefs, input.nowWallMs)
+        publishTaskRunning("正在拉取订阅（首次连接）...", snapshot)
         emit(
             "scheduler-events/1", "bootstrap_started",
             mapOf(
@@ -1055,7 +1130,9 @@ public class SchedulerCoordinator(
         val fetched = try {
             subscriptionServiceFactory().refresh(sub, 1)
         } catch (t: Throwable) {
-            return SchedulerTickResult("failed", message = "拉取订阅失败：${t.message ?: t.javaClass.simpleName}")
+            val message = "拉取订阅失败：${t.message ?: t.javaClass.simpleName}"
+            publishTaskCompleted("更新失败：$message", snapshot)
+            return SchedulerTickResult("failed", message = message)
         }
         if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
         if (stateStore.subscriptionEpoch(input.subscriptionId) != bootstrapEpoch) {
@@ -1080,6 +1157,7 @@ public class SchedulerCoordinator(
         } else selected
         if (candidates.isEmpty()) {
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("更新失败：订阅没有可用节点", snapshot)
             return SchedulerTickResult("failed", message = "订阅没有可用节点")
         }
         val singleReserve = policy.routineSampleBytes + policy.requestOverheadBytes * 2L + policy.latencyReserveBytes
@@ -1097,8 +1175,10 @@ public class SchedulerCoordinator(
         ) {
             emit("scheduler-events/1", "bootstrap_failed", mapOf("reason" to "budget"))
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("更新失败：今日测试预算不足，已保留缓存节点", snapshot)
             return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
+        publishTaskRunning("正在延迟筛选 ${candidates.size} 个节点（首次连接）...", snapshot)
         val (latencies, screeningStarted) = runScreeningPhase(candidates, prefs)
         if (screeningStarted) {
             for (node in candidates) {
@@ -1127,6 +1207,7 @@ public class SchedulerCoordinator(
         }
         if (probeNodes.isEmpty()) {
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("节点延迟筛选后均不可用", snapshot)
             return SchedulerTickResult("failed", message = "节点延迟筛选后均不可用")
         }
         var waveConcurrency = if (probeNodes.size == 1 || input.isRoaming || input.connected) {
@@ -1163,11 +1244,13 @@ public class SchedulerCoordinator(
         ) {
             emit("scheduler-events/1", "bootstrap_failed", mapOf("reason" to "budget_after_screen"))
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("更新失败：今日测试预算不足，已保留缓存节点", snapshot)
             return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
         val results = LinkedHashMap<String, ProbeResult>()
         val signal = CancellationSignal()
         activeSignal = signal
+        publishTaskRunning("正在测速 ${probeNodes.joinToString("、") { it.name }}（首次连接）...", snapshot)
         val bootstrapCoreMs = System.nanoTime() / 1_000_000L
         emitProbeCore("probe_core_started", "bootstrap", probeNodes.size, bootstrapCoreMs)
         val session = try {
@@ -1176,6 +1259,7 @@ public class SchedulerCoordinator(
             if (activeSignal === signal) activeSignal = null
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "bootstrap", "error" to t.javaClass.simpleName))
             emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs, t.javaClass.simpleName)
+            publishTaskCompleted("测速核心启动失败：${t.javaClass.simpleName}", snapshot)
             return SchedulerTickResult("failed", message = "测速核心启动失败：${t.javaClass.simpleName}")
         }
         var earlyStopped = false
@@ -1219,6 +1303,7 @@ public class SchedulerCoordinator(
             if (activeSignal === signal) activeSignal = null
             if (signal.isCancelled && !earlyStopped) {
                 stateStore.saveSchedulerSnapshot(snapshot)
+                publishTaskCompleted("更新已取消", snapshot)
                 return SchedulerTickResult("cancelled", message = "已取消")
             }
         }
@@ -1253,6 +1338,7 @@ public class SchedulerCoordinator(
         } else null
         val chosen = manualChoice ?: best ?: run {
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("本轮未找到可用节点", snapshot)
             return SchedulerTickResult("failed", message = "本轮未找到可用节点")
         }
         val bestCand = snapshot.candidates[chosen.first]
@@ -1270,6 +1356,7 @@ public class SchedulerCoordinator(
         }
         if (!profileMatches(input.profileId)) {
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("网络已切换，更新已取消", snapshot)
             return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
         }
         val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
@@ -1285,6 +1372,9 @@ public class SchedulerCoordinator(
                 runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
             }
         }
+        candidateScoreRecord(snapshot, snapshot.activeNodeKey ?: chosen.first)?.let {
+            runtime.updateActiveScore(input.profileId, it)
+        }
         stateStore.saveSchedulerSnapshot(snapshot)
         emit(
             "scheduler-events/1", "bootstrap_connected",
@@ -1296,10 +1386,12 @@ public class SchedulerCoordinator(
                 "bytesRead" to chosen.second.bytesRead,
             ),
         )
+        val completion = "已找到可用节点 ${bestCand?.node?.name ?: "-"}（${String.format(java.util.Locale.US, "%.1f", chosen.second.score.speedMbps)} Mbps）"
+        publishTaskCompleted(completion, snapshot)
         return SchedulerTickResult(
             action = "bootstrap_ready",
             switched = switched,
-            message = "已找到可用节点 ${bestCand?.node?.name ?: "-"}（${String.format(java.util.Locale.US, "%.1f", chosen.second.score.speedMbps)} Mbps）",
+            message = completion,
         )
     }
 
@@ -1388,6 +1480,7 @@ public class SchedulerCoordinator(
             stopDeepWindow("vpn_disconnected")
             transitionState(snapshot, SchedulerState.IDLE, null, input.nowWallMs, "disconnected")
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskIdle(snapshot)
             return SchedulerTickResult("idle_disconnected")
         }
         if (resolution !is ProfileResolution.Resolved) {
@@ -1413,11 +1506,13 @@ public class SchedulerCoordinator(
             if (!wasPaused) {
                 emit("scheduler-events/1", "paused", mapOf("holdReason" to HoldReason.NO_NETWORK.name))
             }
+            publishTaskIdle(snapshot)
             return SchedulerTickResult("hold_network", message = "network profile unresolved")
         }
         if (resolution.profileId != input.profileId) {
             stopDeepWindow("profile_changed")
             stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskIdle(snapshot)
             return SchedulerTickResult("profile_mismatch", message = "网络已切换，调度已暂停")
         }
         if (runtime.isConnectedTo(input.subscriptionId)) {
@@ -1441,6 +1536,7 @@ public class SchedulerCoordinator(
             if (!wasPaused) {
                 emit("scheduler-events/1", "paused", mapOf("holdReason" to HoldReason.ROAMING_LIMIT.name))
             }
+            publishTaskIdle(snapshot)
             return SchedulerTickResult("hold_roaming")
         }
         if (snapshot.state == SchedulerState.PAUSED && snapshot.holdReason != HoldReason.USER_PAUSED) {
@@ -1476,6 +1572,7 @@ public class SchedulerCoordinator(
             if (!wasPaused) {
                 emit("scheduler-events/1", "paused", mapOf("holdReason" to HoldReason.QUOTA_EXHAUSTED.name))
             }
+            publishTaskIdle(snapshot)
             return SchedulerTickResult("hold_quota")
         }
         when (snapshot.state) {
@@ -1517,12 +1614,21 @@ public class SchedulerCoordinator(
             }
         }
 
+        var deferredSwitchHandled = false
+        if (profileMatches(input.profileId)) {
+            tryDeferredConfirmedSwitch(snapshot, input)?.let { deferred ->
+                action = deferred.action
+                switched = deferred.switched
+                if (deferred.message.isNotBlank()) message = deferred.message
+                deferredSwitchHandled = true
+            }
+        }
         val canRunSlot = snapshot.state == SchedulerState.PROBING ||
             snapshot.state == SchedulerState.WARMUP ||
             snapshot.state == SchedulerState.IDLE_NO_CANDIDATES ||
             snapshot.state == SchedulerState.IDLE ||
             snapshot.state == SchedulerState.SCREENING
-        if (canRunSlot && profileMatches(input.profileId)) {
+        if (!deferredSwitchHandled && canRunSlot && profileMatches(input.profileId)) {
             val jitter = ((input.nowWallMs / 1000L) % 31L - 15L) * 1000L
             val plan = engine.planNextSlot(
                 snapshot = snapshot,
@@ -1554,6 +1660,7 @@ public class SchedulerCoordinator(
             return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
         }
         stateStore.saveSchedulerSnapshot(snapshot)
+        publishTaskIdle(snapshot)
         return SchedulerTickResult(action, switched, message)
     }
 
@@ -1573,10 +1680,12 @@ public class SchedulerCoordinator(
         val prefs = preferencesProvider()
         val signal = CancellationSignal()
         activeSignal = signal
+        publishTaskRunning("正在复测当前节点 ${cand.node.name}...", snapshot)
         val session = try {
             probeFactory.open(listOf(cand.node), prefs)
         } catch (_: Throwable) {
             if (activeSignal === signal) activeSignal = null
+            publishTaskCompleted("当前节点复测失败 ${cand.node.name}：核心启动失败", snapshot)
             return null
         }
         return try {
@@ -1604,8 +1713,11 @@ public class SchedulerCoordinator(
                 "probe-samples/1", "probe_sample",
                 sampleEventFields(snapshot, slotId, activeKey, cand.node.name, "ACTIVE_CALIBRATION", res, sample),
             )
+            val speedText = String.format(java.util.Locale.US, "%.1f", cand.lastDecisionSpeedMbps)
+            publishTaskCompleted("当前节点复测完成 ${cand.node.name}：$speedText Mbps", snapshot)
             SchedulerTickResult("active_calibrated")
         } catch (_: Throwable) {
+            publishTaskCompleted("当前节点复测失败 ${cand.node.name}", snapshot)
             null
         } finally {
             runCatching { session.close() }
@@ -1740,6 +1852,7 @@ public class SchedulerCoordinator(
         snapshot.fetchGeneration += 1L
         val fetchGeneration = snapshot.fetchGeneration
         val fetchStartedNs = System.nanoTime()
+        publishTaskRunning("正在拉取订阅...", snapshot)
         emit(
             "scheduler-events/1", "fetch_started",
             mapOf(
@@ -1771,7 +1884,9 @@ public class SchedulerCoordinator(
                     "durationMs" to ((System.nanoTime() - fetchStartedNs) / 1_000_000L),
                 ),
             )
-            return SchedulerTickResult("fetch_failed", message = "拉取订阅失败：${t.javaClass.simpleName}")
+            val message = "拉取订阅失败：${t.javaClass.simpleName}"
+            publishTaskCompleted(message, snapshot)
+            return SchedulerTickResult("fetch_failed", message = message)
         }
         snapshot.fetchFailureCount = 0
         snapshot.fetchBackoffUntilMs = 0L
@@ -1801,7 +1916,9 @@ public class SchedulerCoordinator(
         )
         if (candidates.isEmpty()) {
             emit("scheduler-events/1", "queue_empty", mapOf("reason" to "no_screening_candidates", "catalogCount" to merged.nodes.size))
-            return SchedulerTickResult("fetch_only", message = "已更新订阅（${result.pool.nodes.size} 个节点）")
+            val message = "已更新订阅（${result.pool.nodes.size} 个节点）"
+            publishTaskCompleted(message, snapshot)
+            return SchedulerTickResult("fetch_only", message = message)
         }
         if (sub.quotaLimited && !engine.canAfford(
                 snapshot,
@@ -1816,11 +1933,14 @@ public class SchedulerCoordinator(
         ) {
             emit("scheduler-events/1", "screening_skipped", mapOf("reason" to "budget"))
             emit("scheduler-events/1", "queue_deferred", mapOf("reason" to "budget", "candidateCount" to candidates.size))
-            return SchedulerTickResult("fetch_only", message = "预算不足，已跳过本轮延迟筛选")
+            val message = "订阅已更新；预算不足，已跳过本轮延迟筛选"
+            publishTaskCompleted(message, snapshot)
+            return SchedulerTickResult("fetch_only", message = message)
         }
         val latencies = LinkedHashMap<String, Long?>()
         val signal = CancellationSignal()
         activeSignal = signal
+        publishTaskRunning("正在延迟筛选 ${candidates.size} 个节点...", snapshot)
         val screenCoreMs = System.nanoTime() / 1_000_000L
         emitProbeCore("probe_core_started", "screen", candidates.size, screenCoreMs)
         val session = try {
@@ -1828,7 +1948,9 @@ public class SchedulerCoordinator(
         } catch (t: Throwable) {
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
             emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs, t.javaClass.simpleName)
-            return SchedulerTickResult("screen_core_failed", message = "筛选核心启动失败：${t.javaClass.simpleName}")
+            val message = "筛选核心启动失败：${t.javaClass.simpleName}"
+            publishTaskCompleted("筛选失败：${t.javaClass.simpleName}", snapshot)
+            return SchedulerTickResult("screen_core_failed", message = message)
         }
         try {
             val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
@@ -1857,7 +1979,19 @@ public class SchedulerCoordinator(
             emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs)
             if (activeSignal === signal) activeSignal = null
         }
-        val apply = engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
+        val fetchedKeys = result.pool.nodes.map { it.uniqueKey() }.toSet()
+        val newKeys = result.pool.nodes
+            .filter { node -> catalog.nodes.none { it.uniqueKey() == node.uniqueKey() } }
+            .map { it.uniqueKey() }
+            .toSet()
+        val prioritizeFreshKeys = if (input.manualRefresh) fetchedKeys else newKeys
+        val apply = engine.applyScreening(
+            snapshot,
+            candidates,
+            latencies,
+            input.nowWallMs,
+            prioritizeFreshKeys = prioritizeFreshKeys,
+        )
         // Every submitted 204 screen attempt is charged (including wall-deadline timeouts).
         for (node in candidates) {
             engine.chargeBudget(
@@ -1875,6 +2009,7 @@ public class SchedulerCoordinator(
                 "admitted" to apply.admittedKeys.size,
                 "timedOut" to apply.timedOutKeys.size,
                 "overflow" to apply.overflowKeys.size,
+                "evicted" to apply.evictedKeys.size,
                 "rejected" to apply.rejectedByLatencyKeys.size,
                 "medianLatencyMs" to apply.medianLatencyMs,
                 "screenedPendingSize" to snapshot.screenedPending.size,
@@ -1882,14 +2017,131 @@ public class SchedulerCoordinator(
             ),
         )
         val overflow = apply.overflowKeys.size
-        val admitted = apply.admittedKeys.size
+        val evicted = apply.evictedKeys.size
         val message = buildString {
-            append("订阅已更新：延迟筛选 ${candidates.size} 个节点，")
-            append("${apply.keptKeys.size} 个通过")
-            append("，${admitted} 个进入测速队列")
-            if (overflow > 0) append("（${overflow} 个因队列已满未入队）")
+            append("订阅已更新：延迟筛选 ${candidates.size} 个，通过 ${apply.keptKeys.size} 个；")
+            append("待测队列 ${snapshot.admittedKeys.size} 个，待筛选 ${snapshot.screenedPending.size} 个")
+            if (evicted > 0) append("，新节点优先替换旧待筛 $evicted 个")
+            if (overflow > 0) append("（$overflow 个通过但未入队）")
         }
+        publishTaskCompleted(message, snapshot)
         return SchedulerTickResult("screened", message = message)
+    }
+
+    private fun tryDeferredConfirmedSwitch(
+        snapshot: SchedulerSnapshot,
+        input: SchedulerTickInput,
+    ): SchedulerTickResult? {
+        if (!input.connected || snapshot.inFlight != null) return null
+        val activeKey = runtime.activeNodeKey() ?: snapshot.activeNodeKey ?: return null
+        val autoSelect = store.loadAutoSelect()
+        if (!autoSelect) return null
+        val now = input.nowWallMs
+        val due = snapshot.candidates.values
+            .filter { c ->
+                c.nodeKey != activeKey &&
+                    !c.isQuarantined(now) &&
+                    c.retestAfterMs in 1L..now &&
+                    c.confirmEligible &&
+                    c.confirmSpeedMbps != null &&
+                    c.confirmScore != null
+            }
+            .mapNotNull { c ->
+                val decision = engine.decideSwitch(snapshot, c.nodeKey, input.currentHealthy, autoSelect, now)
+                if (decision.accepted) c to decision else null
+            }
+            .maxByOrNull { it.first.confirmScore ?: 0.0 }
+            ?: return null
+        val (candidate, decision) = due
+        if (!stateAlive(input.subscriptionId)) {
+            return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        }
+        val epochAtStart = stateStore.subscriptionEpoch(input.subscriptionId)
+        val planName = candidate.node.name
+        val speedText = String.format(java.util.Locale.US, "%.1f", candidate.confirmSpeedMbps ?: 0.0)
+        emit(
+            "scheduler-events/1", "deferred_switch_due",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(candidate.nodeKey),
+                "nodeName" to planName,
+                "deferUntilMs" to candidate.retestAfterMs,
+                "confirmSpeedMbps" to candidate.confirmSpeedMbps,
+                "decisionCode" to decision.decisionCode.name,
+            ),
+        )
+        emit(
+            "decisions/1", "switch_decision",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(candidate.nodeKey),
+                "nodeName" to planName,
+                "decision" to "ACCEPTED",
+                "decisionCode" to decision.decisionCode.name,
+                "reason" to "deferred_confirmed:${decision.reason}",
+                "currentEffectiveScore" to decision.currentEffectiveScore,
+                "currentConfidence" to decision.currentConfidence,
+                "currentReferenceSpeedMbps" to decision.currentReferenceSpeedMbps,
+                "candidateConfirmScore" to candidate.confirmScore,
+                "candidateConfirmSpeedMbps" to candidate.confirmSpeedMbps,
+                "candidateTemporalStable" to candidate.lastStable,
+                "mode" to "auto_deferred",
+            ),
+        )
+        publishTaskRunning("驻留期结束，正在切换到 $planName...", snapshot)
+        val pool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
+        savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+        val ok = runCatching {
+            runtime.switchToNode(input.subscriptionId, input.profileId, pool, candidate.nodeKey)
+        }.getOrDefault(false)
+        engine.recordSwitchResult(snapshot, candidate.nodeKey, ok, now, reason = "auto_deferred")
+        var switched = false
+        if (ok) {
+            switched = true
+            candidate.retestAfterMs = 0L
+            val committedPool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
+            savePoolAndScores(snapshot, committedPool, input.subscriptionId, input.profileId)
+            runtime.syncActivePool(input.subscriptionId, input.profileId, committedPool)
+            candidateScoreRecord(snapshot, candidate.nodeKey)?.let {
+                runtime.updateActiveScore(input.profileId, it)
+            }
+        } else {
+            candidate.retestAfterMs = candidate.switchCooldownUntilMs.coerceAtLeast(now + 1_000L)
+            val restoredPool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
+            if (restoredPool.nodes.isNotEmpty()) {
+                savePoolAndScores(snapshot, restoredPool, input.subscriptionId, input.profileId)
+                runtime.syncActivePool(input.subscriptionId, input.profileId, restoredPool)
+            }
+            snapshot.activeNodeKey?.let { key ->
+                candidateScoreRecord(snapshot, key)?.let { runtime.updateActiveScore(input.profileId, it) }
+            }
+        }
+        emit(
+            "decisions/1", "switch_result",
+            mapOf(
+                "result" to if (ok) "SUCCESS" else "FAILED",
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(candidate.nodeKey),
+                "deferred" to true,
+            ),
+        )
+        emit(
+            "scheduler-events/1", "deferred_switch_result",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(candidate.nodeKey),
+                "nodeName" to planName,
+                "switched" to switched,
+                "epochUnchanged" to (stateStore.subscriptionEpoch(input.subscriptionId) == epochAtStart),
+            ),
+        )
+        val summary = if (switched) {
+            "驻留期结束，已切换到 $planName（$speedText Mbps，${decision.decisionCode.name}）"
+        } else {
+            "驻留期结束切换 $planName 失败（$speedText Mbps）"
+        }
+        publishTaskCompleted(summary, snapshot)
+        return SchedulerTickResult(
+            if (switched) "switched" else "switch_failed",
+            switched,
+            message = if (switched) "已切换到更优节点：$planName" else "",
+        )
     }
 
     private fun executeSlot(
@@ -1922,8 +2174,15 @@ public class SchedulerCoordinator(
                 ),
             )
             emit("scheduler-events/1", "paused", mapOf("holdReason" to HoldReason.QUOTA_EXHAUSTED.name))
+            publishTaskCompleted("跳过测速 ${plan.nodeName}：今日测试预算不足", snapshot)
             return SchedulerTickResult("slot_deferred_budget")
         }
+        val roleLabel = when (plan.role) {
+            SlotRole.NEW -> "新节点"
+            SlotRole.RETEST -> "复测"
+            SlotRole.QUARANTINE_RETRY -> "隔离复测"
+        }
+        publishTaskRunning("正在测速 ${plan.nodeName}（$roleLabel）...", snapshot)
         emit(
             "scheduler-events/1", "slot_scheduled",
             mapOf(
@@ -1959,6 +2218,7 @@ public class SchedulerCoordinator(
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "slot", "error" to t.javaClass.simpleName))
             emitProbeCore("probe_core_closed", "slot", 1, probeCoreStartedMs, t.javaClass.simpleName)
             if (activeSignal === signal) activeSignal = null
+            publishTaskCompleted("测速失败 ${plan.nodeName}：核心启动失败", snapshot)
             return SchedulerTickResult("probe_core_failed", message = "probe core failed: ${t.javaClass.simpleName}")
         }
         var switched = false
@@ -1998,6 +2258,7 @@ public class SchedulerCoordinator(
             )
             emitQuarantineTransition(plan.nodeKey, plan.nodeName, wasQuarantined, candidate.isQuarantined(input.nowWallMs), candidate)
             if (routineResult.awaitingConfirm) {
+                publishTaskRunning("正在确认 ${plan.nodeName}（CONFIRM）...", snapshot)
                 val confirmWasQuarantined = candidate.isQuarantined(input.nowWallMs)
                 val confirm = session.probeConfirm(candidate.node, signal)
                 val confirmSample = toSample(snapshot, plan, confirm, SampleKind.CONFIRM, policy.confirmSampleBytes, candidate, input.nowWallMs)
@@ -2036,9 +2297,11 @@ public class SchedulerCoordinator(
         }
         if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
         if (!stateAlive(input.subscriptionId)) {
+            publishTaskCompleted("测速结果已丢弃：订阅已删除", snapshot)
             return deletedResult(snapshot, input.subscriptionId, input.profileId)
         }
         if (stateStore.subscriptionEpoch(input.subscriptionId) != slotEpoch) {
+            publishTaskCompleted("测速结果已丢弃：订阅已变更", snapshot)
             return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
         }
 
@@ -2070,6 +2333,33 @@ public class SchedulerCoordinator(
                 "mode" to if (autoSelect) "auto" else "manual",
             ),
         )
+        if (!decision.accepted && decision.decisionCode in setOf(
+                DecisionCode.REJECT_DWELL,
+                DecisionCode.REJECT_COOLDOWN,
+            ) && candidate.confirmEligible && candidate.confirmSpeedMbps != null
+        ) {
+            // A confirmed candidate rejected only by dwell/cooldown must be reconsidered
+            // automatically once that window expires, instead of disappearing for the 2h TTL.
+            val deferUntil = when (decision.decisionCode) {
+                DecisionCode.REJECT_DWELL -> {
+                    val activeState = snapshot.activeNodeKey?.let { snapshot.candidates[it] }
+                    val switchedAt = activeState?.lastSwitchSuccessAtMs ?: 0L
+                    if (switchedAt > 0L) switchedAt + policy.minDwellMs else input.nowWallMs + policy.minDwellMs
+                }
+                else -> candidate.switchCooldownUntilMs
+            }.coerceAtLeast(input.nowWallMs + 1_000L)
+            candidate.retestAfterMs = maxOf(candidate.retestAfterMs, deferUntil)
+            emit(
+                "scheduler-events/1", "switch_deferred",
+                mapOf(
+                    "slotId" to plan.slotId,
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                    "nodeName" to plan.nodeName,
+                    "decisionCode" to decision.decisionCode.name,
+                    "deferUntilMs" to deferUntil,
+                ),
+            )
+        }
         if (decision.accepted && snapshot.selectionVersion != selectionAtStart) {
             decisionOutcome = "STALE_SELECTION"
             emit(
@@ -2083,9 +2373,14 @@ public class SchedulerCoordinator(
             )
         } else if (decision.accepted) {
             if (!stateAlive(input.subscriptionId) || stateStore.subscriptionEpoch(input.subscriptionId) != slotEpoch) {
+                publishTaskCompleted("测速结果已丢弃：订阅已变更", snapshot)
                 return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
             }
             val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
+            // Persist updated candidate scores before asking the platform to switch, otherwise
+            // Android/Windows read the stale score store during core reload and show "--".
+            savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+            publishTaskRunning("正在切换节点到 ${plan.nodeName}...", snapshot)
             val ok = runCatching { runtime.switchToNode(input.subscriptionId, input.profileId, pool, plan.nodeKey) }.getOrDefault(false)
             engine.recordSwitchResult(snapshot, plan.nodeKey, ok, input.nowWallMs, reason = "auto")
             decisionOutcome = if (ok) "SUCCESS" else "FAILED"
@@ -2094,8 +2389,19 @@ public class SchedulerCoordinator(
                 val committedPool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
                 savePoolAndScores(snapshot, committedPool, input.subscriptionId, input.profileId)
                 runtime.syncActivePool(input.subscriptionId, input.profileId, committedPool)
+                candidateScoreRecord(snapshot, plan.nodeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
                 switched = true
             } else {
+                // Keep the persisted pool/scores aligned with the unchanged active node after a
+                // failed switch, including the candidate's updated cooldown bookkeeping.
+                val restoredPool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
+                if (restoredPool.nodes.isNotEmpty()) {
+                    savePoolAndScores(snapshot, restoredPool, input.subscriptionId, input.profileId)
+                    runtime.syncActivePool(input.subscriptionId, input.profileId, restoredPool)
+                }
+                snapshot.activeNodeKey?.let { activeKey ->
+                    candidateScoreRecord(snapshot, activeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
+                }
                 emit("decisions/1", "switch_result", mapOf("result" to "FAILED", "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey)))
             }
         } else {
@@ -2105,6 +2411,9 @@ public class SchedulerCoordinator(
             if (pool.nodes.isNotEmpty()) {
                 savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
                 runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+            }
+            snapshot.activeNodeKey?.let { activeKey ->
+                candidateScoreRecord(snapshot, activeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
             }
         }
         emit(
@@ -2121,6 +2430,15 @@ public class SchedulerCoordinator(
                 "durationMs" to (input.nowWallMs - plan.startedAtMs).coerceAtLeast(0L),
             ),
         )
+        val speedText = String.format(java.util.Locale.US, "%.1f", candidate.lastDecisionSpeedMbps)
+        val summary = if (switched) {
+            "已切换到 ${plan.nodeName}（${speedText} Mbps，${decision.decisionCode.name}）"
+        } else if (decisionOutcome == "FAILED") {
+            "切换 ${plan.nodeName} 失败（${speedText} Mbps，${decision.decisionCode.name}）"
+        } else {
+            "${plan.nodeName} 测速完成：${speedText} Mbps，${decision.decisionCode.name}，未切换"
+        }
+        publishTaskCompleted(summary, snapshot)
         return SchedulerTickResult(
             if (switched) "switched" else "slot_done",
             switched,
@@ -2327,28 +2645,32 @@ public class SchedulerCoordinator(
         return CandidatePool(nodes = ranked, groups = groups, rules = rules)
     }
 
+    private fun candidateScoreRecord(snapshot: SchedulerSnapshot, nodeKey: String): NodeScoreRecord? {
+        val c = snapshot.candidates[nodeKey] ?: return null
+        return NodeScoreRecord(
+            nodeKey = c.nodeKey,
+            nodeName = c.node.name,
+            speedMbps = c.lastDecisionSpeedMbps,
+            latencyMs = c.routineMedianLatencyMs.coerceAtLeast(-1L),
+            successRate = c.successRateRecent,
+            score = c.lastDecisionScore,
+            label = c.lastLabel,
+            speedGrade = c.lastLabel.firstOrNull()?.toString().orEmpty(),
+            latencyGrade = c.lastLabel.getOrNull(1)?.toString().orEmpty(),
+            eligible = c.lastEligible,
+            reason = if (c.quarantineUntilMs > 0L) "quarantined" else "ok",
+            timestamp = c.lastDecisionAtMs,
+            stable = c.lastStable,
+        )
+    }
+
     private fun savePoolAndScores(snapshot: SchedulerSnapshot, pool: CandidatePool, subscriptionId: String, profileId: String) {
         if (pool.nodes.isEmpty()) return
         store.saveProfilePool(subscriptionId, profileId, pool)
         val poolKeys = pool.nodes.map { it.uniqueKey() }.toSet()
-        val scores = snapshot.candidates.values.mapNotNull { c ->
-            if (c.nodeKey !in poolKeys) return@mapNotNull null
-            NodeScoreRecord(
-                nodeKey = c.nodeKey,
-                nodeName = c.node.name,
-                speedMbps = c.lastDecisionSpeedMbps,
-                latencyMs = c.routineMedianLatencyMs.coerceAtLeast(-1L),
-                successRate = c.successRateRecent,
-                score = c.lastDecisionScore,
-                label = c.lastLabel,
-                speedGrade = c.lastLabel.firstOrNull()?.toString().orEmpty(),
-                latencyGrade = c.lastLabel.getOrNull(1)?.toString().orEmpty(),
-                eligible = c.lastEligible,
-                reason = if (c.quarantineUntilMs > 0L) "quarantined" else "ok",
-                timestamp = c.lastDecisionAtMs,
-                stable = c.lastStable,
-            )
-        }
+        val scores = snapshot.candidates.keys
+            .filter { it in poolKeys }
+            .mapNotNull { candidateScoreRecord(snapshot, it) }
         store.saveProfileScores(subscriptionId, profileId, scores)
     }
 

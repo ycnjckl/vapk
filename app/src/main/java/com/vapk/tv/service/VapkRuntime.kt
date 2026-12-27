@@ -18,6 +18,9 @@ data class RuntimeState(
     val activeLatencyMs: Long = -1,
     val updateRunning: Boolean = false,
     val updateStatus: String = "空闲",
+    val updateCurrent: String = "空闲",
+    val updatePrevious: String = "暂无已完成任务",
+    val updateDetail: String = "调度：等待任务",
     val lastError: String? = null,
     val tagsByNodeKey: Map<String, String> = emptyMap(),
     val nodeKeyByTag: Map<String, String> = emptyMap(),
@@ -72,7 +75,40 @@ object VapkRuntime {
     }
 
     fun setUpdateState(running: Boolean, status: String) {
-        update { it.copy(updateRunning = running, updateStatus = status) }
+        update {
+            if (running) {
+                val current = status.ifBlank { "正在执行任务..." }
+                it.copy(
+                    updateRunning = true,
+                    updateStatus = current,
+                    updateCurrent = current,
+                )
+            } else {
+                it.copy(
+                    updateRunning = false,
+                    updateStatus = "空闲",
+                    updateCurrent = "空闲",
+                    updatePrevious = if (status.isNotBlank() && status != "空闲") status else it.updatePrevious,
+                )
+            }
+        }
+    }
+
+    fun setTaskStatus(
+        running: Boolean,
+        current: String,
+        previous: String,
+        detail: String,
+    ) {
+        update {
+            it.copy(
+                updateRunning = running,
+                updateStatus = current,
+                updateCurrent = current,
+                updatePrevious = previous.ifBlank { it.updatePrevious },
+                updateDetail = detail.ifBlank { it.updateDetail },
+            )
+        }
     }
 
     fun setError(message: String?) {

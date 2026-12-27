@@ -90,7 +90,9 @@ class MainActivity : Activity(), RuntimeListener {
         nodeView = UiKit.textView(this, "", 18f, UiKit.TEXT)
         scoreView = UiKit.textView(this, "", 18f, UiKit.TEXT)
         exitView = UiKit.textView(this, "", 16f, UiKit.TEXT)
-        updateView = UiKit.textView(this, "", 16f, UiKit.MUTED)
+        updateView = UiKit.textView(this, "", 16f, UiKit.MUTED).apply {
+            setLineSpacing(0f, 1.15f)
+        }
         errorView = UiKit.textView(this, "", 15f, UiKit.DANGER)
         listOf(statusView, subView, nodeView, scoreView, exitView, updateView, errorView).forEach { root.addView(it) }
         root.addView(UiKit.dividerSpace(this, 14))
@@ -234,7 +236,17 @@ class MainActivity : Activity(), RuntimeListener {
                 runOnUiThread { if (!isFinishing) render(VapkRuntime.state()) }
             }
         }
-        updateView.text = "后台任务：${state.updateStatus}（每小时自动复测优选池）"
+        updateView.text = buildString {
+            val current = if (state.updateRunning) {
+                state.updateCurrent.ifBlank { state.updateStatus }.ifBlank { "执行中..." }
+            } else {
+                "空闲"
+            }
+            append("后台任务：")
+            appendLine(current)
+            appendLine("上一条：${state.updatePrevious.ifBlank { "暂无已完成任务" }}")
+            append("调度：${state.updateDetail.ifBlank { "等待任务" }}")
+        }
         errorView.text = state.lastError?.let { "提示：$it" } ?: ""
         connectButton.text = if (state.connected) "断开连接" else "连接"
         if (!state.connected && state.updateRunning) {

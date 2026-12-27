@@ -297,6 +297,8 @@ data class ScreeningResult(
     val rejectedByLatencyKeys: List<String>,
     val overflowKeys: List<String>,
     val medianLatencyMs: Long?,
+    /** Existing pending keys replaced when fresh subscription nodes are prioritized. */
+    val evictedKeys: List<String> = emptyList(),
 )
 
 data class SlotPlan(

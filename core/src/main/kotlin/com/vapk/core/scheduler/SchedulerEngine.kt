@@ -54,6 +54,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         nodes: List<ProxyNode>,
         latenciesMs: Map<String, Long?>,
         nowMs: Long,
+        prioritizeFreshKeys: Set<String> = emptySet(),
     ): ScreeningResult {
         if (nodes.isEmpty()) {
             return ScreeningResult(emptyList(), emptyList(), emptyMap(), emptyList(), emptyList(), emptyList(), null)
@@ -77,10 +78,60 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         val qualifiedMap = qualified.toMap()
         val rejected = valid.filter { it.first !in qualifiedMap }.map { it.first }
 
-        val availableSlots = (policy.screenedPendingMax - snapshot.screenedPending.size).coerceAtLeast(0)
-        val toAdd = qualified.take(availableSlots)
-        val overflow = qualified.drop(availableSlots).map { it.first }
-        for ((key, latency) in toAdd) {
+        val prioritize = prioritizeFreshKeys.isNotEmpty()
+        val freshQualified = if (prioritize) {
+            qualified.filter { it.first in prioritizeFreshKeys && it.first != snapshot.activeNodeKey }
+        } else emptyList()
+        val freshSet = freshQualified.map { it.first }.toSet()
+        val protectedKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.inFlight?.nodeKey)
+        val evictedKeys = ArrayList<String>()
+        val pending = snapshot.screenedPending
+        if (prioritize) {
+            // Newly fetched subscription nodes take priority over stale pending entries. Existing
+            // fresh keys keep their place; when the queue is full the oldest non-fresh, non-active
+            // pending entries are replaced so fresh nodes can never be dropped on overflow.
+            val oldPending = pending.filter { it !in freshSet }.sortedWith(
+                compareBy<String> { snapshot.candidates[it]?.lastScreenedAtMs ?: 0L }
+                    .thenBy { snapshot.candidates[it]?.screenedLatencyMs ?: Long.MAX_VALUE }
+                    .thenBy { it }
+            )
+            val protectedOld = oldPending.filter { it in protectedKeys }
+            val evictableOld = oldPending.filter { it !in protectedKeys }
+            val maxOld = (policy.screenedPendingMax - freshQualified.size - protectedOld.size).coerceAtLeast(0)
+            val keepOld = protectedOld + evictableOld.take(maxOld)
+            evictedKeys.addAll(evictableOld.drop(maxOld))
+            val freshOrderAll = freshQualified.map { it.first }.take(policy.screenedPendingMax)
+            pending.clear()
+            pending.addAll(freshOrderAll)
+            pending.addAll(keepOld)
+            if (pending.size > policy.screenedPendingMax) {
+                val dropped = pending.drop(policy.screenedPendingMax)
+                evictedKeys.addAll(dropped)
+                pending.subList(policy.screenedPendingMax, pending.size).clear()
+            }
+            for (victim in evictedKeys) {
+                snapshot.admittedKeys.remove(victim)
+                snapshot.candidates[victim]?.admittedInCycle = false
+            }
+        }
+
+        val capacity = (policy.screenedPendingMax - pending.size).coerceAtLeast(0)
+        val toAdd = if (prioritize) {
+            // Fresh qualified keys were already arranged above; only non-fresh qualified nodes may
+            // fill any remaining slots, in latency order.
+            qualified.filter { it.first !in freshSet && it.first !in pending }.take(capacity)
+        } else {
+            qualified.take(capacity)
+        }
+        val overflow = if (prioritize) {
+            qualified.filter { it.first !in freshSet && it.first !in pending && it !in toAdd }.map { it.first }
+        } else {
+            qualified.drop(capacity).map { it.first }
+        }
+        val allNew = if (prioritize) {
+            freshQualified.filter { it.first in pending } + toAdd
+        } else toAdd
+        for ((key, latency) in allNew) {
             val node = byKey[key] ?: continue
             val existing = snapshot.candidates[key]
             if (existing == null) {
@@ -94,30 +145,61 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                 existing.screenedLatencyMs = latency
                 existing.lastScreenedAtMs = nowMs
             }
-            if (key !in snapshot.screenedPending) snapshot.screenedPending.add(key)
+            if (key !in pending) pending.add(key)
         }
         // Overflow nodes never preempt admitted pending; record their screening timestamp so
         // callers can persist it back to the catalog for fair rotation.
         for (key in overflow) {
             val existing = snapshot.candidates[key]
-            if (existing != null && key !in snapshot.screenedPending) {
+            if (existing != null && key !in pending) {
                 existing.lastScreenedAtMs = nowMs
             }
         }
-        snapshot.screenedPending.sortWith(
-            compareBy<String> { snapshot.candidates[it]?.lastScreenedAtMs ?: 0L }
-                .thenBy { snapshot.candidates[it]?.screenedLatencyMs ?: Long.MAX_VALUE }
-                .thenBy { it }
-        )
+        if (prioritize) {
+            val freshOrder = freshQualified.map { it.first }.filter { it in pending }
+            val rest = pending.filter { it !in freshOrder }.sortedWith(
+                compareBy<String> { snapshot.candidates[it]?.lastScreenedAtMs ?: 0L }
+                    .thenBy { snapshot.candidates[it]?.screenedLatencyMs ?: Long.MAX_VALUE }
+                    .thenBy { it }
+            )
+            pending.clear()
+            pending.addAll(freshOrder)
+            pending.addAll(rest)
+            // Put fresh qualified nodes at the front of the rolling test queue while keeping the
+            // queue bounded by newQueueMax.
+            val freshAdmitted = freshOrder.filter { it !in protectedKeys }.take(policy.newQueueMax)
+            val oldAdmitted = snapshot.admittedKeys.filter {
+                it in pending && it !in freshAdmitted && it !in protectedKeys
+            }
+            snapshot.admittedKeys = LinkedHashSet<String>().apply {
+                addAll(freshAdmitted)
+                addAll(oldAdmitted)
+            }.take(policy.newQueueMax).toMutableList()
+            for (c in snapshot.candidates.values) {
+                c.admittedInCycle = c.nodeKey in snapshot.admittedKeys
+            }
+        } else {
+            pending.sortWith(
+                compareBy<String> { snapshot.candidates[it]?.lastScreenedAtMs ?: 0L }
+                    .thenBy { snapshot.candidates[it]?.screenedLatencyMs ?: Long.MAX_VALUE }
+                    .thenBy { it }
+            )
+        }
         snapshot.lastUpdatedAtMs = nowMs
+        val admittedReport = if (prioritize) {
+            freshQualified.map { it.first }.filter { it in snapshot.admittedKeys }
+        } else {
+            toAdd.map { it.first }
+        }
         return ScreeningResult(
             keptKeys = qualifiedKeys,
-            admittedKeys = toAdd.map { it.first },
+            admittedKeys = admittedReport,
             keptLatencyMs = qualifiedMap,
             timedOutKeys = timedOut,
             rejectedByLatencyKeys = rejected,
             overflowKeys = overflow,
             medianLatencyMs = median,
+            evictedKeys = evictedKeys,
         )
     }
 

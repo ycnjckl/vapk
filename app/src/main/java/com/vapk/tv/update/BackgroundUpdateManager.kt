@@ -235,6 +235,11 @@ object BackgroundUpdateManager {
                 false,
                 if (outcome.error == null) outcome.message else "更新失败: ${outcome.error}",
             )
+            if (outcome.error == null) {
+                // Manual bootstrap refresh produced a fresh pool; let the incremental scheduler
+                // re-hydrate its snapshot on the next tick instead of reusing stale queues.
+                runCatching { schedulerStateStore.deleteSchedulerSnapshot(subscriptionId, profileId) }
+            }
             onDone(outcome)
         }
         return true

@@ -1012,6 +1012,7 @@ object DesktopController {
                 }
                 return@execute
             }
+            runCatching { schedulerStateStore.deleteSchedulerSnapshot(subscriptionId, profileId) }
             DesktopRuntime.update { it.copy(lastError = null) }
             val activeId = DesktopStore.getActiveSubscriptionId()
             if (activeId != null && activeId != subscriptionId) return@execute

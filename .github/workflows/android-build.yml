@@ -37,6 +37,9 @@ jobs:
       - name: Core unit tests
         run: gradle :core:test --no-daemon --console=plain
 
+      - name: Desktop unit tests and compile
+        run: gradle :desktop:test :desktop:compileKotlin --no-daemon --console=plain
+
       - name: Android unit tests and debug APK
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --console=plain
 

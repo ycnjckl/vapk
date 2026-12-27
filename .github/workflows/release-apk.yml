@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -37,11 +41,19 @@ jobs:
 
       - name: Prepare release keystore
         run: |
+          if [ -z "${{ secrets.VAPK_RELEASE_KEYSTORE_BASE64 }}" ] || \
+             [ -z "${{ secrets.VAPK_RELEASE_STORE_PASSWORD }}" ] || \
+             [ -z "${{ secrets.VAPK_RELEASE_KEY_ALIAS }}" ] || \
+             [ -z "${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}" ]; then
+            echo "Missing Android release signing secrets" >&2
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/secrets"
           echo "${{ secrets.VAPK_RELEASE_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/secrets/vapk-release.jks"
+          test -s "$RUNNER_TEMP/secrets/vapk-release.jks"
 
-      - name: Core tests
-        run: gradle :core:test --no-daemon --console=plain
+      - name: Core and desktop tests
+        run: gradle :core:test :desktop:test --no-daemon --console=plain
 
       - name: Android unit tests and signed release APK
         env:
@@ -50,6 +62,13 @@ jobs:
           VAPK_RELEASE_KEY_ALIAS: ${{ secrets.VAPK_RELEASE_KEY_ALIAS }}
           VAPK_RELEASE_KEY_PASSWORD: ${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}
         run: gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon --console=plain
+
+      - name: Verify release APK signature
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort | tail -1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
 
       - name: Publish to vapk-releases
         env:

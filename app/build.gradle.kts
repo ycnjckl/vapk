@@ -23,8 +23,8 @@ android {
         applicationId = "com.vapk.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 30
-        versionName = "1.0.29"
+        versionCode = 31
+        versionName = "1.0.30"
 
         ndk {
             // TV 使用 armeabi-v7a；手机 / 卓易通为 64 位环境，需要 arm64-v8a。

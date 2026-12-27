@@ -161,13 +161,22 @@ object BackgroundUpdateManager {
                 VapkVpnService.reloadWithPool(subscriptionId, profileId, pool, nodeKey)
             }
             if (!ok) return false
-            if (ActivePathChecker.check(3000)) return true
+            if (ActivePathChecker.check(3000)) {
+                VapkRuntime.update { it.copy(lastHealthHealthy = true) }
+                return true
+            }
             // New path failed health verification: restore the previous node/config and report
             // failure so the scheduler applies cooldown without overwriting scores/pool.
             if (previousKey != null) {
                 val restored = VapkVpnService.switchNode(previousKey, profileId) ||
                     (previousPool != null && VapkVpnService.reloadWithPool(subscriptionId, profileId, previousPool, previousKey))
-                if (restored) VapkRuntime.update { it.copy(activeNodeKey = previousKey) }
+                if (restored) {
+                    VapkRuntime.update { it.copy(activeNodeKey = previousKey, lastHealthHealthy = false) }
+                } else {
+                    VapkRuntime.update { it.copy(lastHealthHealthy = false) }
+                }
+            } else {
+                VapkRuntime.update { it.copy(lastHealthHealthy = false) }
             }
             return false
         }
@@ -306,7 +315,7 @@ object BackgroundUpdateManager {
             localDayKey = dayKey,
             bootId = bootId,
             manualRefresh = manualRefresh,
-            currentHealthy = true,
+            currentHealthy = VapkRuntime.state().lastHealthHealthy,
         )
     }
 
@@ -597,13 +606,22 @@ object BackgroundUpdateManager {
         }
         val ok = VapkVpnService.switchNode(nodeKey, profileId)
         if (!ok) return false
-        if (ActivePathChecker.check(3000)) return true
+        if (ActivePathChecker.check(3000)) {
+            VapkRuntime.update { it.copy(lastHealthHealthy = true) }
+            return true
+        }
         if (previousKey != null) {
             val restored = VapkVpnService.switchNode(previousKey, profileId) ||
                 (previousPool != null && VapkRuntime.state().subscriptionId?.let { subId ->
                     VapkVpnService.reloadWithPool(subId, profileId, previousPool, previousKey)
                 } == true)
-            if (restored) VapkRuntime.update { it.copy(activeNodeKey = previousKey) }
+            if (restored) {
+                VapkRuntime.update { it.copy(activeNodeKey = previousKey, lastHealthHealthy = false) }
+            } else {
+                VapkRuntime.update { it.copy(lastHealthHealthy = false) }
+            }
+        } else {
+            VapkRuntime.update { it.copy(lastHealthHealthy = false) }
         }
         return false
     }

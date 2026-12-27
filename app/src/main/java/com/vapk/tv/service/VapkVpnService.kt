@@ -312,6 +312,7 @@ class VapkVpnService : VpnService() {
                     tagsByNodeKey = activeTagsByKey,
                     nodeKeyByTag = activeTagsByKey.entries.associate { (k, v) -> v to k },
                     activePool = pool,
+                    lastHealthHealthy = true,
                     lastError = warning,
                 )
             }
@@ -332,6 +333,7 @@ class VapkVpnService : VpnService() {
                     serviceRunning = false,
                     connected = false,
                     statusText = "连接失败",
+                    lastHealthHealthy = false,
                     lastError = msg,
                 )
             }
@@ -450,9 +452,12 @@ class VapkVpnService : VpnService() {
                     it.copy(
                         activeNodeKey = effectiveKey,
                         activeNodeName = node?.name ?: selectedName,
+                        lastHealthHealthy = true,
                         lastError = null,
                     )
                 }
+            } else if (!healthy && !stopping && profileMatches(profileId)) {
+                VapkRuntime.update { it.copy(lastHealthHealthy = false) }
             }
             // After the fast path is established (or failed), start background refresh/stability tests.
             BackgroundUpdateManager.onServiceConnected(subscriptionId)
@@ -700,6 +705,7 @@ class VapkVpnService : VpnService() {
                         )
                     }
                     healthFailures = 0
+                    recentHealthLatencies.clear()
                     val hasOwnPool = AppRepository.loadProfilePool(subscriptionId, profileId)
                         ?.nodes?.isNotEmpty() == true
                     handleProfileChange(subscriptionId, profileId)
@@ -715,6 +721,7 @@ class VapkVpnService : VpnService() {
                 val activeNameBefore = VapkRuntime.state().activeNodeName
                 val healthy = ActivePathChecker.check(3000)
                 val healthDurationMs = (SystemClock.elapsedRealtime() - healthStarted).coerceAtLeast(0L)
+                VapkRuntime.update { it.copy(lastHealthHealthy = healthy) }
                 if (healthy) healthFailures = 0 else healthFailures += 1
                 val failuresForEvent = healthFailures
                 var healthAction = "none"
@@ -885,17 +892,19 @@ class VapkVpnService : VpnService() {
                     AppRepository.loadProfilePool(subscriptionId, profileId)?.let { remaining ->
                         syncActivePool(subscriptionId, profileId, remaining)
                     }
+                    VapkRuntime.update { it.copy(lastHealthHealthy = true) }
                     updateFlagged = false
                     VapkRuntime.setUpdateState(false, "当前节点不可用，已切换到优选池新的第 1 名 ${node.name}")
                     return key
                 }
                 failedKeys.add(key)
             }
-            if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null &&
-                profileMatches(profileId)
-            ) {
+            if (stopping || !isConnected() || !profileMatches(profileId)) return null
+            if (originalKey != null && activeNodeKey != originalKey && activeTagsByKey[originalKey] != null) {
                 switchToNodeKey(originalKey, profileId)
             }
+            // All fallbacks failed: restore lastHealthHealthy=false so scheduler decisions stay gated.
+            VapkRuntime.update { it.copy(lastHealthHealthy = false) }
             updateFlagged = false
             VapkRuntime.setUpdateState(false, "备用节点均不可用，准备刷新")
             return null
@@ -929,6 +938,7 @@ class VapkVpnService : VpnService() {
                 activeLatencyMs = -1,
                 tagsByNodeKey = emptyMap(),
                 nodeKeyByTag = emptyMap(),
+                lastHealthHealthy = false,
                 lastError = null,
             )
         }

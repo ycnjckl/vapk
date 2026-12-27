@@ -66,6 +66,8 @@ data class DesktopState(
     val activePort: Int = 0,
     val systemProxyEnabled: Boolean = false,
     val connecting: Boolean = false,
+    /** Result of the latest active-path health check; used to gate scheduler switching. */
+    val lastHealthHealthy: Boolean = true,
 )
 
 interface DesktopListener {
@@ -307,6 +309,7 @@ object DesktopController {
     private var schedulerActive = false
     private val lifecycleLock = Any()
     private val lifecycleGeneration = AtomicLong(0L)
+    private val recentHealthLatencies = java.util.ArrayDeque<Long>()
     private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-scheduler").apply { isDaemon = true }
     }
@@ -365,7 +368,7 @@ object DesktopController {
         localDayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()),
         bootId = desktopBootId,
         manualRefresh = manualRefresh,
-        currentHealthy = true,
+        currentHealthy = DesktopRuntime.state().lastHealthHealthy,
     )
 
     fun flushDiagnostics() {
@@ -585,6 +588,7 @@ object DesktopController {
         val sub = DesktopStore.activeSubscription()
         if (sub == null) {
             DesktopRuntime.setError("请先添加订阅")
+            DesktopRuntime.update { it.copy(lastHealthHealthy = false) }
             return
         }
         refreshSubscriptionInfo()
@@ -592,6 +596,7 @@ object DesktopController {
         val resolution = DesktopNetworkProfile.resolveProfile()
         if (resolution !is ProfileResolution.Resolved) {
             DesktopRuntime.setError("当前无可用网络或无法确认网络环境")
+            DesktopRuntime.update { it.copy(lastHealthHealthy = false) }
             return
         }
         val profileId = resolution.profileId
@@ -604,7 +609,9 @@ object DesktopController {
                     false
                 } else {
                     pendingConnect = true
-                    DesktopRuntime.update { it.copy(statusText = "等待可用节点...", lastError = null) }
+                    DesktopRuntime.update {
+                        it.copy(statusText = "等待可用节点...", lastError = null, lastHealthHealthy = false)
+                    }
                     true
                 }
             }
@@ -623,6 +630,7 @@ object DesktopController {
                 pendingConnect = false
                 connecting = true
                 activeProfileId = profileId
+                synchronized(recentHealthLatencies) { recentHealthLatencies.clear() }
                 DesktopRuntime.update { it.copy(statusText = "连接中...", lastError = null, connecting = true) }
                 true
             }
@@ -643,7 +651,13 @@ object DesktopController {
                             pendingConnect = true
                         }
                         DesktopRuntime.update {
-                            it.copy(running = false, statusText = "连接失败", lastError = msg, connecting = false)
+                            it.copy(
+                                running = false,
+                                statusText = "连接失败",
+                                lastError = msg,
+                                connecting = false,
+                                lastHealthHealthy = false,
+                            )
                         }
                     }
                 } finally {
@@ -656,7 +670,7 @@ object DesktopController {
         }.isSuccess
         if (!queued) {
             connecting = false
-            DesktopRuntime.update { it.copy(connecting = false) }
+            DesktopRuntime.update { it.copy(connecting = false, lastHealthHealthy = false) }
         }
     }
 
@@ -793,6 +807,7 @@ object DesktopController {
                                     activeLabel = score?.label ?: "--",
                                     activeSpeedMbps = score?.speedMbps ?: 0.0,
                                     activeLatencyMs = score?.latencyMs ?: -1,
+                                    lastHealthHealthy = true,
                                     lastError = null,
                                     connecting = false,
                                 )
@@ -833,6 +848,7 @@ object DesktopController {
                     statusText = "未连接",
                     lastError = "网络已切换，连接已取消",
                     connecting = false,
+                    lastHealthHealthy = false,
                 )
             }
             return
@@ -849,6 +865,7 @@ object DesktopController {
                     statusText = "等待可用节点...",
                     lastError = lastError,
                     connecting = false,
+                    lastHealthHealthy = false,
                 )
             }
             return
@@ -859,6 +876,7 @@ object DesktopController {
                 statusText = "未连接",
                 lastError = lastError ?: "没有可用节点",
                 connecting = false,
+                lastHealthHealthy = false,
             )
         }
     }
@@ -873,6 +891,7 @@ object DesktopController {
             activePool = null
             activeNode = null
             activeSubId = null
+            synchronized(recentHealthLatencies) { recentHealthLatencies.clear() }
             // Mark disconnected synchronously under the lifecycle lock so no concurrent async
             // continuation can observe running=true after disconnect returns.
             DesktopRuntime.update {
@@ -888,6 +907,7 @@ object DesktopController {
                     activeSpeedMbps = 0.0,
                     activeLatencyMs = -1,
                     systemProxyEnabled = false,
+                    lastHealthHealthy = false,
                     lastError = null,
                 )
             }
@@ -1036,6 +1056,7 @@ object DesktopController {
                             activePool = null
                             activePoolProfileId = null
                             healthFailures = 0
+                            synchronized(recentHealthLatencies) { recentHealthLatencies.clear() }
                             true
                         }
                     }
@@ -1059,15 +1080,17 @@ object DesktopController {
                     return@scheduleWithFixedDelay
                 }
                 val prefs = DesktopStore.loadPrefs()
+                val activeKeyBefore = DesktopRuntime.state().activeNodeKey
+                val activeNameBefore = DesktopRuntime.state().activeNodeName
                 val healthStarted = System.currentTimeMillis()
                 val healthy = healthCheck(prefs, 5000)
                 if (!isLifecycleAlive(taskGeneration)) return@scheduleWithFixedDelay
+                DesktopRuntime.update { it.copy(lastHealthHealthy = healthy) }
                 val healthMs = (System.currentTimeMillis() - healthStarted).coerceAtLeast(0L)
+                if (healthy) healthFailures = 0 else healthFailures += 1
+                val failuresForEvent = healthFailures
                 var healthAction = "none"
-                if (healthy) {
-                    healthFailures = 0
-                } else {
-                    healthFailures += 1
+                if (!healthy) {
                     if (healthFailures < 2) {
                         // Require consecutive failures before a disruptive pool failover; a single
                         // 5s timeout may be transient congestion.
@@ -1076,10 +1099,8 @@ object DesktopController {
                         val failedKey = DesktopRuntime.state().activeNodeKey
                         val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey, taskGeneration)
                         if (fallback) {
-                            healthFailures = 0
                             healthAction = "failover_started"
                         } else {
-                            healthFailures = 0
                             healthAction = "refresh_requested"
                             if (isLifecycleAlive(taskGeneration)) {
                                 requestProfileRefresh(subscriptionId, profileId, taskGeneration)
@@ -1087,17 +1108,38 @@ object DesktopController {
                         }
                     }
                 }
+                val sortedRecent = synchronized(recentHealthLatencies) { recentHealthLatencies.sorted() }
+                val baselineMedianMs = when {
+                    sortedRecent.isEmpty() -> 0L
+                    sortedRecent.size % 2 == 1 -> sortedRecent[sortedRecent.size / 2]
+                    else -> (sortedRecent[sortedRecent.size / 2 - 1] + sortedRecent[sortedRecent.size / 2]) / 2L
+                }
                 emitDiagnostic(
                     "health/1", "active_health",
                     mapOf(
                         "healthy" to healthy,
                         "latencyMs" to healthMs,
                         "timeoutMs" to 5000,
-                        "consecutiveFailures" to healthFailures,
+                        "consecutiveFailures" to failuresForEvent,
                         "action" to healthAction,
+                        "activeNodeId" to (activeKeyBefore?.let {
+                            DiagnosticsPrivacy.stableShortHash(it)
+                        } ?: ""),
+                        "activeNodeName" to activeNameBefore,
+                        "errorClass" to if (healthy) "NONE" else "HEALTH_FAILED",
+                        "baselineMedianMs" to baselineMedianMs,
                         "duringProbeWindow" to false,
                     ),
                 )
+                synchronized(recentHealthLatencies) {
+                    recentHealthLatencies.addLast(healthMs.coerceAtMost(5000L))
+                    while (recentHealthLatencies.size > 20) recentHealthLatencies.removeFirst()
+                }
+                if (!healthy && failuresForEvent >= 2 &&
+                    (healthAction == "failover_started" || healthAction == "refresh_requested")
+                ) {
+                    healthFailures = 0
+                }
                 if (isLifecycleAlive(taskGeneration)) maybeRefreshIfStale(subscriptionId, taskGeneration)
             } catch (_: Throwable) {
             }
@@ -1638,6 +1680,7 @@ object DesktopController {
                                 activePool = null
                                 activePoolProfileId = null
                                 healthFailures = 0
+                                synchronized(recentHealthLatencies) { recentHealthLatencies.clear() }
                                 true
                             }
                         }
@@ -1734,7 +1777,9 @@ object DesktopController {
                 false
             } else {
                 activePoolProfileId = oldPoolProfileId
-                DesktopRuntime.update { it.copy(activeNodeKey = oldKey, activeNodeName = oldNode.name) }
+                DesktopRuntime.update {
+                    it.copy(activeNodeKey = oldKey, activeNodeName = oldNode.name)
+                }
                 true
             }
         }
@@ -1831,6 +1876,7 @@ object DesktopController {
                                 activeLabel = score?.label ?: "--",
                                 activeSpeedMbps = score?.speedMbps ?: 0.0,
                                 activeLatencyMs = score?.latencyMs ?: -1,
+                                lastHealthHealthy = true,
                                 lastError = null,
                             )
                         }

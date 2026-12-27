@@ -25,6 +25,8 @@ data class RuntimeState(
     val tagsByNodeKey: Map<String, String> = emptyMap(),
     val nodeKeyByTag: Map<String, String> = emptyMap(),
     val activePool: CandidatePool? = null,
+    /** Result of the latest active-path health check; used to gate scheduler switching. */
+    val lastHealthHealthy: Boolean = true,
 )
 
 interface RuntimeListener {

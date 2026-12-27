@@ -11,6 +11,9 @@ import com.vapk.tv.xray.XrayNative
 class VapkApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // TV boxes often advertise unreachable IPv6 routes; keep JVM HTTP/DNS on IPv4 so
+        // subscription fetches do not stall on IPv6 connect/read timeouts.
+        runCatching { System.setProperty("java.net.preferIPv4Stack", "true") }
         AppRepository.init(this)
         IpLocationResolver.init(this)
         ExitRegionResolver.init(this)

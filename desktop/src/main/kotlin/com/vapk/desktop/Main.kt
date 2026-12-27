@@ -42,6 +42,8 @@ import javax.swing.border.EmptyBorder
 import javax.swing.border.LineBorder
 
 fun main(args: Array<String>) {
+    // Windows networks may expose a broken IPv6 route; prefer IPv4 for JVM HTTP/DNS.
+    runCatching { System.setProperty("java.net.preferIPv4Stack", "true") }
     if (args.contains("--restore-proxy")) {
         DesktopStore.init()
         WindowsProxyManager.disable()

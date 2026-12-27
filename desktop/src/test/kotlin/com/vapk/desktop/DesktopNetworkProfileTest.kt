@@ -68,6 +68,67 @@ class DesktopNetworkProfileTest {
     }
 
     @Test
+    fun fingerprintPrefersIpv4AndIgnoresMacAndTemporaryIpv6HostBits() {
+        val base = DesktopNetworkProfile.Snapshot(
+            interfaceName = "WLAN",
+            mac = "AA:BB:CC:DD:EE:FF",
+            subnets = listOf(
+                "c0a80100/24",
+                "20010db8000000000000000000000001/128",
+                "20010db8000000000000000000000002/128",
+            ),
+            gateways = listOf("192.168.1.1"),
+        )
+        val macChanged = base.copy(mac = "11:22:33:44:55:66")
+        val ipv6Rotated = base.copy(
+            subnets = listOf(
+                "c0a80100/24",
+                "20010db80000000000000000000000ff/128",
+            ),
+        )
+        val differentIpv6Prefix = base.copy(
+            subnets = listOf(
+                "c0a80100/24",
+                "20010db8000000010000000000000001/128",
+            ),
+        )
+        assertEquals(DesktopNetworkProfile.profileIdOf(base), DesktopNetworkProfile.profileIdOf(macChanged))
+        assertEquals(DesktopNetworkProfile.profileIdOf(base), DesktopNetworkProfile.profileIdOf(ipv6Rotated))
+        assertEquals(DesktopNetworkProfile.profileIdOf(base), DesktopNetworkProfile.profileIdOf(differentIpv6Prefix))
+
+        assertEquals(
+            "20010db8000000000000000000000000/64",
+            DesktopNetworkProfile.normalizeSubnetKey("20010db8000000000000000000000001/128"),
+        )
+        assertEquals("", DesktopNetworkProfile.normalizeSubnetKey(""))
+        assertEquals("c0a80100/24", DesktopNetworkProfile.normalizeSubnetKey("c0a80100/24"))
+        assertEquals("20010db8000000000000000000000001/128", DesktopNetworkProfile.normalizeSubnetKey("20010db8000000000000000000000001/129"))
+
+        val v6OnlyA = base.copy(
+            subnets = listOf("20010db8000000001234567890abcdef/128"),
+            gateways = listOf("fe80::1"),
+        )
+        val v6OnlyB = base.copy(
+            subnets = listOf("20010db8000000001234567890abcd00/128"),
+            gateways = listOf("fe80::1"),
+        )
+        val v6Canonical64 = base.copy(
+            subnets = listOf("20010db8000000000000000000000000/64"),
+            gateways = listOf("fe80::1"),
+        )
+        val v6Mixed = base.copy(
+            subnets = listOf(
+                "20010db8000000000000000000000000/64",
+                "20010db8000000001234567890abcdef/128",
+            ),
+            gateways = listOf("fe80::1"),
+        )
+        assertEquals(DesktopNetworkProfile.profileIdOf(v6OnlyA), DesktopNetworkProfile.profileIdOf(v6OnlyB))
+        assertEquals(DesktopNetworkProfile.profileIdOf(v6OnlyA), DesktopNetworkProfile.profileIdOf(v6Canonical64))
+        assertEquals(DesktopNetworkProfile.profileIdOf(v6OnlyA), DesktopNetworkProfile.profileIdOf(v6Mixed))
+    }
+
+    @Test
     fun ignoredInterfacePrefixesAndVpnDisplayNames() {
         assertTrue(DesktopNetworkProfile.isIgnoredInterface("lo"))
         assertTrue(DesktopNetworkProfile.isIgnoredInterface("lo0"))

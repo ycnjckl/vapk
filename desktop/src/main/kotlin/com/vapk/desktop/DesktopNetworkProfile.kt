@@ -44,7 +44,6 @@ object DesktopNetworkProfile {
     fun resolutionOf(snapshot: Snapshot?): ProfileResolution {
         if (snapshot == null) return ProfileResolution.NoNetwork()
         val empty = snapshot.interfaceName.isNullOrBlank() &&
-            snapshot.mac.isNullOrBlank() &&
             snapshot.subnets.all { it.isBlank() } &&
             snapshot.gateways.all { it.isBlank() }
         if (empty) return ProfileResolution.NoNetwork()
@@ -103,16 +102,27 @@ object DesktopNetworkProfile {
     fun profileIdOf(snapshot: Snapshot?): String {
         if (snapshot == null) return NetworkProfile.DEFAULT_PROFILE_ID
         val iface = snapshot.interfaceName?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() && !isIgnoredInterface(it) }
-        val mac = snapshot.mac?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-        val subnets = snapshot.subnets.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.distinct().sorted()
+        val normalizedSubnets = snapshot.subnets
+            .map { normalizeSubnetKey(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+        val v4Subnets = normalizedSubnets.filter { it.substringBefore('/').length == 8 }
+        val v6Subnets = normalizedSubnets.filter { it.substringBefore('/').length == 32 }
+        val subnets = when {
+            v4Subnets.isNotEmpty() -> v4Subnets
+            v6Subnets.isNotEmpty() -> v6Subnets
+            else -> normalizedSubnets
+        }
         val gateways = snapshot.gateways.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.distinct().sorted()
-        if (iface == null && mac == null && subnets.isEmpty() && gateways.isEmpty()) {
+        if (iface == null && subnets.isEmpty() && gateways.isEmpty()) {
             return NetworkProfile.DEFAULT_PROFILE_ID
         }
         val parts = ArrayList<String>()
         parts.add(VERSION_TAG)
         if (iface != null) parts.add(iface)
-        if (mac != null) parts.add(mac)
+        // MAC is intentionally excluded: Windows Wi-Fi random hardware addresses would otherwise
+        // rotate the profile on the same physical network. Android also fingerprints subnets only.
         parts.addAll(subnets)
         parts.addAll(gateways)
         if (parts.size <= 1) return NetworkProfile.DEFAULT_PROFILE_ID
@@ -186,7 +196,12 @@ object DesktopNetworkProfile {
                 val address = ia.address ?: return@forEach
                 if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isMulticastAddress) return@forEach
                 addresses.add(address.hostAddress?.lowercase(Locale.ROOT) ?: return@forEach)
-                NetworkProfile.subnetKey(address.address, ia.networkPrefixLength.toInt())
+                val prefix = ia.networkPrefixLength.toInt()
+                val normalizedPrefix = when {
+                    address.address.size == 16 && prefix > 64 -> 64
+                    else -> prefix
+                }
+                NetworkProfile.subnetKey(address.address, normalizedPrefix)
                     ?.let(subnets::add)
             }
             if (addresses.isEmpty()) continue
@@ -287,6 +302,23 @@ object DesktopNetworkProfile {
             out.add(RouteEntry(gateway = gateway, interfaceName = dev))
         }
         return out.distinct()
+    }
+
+    /**
+     * Normalizes IPv6 host-level prefixes (e.g. rotating temporary /128 addresses) to the
+     * network /64 prefix so privacy-address rotation does not produce a new profile id.
+     */
+    fun normalizeSubnetKey(raw: String): String {
+        val trimmed = raw.trim().lowercase(Locale.ROOT)
+        if (trimmed.isEmpty()) return ""
+        val slash = trimmed.indexOf('/')
+        if (slash <= 0) return trimmed
+        val hex = trimmed.substring(0, slash)
+        val prefix = trimmed.substring(slash + 1).toIntOrNull() ?: return trimmed
+        if (hex.length == 32 && hex.all { it in '0'..'9' || it in 'a'..'f' } && prefix in 65..128) {
+            return hex.take(16).padEnd(32, '0') + "/64"
+        }
+        return trimmed
     }
 
     fun isIpLiteral(value: String): Boolean {

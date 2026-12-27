@@ -289,7 +289,7 @@ public class SchedulerCoordinator(
         if (!input.connected || !hasUsablePool || snapshot.activeNodeKey == null) {
             return runBootstrap(input, snapshot)
         }
-        snapshot.state = SchedulerState.PROBING
+        if (snapshot.state != SchedulerState.WARMUP) snapshot.state = SchedulerState.PROBING
         snapshot.nextSlotDueAtMs = 0L
         stateStore.saveSchedulerSnapshot(snapshot)
         return tick(input.copy(manualRefresh = true))
@@ -812,10 +812,20 @@ public class SchedulerCoordinator(
             )
             snapshot.candidates[key] = state
         }
-        snapshot.activeNodeKey = runtime.activeNodeKey() ?: pool.nodes.firstOrNull()?.uniqueKey()
-        snapshot.autoSelectedNodeKey = snapshot.autoSelectedNodeKey ?: snapshot.activeNodeKey
+        val activeKey = runtime.activeNodeKey() ?: pool.nodes.firstOrNull()?.uniqueKey()
+        snapshot.activeNodeKey = activeKey
+        snapshot.autoSelectedNodeKey = snapshot.autoSelectedNodeKey ?: activeKey
         snapshot.lastFetchStartedAtMs = store.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
-        snapshot.state = if (snapshot.activeNodeKey != null) SchedulerState.PROBING else SchedulerState.IDLE_NO_CANDIDATES
+        snapshot.warmupSlotsRemaining = if (activeKey != null && policy.warmupAccelerationEnabled) {
+            policy.warmupSlotCount
+        } else {
+            0
+        }
+        snapshot.state = when {
+            activeKey == null -> SchedulerState.IDLE_NO_CANDIDATES
+            snapshot.warmupSlotsRemaining > 0 -> SchedulerState.WARMUP
+            else -> SchedulerState.PROBING
+        }
     }
 
     private fun fetchAndScreen(

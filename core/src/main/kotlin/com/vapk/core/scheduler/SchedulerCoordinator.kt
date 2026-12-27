@@ -279,6 +279,175 @@ public class SchedulerCoordinator(
     @Volatile
     private var lastLoadedSnapshot: SchedulerSnapshot? = null
 
+    @Synchronized
+    fun manualRefresh(input: SchedulerTickInput, hasUsablePool: Boolean): SchedulerTickResult {
+        val snapshot = stateStore.loadSchedulerSnapshot(input.subscriptionId, input.profileId)
+            ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
+        if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
+            hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
+        }
+        if (!input.connected || !hasUsablePool || snapshot.activeNodeKey == null) {
+            return runBootstrap(input, snapshot)
+        }
+        snapshot.state = SchedulerState.PROBING
+        snapshot.nextSlotDueAtMs = 0L
+        stateStore.saveSchedulerSnapshot(snapshot)
+        return tick(input.copy(manualRefresh = true))
+    }
+
+    private fun runBootstrap(input: SchedulerTickInput, snapshot: SchedulerSnapshot): SchedulerTickResult {
+        val sub = store.loadSubscription(input.subscriptionId)
+            ?: return SchedulerTickResult("failed", message = "未找到订阅")
+        val prefs = preferencesProvider()
+        val fetched = try {
+            subscriptionServiceFactory().refresh(sub, 1)
+        } catch (t: Throwable) {
+            return SchedulerTickResult("failed", message = "拉取订阅失败：${t.message ?: t.javaClass.simpleName}")
+        }
+        val catalog = store.loadNodeCatalog(input.subscriptionId)
+        val merged = NodeCatalog.merge(catalog, fetched.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
+        store.saveNodeCatalog(input.subscriptionId, merged)
+        engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+        val candidates = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
+        if (candidates.isEmpty()) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("failed", message = "订阅没有可用节点")
+        }
+        val latencies = runScreeningPhase(candidates, prefs)
+        engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
+        val probeNodes = snapshot.admittedKeys.take(policy.bootstrapWaveSize).mapNotNull { key ->
+            snapshot.candidates[key]?.node
+        }
+        if (probeNodes.isEmpty()) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("failed", message = "节点延迟筛选后均不可用")
+        }
+        val results = LinkedHashMap<String, ProbeResult>()
+        val signal = CancellationSignal()
+        activeSignal = signal
+        val session = try {
+            probeFactory.open(probeNodes, prefs)
+        } catch (t: Throwable) {
+            if (activeSignal === signal) activeSignal = null
+            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "bootstrap", "error" to t.javaClass.simpleName))
+            return SchedulerTickResult("failed", message = "测速核心启动失败：${t.javaClass.simpleName}")
+        }
+        try {
+            val pool = Executors.newFixedThreadPool(minOf(policy.bootstrapWaveConcurrency, probeNodes.size.coerceAtLeast(1))) { r ->
+                Thread(r, "vapk-bootstrap").apply { isDaemon = true }
+            }
+            try {
+                val futures = probeNodes.map { node ->
+                    pool.submit(Callable {
+                        val res = runCatching { session.probeRoutine(node, signal) }.getOrNull()
+                        node.uniqueKey() to res
+                    })
+                }
+                for (f in futures) {
+                    val pair = runCatching { f.get(policy.probeWindowMaxMs, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    val res = pair.second ?: continue
+                    results[pair.first] = res
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        } finally {
+            runCatching { session.close() }
+            if (activeSignal === signal) activeSignal = null
+            if (signal.isCancelled) {
+                stateStore.saveSchedulerSnapshot(snapshot)
+                return SchedulerTickResult("cancelled", message = "已取消")
+            }
+        }
+        var best: Pair<String, ProbeResult>? = null
+        for ((key, res) in results) {
+            val cand = snapshot.candidates[key] ?: continue
+            engine.chargeBudget(snapshot, res.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            val token = snapshot.slotCounter + 1L
+            snapshot.slotCounter = token
+            val slotId = "boot-$token"
+            snapshot.inFlight = InFlightSlot(
+                slotId = slotId, nodeKey = key, token = token,
+                kind = SampleKind.ROUTINE, role = SlotRole.NEW,
+                startedAtMs = input.nowWallMs, generation = snapshot.profileGeneration,
+                slotIntervalMs = policy.slotIntervalMs, isNewQueue = true,
+            )
+            val plan = SlotPlan(slotId, key, cand.node.name, SlotRole.NEW, SampleKind.ROUTINE, token, input.nowWallMs, policy.slotIntervalMs)
+            val sample = toSample(snapshot, plan, res, SampleKind.ROUTINE, policy.routineSampleBytes, cand, input.nowWallMs)
+            engine.recordSample(
+                snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
+                canAffordConfirm = false, currentHealthy = true, autoSelect = true,
+            )
+            if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
+            if (res.complete && res.score.speedMbps >= policy.bootstrapMinSpeedMbps) {
+                if (best == null || res.score.speedMbps > best.second.score.speedMbps) {
+                    best = key to res
+                }
+            }
+        }
+        val chosen = best ?: run {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return SchedulerTickResult("failed", message = "本轮未找到可用节点")
+        }
+        val bestCand = snapshot.candidates[chosen.first]
+        snapshot.activeNodeKey = chosen.first
+        snapshot.autoSelectedNodeKey = chosen.first
+        snapshot.lastGoodNodeKey = chosen.first
+        snapshot.warmupSlotsRemaining = if (policy.warmupAccelerationEnabled) policy.warmupSlotCount else 0
+        snapshot.state = if (snapshot.warmupSlotsRemaining > 0) SchedulerState.WARMUP else SchedulerState.PROBING
+        snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
+        snapshot.lastFetchStartedAtMs = input.nowWallMs
+        bestCand?.source = NodeSource.ACTIVE
+        val pool = buildPool(snapshot, input.subscriptionId, input.profileId)
+        savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+        store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
+        stateStore.saveSchedulerSnapshot(snapshot)
+        return SchedulerTickResult(
+            action = "bootstrap_ready",
+            switched = true,
+            message = "已找到可用节点 ${bestCand?.node?.name ?: "-"}（${String.format(java.util.Locale.US, "%.1f", chosen.second.score.speedMbps)} Mbps）",
+        )
+    }
+
+    private fun runScreeningPhase(candidates: List<com.vapk.core.model.ProxyNode>, prefs: RefreshPreferences): Map<String, Long?> {
+        val latencies = LinkedHashMap<String, Long?>()
+        val signal = CancellationSignal()
+        activeSignal = signal
+        val session = try {
+            probeFactory.open(candidates, prefs)
+        } catch (t: Throwable) {
+            if (activeSignal === signal) activeSignal = null
+            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
+            return latencies
+        }
+        try {
+            val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
+                Thread(r, "vapk-screen").apply { isDaemon = true }
+            }
+            try {
+                val futures = candidates.map { node ->
+                    pool.submit(Callable {
+                        val ms = runCatching { session.probeLatency(node, signal) }.getOrNull()
+                        node.uniqueKey() to ms
+                    })
+                }
+                val deadline = System.nanoTime() + policy.screenWallDeadlineMs * 1_000_000L
+                for (f in futures) {
+                    val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                    val pair = runCatching { f.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    latencies[pair.first] = pair.second
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+        } catch (_: Throwable) {
+        } finally {
+            runCatching { session.close() }
+            if (activeSignal === signal) activeSignal = null
+        }
+        return latencies
+    }
+
     fun cancelCurrent(reason: String) {
         activeSignal?.cancel()
         emit("scheduler-events/1", "slot_cancelled", mapOf("reason" to reason))

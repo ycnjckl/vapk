@@ -13,7 +13,6 @@ import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.profile.ProfileRefreshCooldown
 import com.vapk.core.refresh.ProbeSessionFactory
-import com.vapk.core.refresh.RefreshEngine
 import com.vapk.core.refresh.RefreshOutcome
 import com.vapk.core.refresh.RefreshPreferences
 import com.vapk.core.refresh.RefreshRuntime
@@ -23,6 +22,7 @@ import com.vapk.core.scheduler.DiagnosticsFileWriter
 import com.vapk.core.scheduler.DiagnosticsSink
 import com.vapk.core.scheduler.SchedulerCoordinator
 import com.vapk.core.scheduler.SchedulerTickInput
+import com.vapk.core.scheduler.SchedulerTickResult
 import java.io.File
 import com.vapk.core.subscription.HttpSubscriptionFetcher
 import com.vapk.core.subscription.NodeCatalogSnapshot
@@ -40,7 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Android adapter around the shared core RefreshEngine. Keeps only Android scheduling, storage,
+ * Android adapter around the shared core incremental scheduler. Keeps only Android scheduling, storage,
  * native probe transport and runtime switching.
  */
 object BackgroundUpdateManager {
@@ -175,8 +175,6 @@ object BackgroundUpdateManager {
         AndroidProbeSession(nodes, preferences)
     }
 
-    private val engine = RefreshEngine(store, runtime, probeFactory)
-
     private val schedulerStateStore = AppRepository.schedulerStateStore()
     private val schedulerQueued = AtomicBoolean(false)
     @Volatile
@@ -216,6 +214,38 @@ object BackgroundUpdateManager {
         )
     }
 
+    private fun buildTickInput(
+        context: Context,
+        subscriptionId: String,
+        profileId: String,
+        connected: Boolean,
+        manualRefresh: Boolean,
+    ): SchedulerTickInput {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = runCatching { cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
+        val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.let { !it } ?: false
+        val roaming = if (Build.VERSION.SDK_INT >= 28) {
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false
+        } else false
+        val dayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+        val bootId = runCatching {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0).toString()
+        }.getOrDefault("0")
+        return SchedulerTickInput(
+            subscriptionId = subscriptionId,
+            profileId = profileId,
+            connected = connected,
+            isMetered = metered,
+            isRoaming = roaming,
+            nowWallMs = System.currentTimeMillis(),
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            localDayKey = dayKey,
+            bootId = bootId,
+            manualRefresh = manualRefresh,
+            currentHealthy = true,
+        )
+    }
+
     @Suppress("UNUSED_PARAMETER")
     fun refresh(
         context: Context,
@@ -227,21 +257,44 @@ object BackgroundUpdateManager {
         cancelScheduler("manual_refresh")
         single.execute {
             val profileId = profileIdOverride ?: currentProfileId()
-            val outcome = try {
-                engine.refresh(subscriptionId, refreshPreferences(), profileId)
+            try {
+                val state = VapkRuntime.state()
+                val connected = state.connected && state.subscriptionId == subscriptionId
+                val hasPool = AppRepository.loadProfilePool(subscriptionId, profileId)?.nodes?.isNotEmpty() == true ||
+                    AppRepository.loadSeedSnapshot(subscriptionId, profileId)?.pool?.nodes?.isNotEmpty() == true
+                val result = if (AppRepository.loadSubscriptionById(subscriptionId) == null) {
+                    SchedulerTickResult("failed", message = "未找到订阅")
+                } else {
+                    schedulerCoordinator.manualRefresh(
+                        buildTickInput(context, subscriptionId, profileId, connected, manualRefresh = true),
+                        hasUsablePool = hasPool,
+                    )
+                }
+                val failed = result.action == "failed" || result.action == "no_subscription"
+                val message = result.message.ifBlank { if (result.switched) "已更新" else "未找到可用节点" }
+                val pool = AppRepository.loadEffectivePool(subscriptionId)
+                val bestKey = AppRepository.getManualNodeKey(subscriptionId)
+                val outcome = RefreshOutcome(
+                    subscriptionId = subscriptionId,
+                    profileId = profileId,
+                    nodeCount = pool?.nodes?.size ?: 0,
+                    duplicatesRemoved = 0,
+                    tested = 0,
+                    eligible = 0,
+                    bestNodeKey = bestKey,
+                    bestNodeName = pool?.nodes?.firstOrNull { it.uniqueKey() == bestKey }?.name,
+                    bestLabel = null,
+                    bestSpeedMbps = 0.0,
+                    bestLatencyMs = -1,
+                    message = message,
+                    error = if (failed) message else null,
+                    cancelled = result.action == "cancelled",
+                )
+                VapkRuntime.setUpdateState(false, if (failed) "更新失败: $message" else message)
+                onDone(outcome)
             } finally {
                 refreshQueued.set(false)
             }
-            VapkRuntime.setUpdateState(
-                false,
-                if (outcome.error == null) outcome.message else "更新失败: ${outcome.error}",
-            )
-            if (outcome.error == null) {
-                // Manual bootstrap refresh produced a fresh pool; let the incremental scheduler
-                // re-hydrate its snapshot on the next tick instead of reusing stale queues.
-                runCatching { schedulerStateStore.deleteSchedulerSnapshot(subscriptionId, profileId) }
-            }
-            onDone(outcome)
         }
         return true
     }
@@ -286,32 +339,10 @@ object BackgroundUpdateManager {
             try {
                 schedulerActive = true
                 val profileId = currentProfileId()
-                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                val caps = runCatching { cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
-                val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.let { !it } ?: false
-                val roaming = if (Build.VERSION.SDK_INT >= 28) {
-                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false
-                } else false
-                val dayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-                val bootId = runCatching {
-                    Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0).toString()
-                }.getOrDefault("0")
                 val state = VapkRuntime.state()
                 val connected = state.connected && state.subscriptionId == subscriptionId
                 val result = schedulerCoordinator.tick(
-                    SchedulerTickInput(
-                        subscriptionId = subscriptionId,
-                        profileId = profileId,
-                        connected = connected,
-                        isMetered = metered,
-                        isRoaming = roaming,
-                        nowWallMs = System.currentTimeMillis(),
-                        nowElapsedMs = SystemClock.elapsedRealtime(),
-                        localDayKey = dayKey,
-                        bootId = bootId,
-                        manualRefresh = false,
-                        currentHealthy = true,
-                    ),
+                    buildTickInput(context, subscriptionId, profileId, connected, manualRefresh = false),
                 )
                 if (result.switched) {
                     VapkRuntime.setUpdateState(false, result.message.ifBlank { "已切换到更优节点" })

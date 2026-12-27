@@ -273,6 +273,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         canAffordConfirm: Boolean = true,
         currentHealthy: Boolean = true,
         autoSelect: Boolean = true,
+        allowActiveCalibration: Boolean = policy.allowActiveCalibration,
     ): SampleCommitResult {
         val slot = snapshot.inFlight
         val staleReason: String? = when {
@@ -337,7 +338,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                 reason = "deep diagnostic sample not scored",
             )
         }
-        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION && !policy.allowActiveCalibration) {
+        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION && !allowActiveCalibration) {
             finishSlot(snapshot, liveSlot, nowMs, jitterMs)
             return SampleCommitResult(
                 committed = false,

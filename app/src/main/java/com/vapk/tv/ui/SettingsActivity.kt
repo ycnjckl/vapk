@@ -31,6 +31,7 @@ class SettingsActivity : Activity() {
     private lateinit var geositeUrl: EditText
     private lateinit var diagnosticsEnabled: CheckBox
     private lateinit var diagnosticsDeepEnabled: CheckBox
+    private lateinit var allowActiveCalibration: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -114,8 +115,10 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(UiKit.dividerSpace(this, 8))
         diagnosticsEnabled = checkBox("启用诊断日志（本地 JSONL，默认关闭）")
         diagnosticsDeepEnabled = checkBox("允许深度诊断抓取（需手动启动 15 分钟窗口）")
+        allowActiveCalibration = checkBox("允许必要时校准当前节点（默认关闭，每 2 小时最多一次）")
         advancedContainer.addView(diagnosticsEnabled)
         advancedContainer.addView(diagnosticsDeepEnabled)
+        advancedContainer.addView(allowActiveCalibration)
         advancedContainer.addView(helper("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
         advancedContainer.addView(UiKit.actionButton(this, "导出诊断包（脱敏）") {
             val dir = java.io.File(filesDir, "diagnostics")
@@ -221,6 +224,7 @@ class SettingsActivity : Activity() {
         geositeUrl.setText(p.geositeUrl)
         diagnosticsEnabled.isChecked = p.diagnosticsEnabled
         diagnosticsDeepEnabled.isChecked = p.diagnosticsDeepEnabled
+        allowActiveCalibration.isChecked = p.allowActiveCalibration
     }
 
     private fun save() {
@@ -244,6 +248,7 @@ class SettingsActivity : Activity() {
             geositeUrl = geositeUrl.text.toString().trim().ifBlank { old.geositeUrl },
             diagnosticsEnabled = diagnosticsEnabled.isChecked,
             diagnosticsDeepEnabled = diagnosticsDeepEnabled.isChecked,
+            allowActiveCalibration = allowActiveCalibration.isChecked,
         )
         AppRepository.savePreferences(p)
     }

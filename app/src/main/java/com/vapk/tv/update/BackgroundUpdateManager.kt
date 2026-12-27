@@ -201,6 +201,7 @@ object BackgroundUpdateManager {
             preferencesProvider = ::refreshPreferences,
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
             diagnostics = diagnostics,
+            allowActiveCalibrationProvider = { AppRepository.loadPreferences().allowActiveCalibration },
         )
     }
 

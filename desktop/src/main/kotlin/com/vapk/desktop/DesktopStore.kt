@@ -46,6 +46,7 @@ data class DesktopPrefs(
     val geoipUrl: String = AppDefaults.GEOIP_URL,
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
+    val allowActiveCalibration: Boolean = false,
 )
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
@@ -178,6 +179,7 @@ object DesktopStore {
             geoipUrl = p.getProperty("geoipUrl")?.takeIf { it.isNotBlank() } ?: d.geoipUrl,
             diagnosticsEnabled = p.getProperty("diagnosticsEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsEnabled,
             diagnosticsDeepEnabled = p.getProperty("diagnosticsDeepEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsDeepEnabled,
+            allowActiveCalibration = p.getProperty("allowActiveCalibration")?.toBooleanStrictOrNull() ?: d.allowActiveCalibration,
         )
     }
 
@@ -200,6 +202,7 @@ object DesktopStore {
         o.setProperty("geoipUrl", p.geoipUrl)
         o.setProperty("diagnosticsEnabled", p.diagnosticsEnabled.toString())
         o.setProperty("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled.toString())
+        o.setProperty("allowActiveCalibration", p.allowActiveCalibration.toString())
         saveProps(prefsFile, o)
     }
 

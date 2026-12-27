@@ -110,6 +110,7 @@ public class SchedulerCoordinator(
     private val engine: SchedulerEngine = SchedulerEngine(policy),
     private val diagnostics: DiagnosticsSink? = null,
     private val subscriptionService: String = "sub",
+    private val allowActiveCalibrationProvider: () -> Boolean = { false },
 ) {
     @Volatile
     private var activeSignal: CancellationSignal? = null
@@ -314,6 +315,10 @@ public class SchedulerCoordinator(
             stateStore.saveSchedulerSnapshot(snapshot)
             return deepResult
         }
+        runActiveCalibrationIfDue(input, sub)?.let { calResult ->
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return calResult
+        }
         if (input.isRoaming) {
             engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.ROAMING_LIMIT, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
@@ -389,6 +394,64 @@ public class SchedulerCoordinator(
         }
         stateStore.saveSchedulerSnapshot(snapshot)
         return SchedulerTickResult(action, switched, message)
+    }
+
+    private fun runActiveCalibrationIfDue(input: SchedulerTickInput, sub: com.vapk.core.model.SubscriptionConfig): SchedulerTickResult? {
+        if (!allowActiveCalibrationProvider()) return null
+        if (!input.currentHealthy) return null
+        val snapshot = lastLoadedSnapshot ?: return null
+        val activeKey = runtime.activeNodeKey() ?: snapshot.activeNodeKey ?: return null
+        val cand = snapshot.candidates[activeKey] ?: return null
+        val age = if (cand.lastTestedAtMs > 0L) input.nowWallMs - cand.lastTestedAtMs else Long.MAX_VALUE
+        if (age < policy.activeScoreFullConfidenceMs * 4L) return null
+        val reserve = policy.latencyReserveBytes + policy.routineReserveBytes
+        if (!engine.canAfford(snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, reserve, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)) return null
+        val prefs = preferencesProvider()
+        val signal = CancellationSignal()
+        activeSignal = signal
+        val session = try {
+            probeFactory.open(listOf(cand.node), prefs)
+        } catch (_: Throwable) {
+            if (activeSignal === signal) activeSignal = null
+            return null
+        }
+        return try {
+            val res = session.probeRoutine(cand.node, signal)
+            engine.chargeBudget(snapshot, res.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            val token = snapshot.slotCounter + 1L
+            snapshot.slotCounter = token
+            val slotId = "cal-$token"
+            snapshot.inFlight = InFlightSlot(
+                slotId = slotId, nodeKey = activeKey, token = token,
+                kind = SampleKind.ACTIVE_CALIBRATION, role = SlotRole.RETEST,
+                startedAtMs = input.nowWallMs, generation = snapshot.profileGeneration,
+                slotIntervalMs = policy.slotIntervalMs, isNewQueue = false,
+            )
+            val plan = SlotPlan(slotId, activeKey, cand.node.name, SlotRole.RETEST, SampleKind.ACTIVE_CALIBRATION, token, input.nowWallMs, policy.slotIntervalMs)
+            val sample = toSample(snapshot, plan, res, SampleKind.ACTIVE_CALIBRATION, policy.routineSampleBytes, cand, input.nowWallMs)
+            engine.recordSample(
+                snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
+                canAffordConfirm = false, currentHealthy = input.currentHealthy,
+                autoSelect = store.loadAutoSelect(), allowActiveCalibration = true,
+            )
+            if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
+            if (!res.complete) cand.lastTestedAtMs = input.nowWallMs
+            emit(
+                "probe-samples/1", "probe_sample",
+                mapOf(
+                    "slotId" to slotId, "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                    "nodeName" to cand.node.name, "testKind" to "ACTIVE_CALIBRATION",
+                    "speedMbps" to res.score.speedMbps, "latencyMs" to res.metrics.latencyMs,
+                    "bytesRead" to res.bytesRead, "status" to res.status,
+                ),
+            )
+            SchedulerTickResult("active_calibrated")
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { session.close() }
+            if (activeSignal === signal) activeSignal = null
+        }
     }
 
     private fun stateAlive(subscriptionId: String): Boolean = store.loadSubscription(subscriptionId) != null

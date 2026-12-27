@@ -274,6 +274,7 @@ object DesktopController {
             preferencesProvider = ::refreshPreferences,
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
             diagnostics = diagnostics,
+            allowActiveCalibrationProvider = { DesktopStore.loadPrefs().allowActiveCalibration },
         )
     }
 

@@ -44,6 +44,7 @@ data class AppPreferences(
     val geositeUrl: String = AppDefaults.GEOSITE_URL,
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
+    val allowActiveCalibration: Boolean = false,
 )
 
 typealias StoredScore = NodeScoreRecord
@@ -126,6 +127,7 @@ object AppRepository {
                 geositeUrl = geositeUrl,
                 diagnosticsEnabled = o.optBoolean("diagnosticsEnabled", defaults.diagnosticsEnabled),
                 diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
+                allowActiveCalibration = o.optBoolean("allowActiveCalibration", defaults.allowActiveCalibration),
             )
             if (prefsMigrated) {
                 // Persist migrated values immediately, otherwise the markers would make the next
@@ -153,6 +155,7 @@ object AppRepository {
             .put("geositeUrl", p.geositeUrl)
             .put("diagnosticsEnabled", p.diagnosticsEnabled)
             .put("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled)
+            .put("allowActiveCalibration", p.allowActiveCalibration)
         prefs.edit()
             .putString(KEY_PREFS, o.toString())
             .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)

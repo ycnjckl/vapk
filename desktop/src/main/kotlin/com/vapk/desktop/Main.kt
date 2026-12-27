@@ -86,6 +86,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private lateinit var setAutoSelect: JCheckBox
     private lateinit var setDiagnosticsEnabled: JCheckBox
     private lateinit var setDiagnosticsDeepEnabled: JCheckBox
+    private lateinit var setAllowActiveCalibration: JCheckBox
     private lateinit var setMinimizeTray: JCheckBox
     private lateinit var setSocksPort: JTextField
     private lateinit var setHttpPort: JTextField
@@ -361,8 +362,10 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.spacer(4))
         setDiagnosticsEnabled = Ui.checkBox("启用诊断日志（本地 JSONL，默认关闭）")
         setDiagnosticsDeepEnabled = Ui.checkBox("允许深度诊断抓取（需手动启动 15 分钟窗口）")
+        setAllowActiveCalibration = Ui.checkBox("允许必要时校准当前节点（默认关闭，每 2 小时最多一次）")
         advancedPanel.add(setDiagnosticsEnabled)
         advancedPanel.add(setDiagnosticsDeepEnabled)
+        advancedPanel.add(setAllowActiveCalibration)
         advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
@@ -450,6 +453,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGeoipUrl.text = p.geoipUrl
         setDiagnosticsEnabled.isSelected = p.diagnosticsEnabled
         setDiagnosticsDeepEnabled.isSelected = p.diagnosticsDeepEnabled
+        setAllowActiveCalibration.isSelected = p.allowActiveCalibration
         val updated = DesktopStore.getRuleUpdatedAt()
         ruleUpdatedLabel.text = if (updated > 0L) {
             "分流规则更新时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(updated))}"
@@ -491,6 +495,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             geoipUrl = setGeoipUrl.text.trim().ifBlank { old.geoipUrl },
             diagnosticsEnabled = setDiagnosticsEnabled.isSelected,
             diagnosticsDeepEnabled = setDiagnosticsDeepEnabled.isSelected,
+            allowActiveCalibration = setAllowActiveCalibration.isSelected,
         )
         DesktopController.savePreferences(newPrefs)
         settingsMessage.foreground = Ui.GREEN

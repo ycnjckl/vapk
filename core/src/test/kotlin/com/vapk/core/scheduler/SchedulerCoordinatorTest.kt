@@ -1,0 +1,378 @@
+package com.vapk.core.scheduler
+
+import com.vapk.core.model.CandidatePool
+import com.vapk.core.model.NodeScoreRecord
+import com.vapk.core.model.NodeTestMetrics
+import com.vapk.core.model.ProxyNode
+import com.vapk.core.model.SubscriptionConfig
+import com.vapk.core.probe.ProbeResult
+import com.vapk.core.refresh.ProbeSession
+import com.vapk.core.refresh.ProbeSessionFactory
+import com.vapk.core.refresh.RefreshPreferences
+import com.vapk.core.refresh.RefreshRuntime
+import com.vapk.core.refresh.RefreshStore
+import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.scoring.ScoringEngine
+import com.vapk.core.subscription.NodeCatalogSnapshot
+import com.vapk.core.subscription.SubscriptionFetcher
+import com.vapk.core.subscription.SubscriptionRefreshService
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SchedulerCoordinatorTest {
+    private val yaml = """
+        proxies:
+          - {name: A, type: vless, server: a.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}
+          - {name: B, type: vless, server: b.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}
+    """.trimIndent()
+
+    private val nodeA = ProxyNode(
+        name = "A", type = "vless", server = "a.example.com", port = 443,
+        uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+    )
+    private val nodeB = ProxyNode(
+        name = "B", type = "vless", server = "b.example.com", port = 443,
+        uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+    )
+
+    private fun probeResult(node: ProxyNode, speedMbps: Double = 12.0, complete: Boolean = true): ProbeResult {
+        val bytes = if (complete) 256_000L else 32_000L
+        val duration = if (complete && speedMbps > 0) ((bytes * 8.0) / (speedMbps * 1000.0)).toLong().coerceAtLeast(1L) else 0L
+        val metrics = NodeTestMetrics(
+            handshakeMs = 80,
+            ttfbMs = 80,
+            downloadBytes = bytes,
+            downloadDurationMs = duration,
+            successes = if (complete) 4 else 1,
+            failures = if (complete) 0 else 3,
+        )
+        return ProbeResult(
+            node = node,
+            metrics = metrics,
+            score = ScoringEngine.score(metrics),
+            status = if (complete) 200 else -1,
+            bytesRead = bytes,
+            totalMs = duration + 80,
+            bodyDurationMs = duration,
+            responseDurationMs = 80,
+            errorClass = if (complete) ErrorClass.NONE else ErrorClass.TIMEOUT_TRANSFER,
+            environment = SampleEnvironment.OK,
+            complete = complete,
+        )
+    }
+
+    private class FakeStore(var config: SubscriptionConfig) : RefreshStore {
+        val pools = HashMap<Pair<String, String>, CandidatePool>()
+        val scores = HashMap<Pair<String, String>, List<NodeScoreRecord>>()
+        val lastUpdates = HashMap<Pair<String, String>, Long?>()
+        val catalogs = HashMap<String, NodeCatalogSnapshot>()
+        val usedBytes = HashMap<String, Long>()
+        var activeSubId: String? = config.id
+        var manualKey: String? = null
+        var lastGoodKey: String? = null
+        var autoSelect: Boolean = true
+        var currentProfile: String = "p"
+        var seedSnapshot: SeedSnapshot? = null
+
+        override fun loadSubscription(subscriptionId: String): SubscriptionConfig? =
+            config.takeIf { it.id == subscriptionId }
+
+        override fun currentProfileId(): String = currentProfile
+        override fun loadProfilePool(subscriptionId: String, profileId: String): CandidatePool? =
+            pools[subscriptionId to profileId]
+
+        override fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+            pools[subscriptionId to profileId] = pool
+        }
+
+        override fun loadProfileScores(subscriptionId: String, profileId: String): List<NodeScoreRecord> =
+            scores[subscriptionId to profileId].orEmpty()
+
+        override fun saveProfileScores(subscriptionId: String, profileId: String, scores: List<NodeScoreRecord>) {
+            this.scores[subscriptionId to profileId] = scores
+        }
+
+        override fun getProfileLastUpdate(subscriptionId: String, profileId: String): Long? =
+            lastUpdates[subscriptionId to profileId]
+
+        override fun setProfileLastUpdate(subscriptionId: String, profileId: String, timestamp: Long?) {
+            if (timestamp == null) lastUpdates.remove(subscriptionId to profileId)
+            else lastUpdates[subscriptionId to profileId] = timestamp
+        }
+
+        override fun clearProfile(subscriptionId: String, profileId: String) {
+            pools.remove(subscriptionId to profileId)
+            scores.remove(subscriptionId to profileId)
+            lastUpdates.remove(subscriptionId to profileId)
+        }
+
+        override fun loadSeedSnapshot(subscriptionId: String, excludeProfileId: String): SeedSnapshot? = seedSnapshot
+        override fun loadNodeCatalog(subscriptionId: String): NodeCatalogSnapshot =
+            catalogs[subscriptionId] ?: NodeCatalogSnapshot()
+
+        override fun saveNodeCatalog(subscriptionId: String, snapshot: NodeCatalogSnapshot) {
+            catalogs[subscriptionId] = snapshot
+        }
+
+        override fun getActiveSubscriptionId(): String? = activeSubId
+        override fun getManualNodeKey(subscriptionId: String): String? = manualKey
+        override fun setManualNodeKey(subscriptionId: String, key: String?) { manualKey = key }
+        override fun getLastGoodNodeKey(subscriptionId: String): String? = lastGoodKey
+        override fun setLastGoodNodeKey(subscriptionId: String, key: String?) { lastGoodKey = key }
+        override fun loadAutoSelect(): Boolean = autoSelect
+        override fun getTestBytesUsedToday(subscriptionId: String): Long = usedBytes[subscriptionId] ?: 0L
+        override fun addTestBytesUsedToday(subscriptionId: String, bytes: Long) {
+            usedBytes[subscriptionId] = (usedBytes[subscriptionId] ?: 0L) + bytes
+        }
+        override fun upsertSubscription(config: SubscriptionConfig) {
+            this.config = config
+        }
+    }
+
+    private class MemoryStateStore : SchedulerStateStore {
+        val snapshots = HashMap<Pair<String, String>, SchedulerSnapshot>()
+        override fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot? =
+            snapshots[subscriptionId to profileId]
+
+        override fun saveSchedulerSnapshot(snapshot: SchedulerSnapshot) {
+            snapshots[snapshot.subscriptionId to snapshot.profileId] = snapshot
+        }
+
+        override fun deleteSchedulerSnapshot(subscriptionId: String, profileId: String) {
+            snapshots.remove(subscriptionId to profileId)
+        }
+    }
+
+    private class FakeRuntime : RefreshRuntime {
+        var currentKey: String? = null
+        var connected = false
+        val switches = ArrayList<String>()
+        val statuses = ArrayList<String>()
+        val syncedPools = ArrayList<CandidatePool>()
+
+        override fun activeNodeKey(): String? = currentKey
+        override fun isConnectedTo(subscriptionId: String): Boolean = connected
+        override fun setUpdateState(running: Boolean, status: String) { statuses.add(status) }
+        override fun switchToNode(
+            subscriptionId: String,
+            profileId: String,
+            pool: CandidatePool,
+            nodeKey: String,
+        ): Boolean {
+            switches.add(nodeKey)
+            currentKey = nodeKey
+            return true
+        }
+        override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {}
+        override fun syncActivePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+            syncedPools.add(pool)
+        }
+    }
+
+    private fun config(quota: Boolean = false, budgetMb: Int = 100) = SubscriptionConfig(
+        id = "s1",
+        name = "test",
+        url = "https://example.com/sub",
+        quotaLimited = quota,
+        dailyTestBudgetMb = budgetMb,
+    )
+
+    private fun coordinator(
+        store: FakeStore,
+        stateStore: MemoryStateStore,
+        runtime: FakeRuntime,
+        probeRoutine: (ProxyNode) -> ProbeResult = { probeResult(it) },
+        probeConfirm: (ProxyNode) -> ProbeResult = { probeResult(it) },
+        diagnostics: DiagnosticsSink? = null,
+    ): SchedulerCoordinator = SchedulerCoordinator(
+        store = store,
+        stateStore = stateStore,
+        runtime = runtime,
+        probeFactory = ProbeSessionFactory { _, _ ->
+            object : ProbeSession {
+                override fun probeQuick(node: ProxyNode): ProbeResult = probeRoutine(node)
+                override fun probeSustained(node: ProxyNode): ProbeResult = probeConfirm(node)
+                override fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
+                    probeRoutine(node)
+                override fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
+                    probeConfirm(node)
+                override fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): Long = 60L
+            }
+        },
+        preferencesProvider = { RefreshPreferences(autoSelect = true) },
+        subscriptionServiceFactory = {
+            SubscriptionRefreshService(object : SubscriptionFetcher {
+                override fun fetch(url: String, headers: Map<String, String>): String = yaml
+            })
+        },
+        diagnostics = diagnostics,
+    )
+
+    private fun input(
+        now: Long,
+        connected: Boolean,
+        manual: Boolean = false,
+    ) = SchedulerTickInput(
+        subscriptionId = "s1",
+        profileId = "p",
+        connected = connected,
+        nowWallMs = now,
+        nowElapsedMs = now,
+        localDayKey = "20261227",
+        bootId = "boot",
+        manualRefresh = manual,
+        currentHealthy = true,
+    )
+
+    @Test
+    fun disconnectedBootstrapFetchesProbesAndPersistsPoolWithoutSwitching() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val coord = coordinator(store, stateStore, runtime, probeRoutine = { node ->
+            probeResult(node, if (node.name == "A") 25.0 else 9.0)
+        })
+
+        val result = coord.manualRefresh(input(1_000L, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals(result.message, "bootstrap_ready", result.action)
+        assertFalse(result.switched)
+        assertTrue(runtime.switches.isEmpty())
+        val pool = store.pools["s1" to "p"]
+        assertNotNull(pool)
+        assertEquals(listOf("A", "B"), pool!!.nodes.map { it.name })
+        assertEquals(nodeA.uniqueKey(), stateStore.snapshots["s1" to "p"]?.activeNodeKey)
+        assertTrue(stateStore.snapshots["s1" to "p"]!!.candidates.values.all { it.lastDecisionAtMs > 0L })
+        assertTrue(stateStore.snapshots["s1" to "p"]!!.budget.usedBytes > 0L)
+    }
+
+    @Test
+    fun connectedBootstrapSwitchesCoreToBestNode() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        val coord = coordinator(store, stateStore, runtime, probeRoutine = { node ->
+            probeResult(node, if (node.name == "A") 30.0 else 8.0)
+        })
+
+        val result = coord.manualRefresh(input(1_000L, connected = true, manual = true), hasUsablePool = false)
+
+        assertEquals(result.message, "bootstrap_ready", result.action)
+        assertTrue(result.switched)
+        assertEquals(listOf(nodeA.uniqueKey()), runtime.switches)
+        assertEquals(nodeA.uniqueKey(), runtime.currentKey)
+        assertEquals(1, runtime.syncedPools.size)
+    }
+
+    @Test
+    fun quotaLimitedBootstrapIsSkippedWhenBudgetInsufficient() {
+        val store = FakeStore(config(quota = true, budgetMb = 0))
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val coord = coordinator(store, stateStore, runtime)
+
+        val result = coord.manualRefresh(input(1_000L, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("failed", result.action)
+        assertTrue(result.message, result.message.contains("预算"))
+        assertTrue(runtime.switches.isEmpty())
+        assertTrue(store.pools.isEmpty())
+    }
+
+    @Test
+    fun manualRefreshConnectedWithPoolRunsIncrementalTickNotBootstrap() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply {
+            connected = true
+            currentKey = nodeA.uniqueKey()
+        }
+        // Seed a legacy pool + snapshot hydrated from it; current node A is active.
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 8.0, latencyMs = 80,
+                successRate = 1.0, score = 40.0, label = "CB", speedGrade = "C", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = 1_000L, stable = true,
+            ),
+            NodeScoreRecord(
+                nodeKey = nodeB.uniqueKey(), nodeName = "B", speedMbps = 12.0, latencyMs = 80,
+                successRate = 1.0, score = 45.0, label = "BB", speedGrade = "B", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = 1_000L, stable = true,
+            ),
+        )
+        val coord = coordinator(store, stateStore, runtime, probeRoutine = { node ->
+            probeResult(node, if (node.name == "B") 40.0 else 6.0)
+        })
+
+        val result = coord.manualRefresh(input(60_000L, connected = true, manual = true), hasUsablePool = true)
+
+        assertTrue(result.action != "failed")
+        assertTrue("expected incremental action, got ${result.action}", result.action != "bootstrap_ready")
+        assertNotNull(stateStore.snapshots["s1" to "p"])
+        // No bootstrap re-creation: pool remains fresh and snapshot was persisted by tick.
+        assertTrue(store.pools["s1" to "p"]!!.nodes.isNotEmpty())
+    }
+
+    @Test
+    fun abandonedSlotSampleIsDiscardedWithoutChangingScores() {
+        val engine = SchedulerEngine(SchedulerPolicy())
+        val snapshot = SchedulerSnapshot.create("s1", "p", 1_000L).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), lastDecisionScore = 50.0, lastDecisionAtMs = 1_000L)
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.SCREENED_PENDING)
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        val plan = engine.planNextSlot(snapshot, nodeA.uniqueKey(), 2_000L, true, false, false, 0L)
+        assertNotNull(plan)
+        val aborted = NodeSample(
+            sampleId = "s1", slotId = plan!!.slotId, subscriptionId = "s1", profileId = "p",
+            nodeKey = nodeB.uniqueKey(), generation = snapshot.profileGeneration, slotToken = plan.token,
+            configVersion = snapshot.configVersion, testKind = SampleKind.ROUTINE,
+            sampleBytes = 256_000L, latencyMs = 80L, status = -1, bytesRead = 32_000L,
+            speedMbps = 0.0, downloadDurationMs = 0L, bodyDurationMs = 0L, environment = SampleEnvironment.OK,
+            outcome = SampleOutcome.DISCARDED_ABORTED, errorClass = ErrorClass.CANCELLED,
+            timestampMs = 2_000L, complete = false, expectedBytes = 256_000L,
+        )
+        val before = snapshot.candidates[nodeB.uniqueKey()]!!.failStreak
+        val res = engine.recordSample(snapshot, aborted, 2_000L, 2_000L, 0L, canAffordConfirm = false, currentHealthy = true, autoSelect = true)
+        assertTrue(res.discarded)
+        assertEquals(before, snapshot.candidates[nodeB.uniqueKey()]!!.failStreak)
+        assertTrue(nodeB.uniqueKey() in snapshot.screenedPending)
+    }
+
+    @Test
+    fun deepWindowAutoStopsWhenExpired() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = ArrayList<String>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, _ -> events.add(event) },
+        )
+
+        assertFalse(coord.isDeepActive(1_000L))
+        assertTrue(coord.startDeepWindow(1_000L, nodeA.uniqueKey(), durationMinutes = 15))
+        assertTrue(coord.isDeepActive(1_000L + 14 * 60_000L))
+        assertFalse(coord.isDeepActive(1_000L + 15 * 60_000L + 1))
+
+        // A tick past the deadline stops the window (no candidates needed to trigger expiry).
+        val snap = SchedulerSnapshot.create("s1", "p", 1_000L).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey())
+            state = SchedulerState.PROBING
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        coord.tick(input(1_000L + 15 * 60_000L + 1, connected = true))
+
+        assertFalse(coord.isDeepActive(1_000L + 15 * 60_000L + 2))
+        assertTrue(events.contains("deep_window_started"))
+        assertTrue(events.contains("deep_window_stopped"))
+    }
+}

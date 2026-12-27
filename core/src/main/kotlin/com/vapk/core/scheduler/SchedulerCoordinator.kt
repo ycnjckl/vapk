@@ -330,6 +330,7 @@ public class SchedulerCoordinator(
         }
         val latencies = runScreeningPhase(candidates, prefs)
         engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
+        engine.promoteNewQueue(snapshot, snapshot.activeNodeKey, input.nowWallMs)
         val probeNodes = snapshot.admittedKeys.take(policy.bootstrapWaveSize).mapNotNull { key ->
             snapshot.candidates[key]?.node
         }

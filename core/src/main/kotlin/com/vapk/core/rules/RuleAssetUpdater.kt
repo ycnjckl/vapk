@@ -1,7 +1,7 @@
 package com.vapk.core.rules
 
 import com.vapk.core.net.SocksHttpClient
-import com.vapk.core.subscription.HttpSubscriptionFetcher
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -26,19 +26,30 @@ object RuleAssetUpdater {
         geositeUrl: String,
         gfwlistFile: File,
         geositeFile: File,
+        socksPort: Int,
     ): RuleAssetUpdateResult {
         val messages = ArrayList<String>()
         var gfwOk = false
         var geositeOk = false
 
         try {
-            val body = HttpSubscriptionFetcher(maxBytes = MAX_GFWLIST_BYTES).fetch(
-                gfwlistUrl,
-                mapOf(
+            val bodyOut = ByteArrayOutputStream()
+            val res = SocksHttpClient.requestToStream(
+                socksPort = socksPort,
+                url = gfwlistUrl,
+                sink = bodyOut,
+                headers = mapOf(
                     "User-Agent" to "vapk/0.1",
                     "Cache-Control" to "no-cache",
+                    "Accept-Encoding" to "identity",
                 ),
+                maxBodyBytes = MAX_GFWLIST_BYTES.toLong(),
+                timeoutMs = 30_000,
             )
+            if (res.status !in 200..299) throw IOException("HTTP ${res.status}")
+            if (res.truncatedByLimit) throw IOException("gfwlist exceeds size limit")
+            if (res.truncatedByServer) throw IOException("gfwlist response truncated")
+            val body = bodyOut.toByteArray().toString(Charsets.UTF_8)
             val parsed = GfwListParser.parse(body)
             if (parsed.isEmpty() || parsed.none { it.pattern.contains('.') }) {
                 throw IOException("gfwlist response did not contain valid rules")
@@ -51,7 +62,7 @@ object RuleAssetUpdater {
         }
 
         try {
-            val size = downloadDatFile(geositeUrl, geositeFile, MAX_DAT_BYTES)
+            val size = downloadDatFile(geositeUrl, geositeFile, socksPort, MAX_DAT_BYTES)
             geositeOk = true
             messages.add("geosite: ${size / 1024} KB")
         } catch (e: Exception) {
@@ -61,10 +72,15 @@ object RuleAssetUpdater {
         return RuleAssetUpdateResult(gfwOk, geositeOk, messages.joinToString("; "))
     }
 
-    fun downloadDatFile(url: String, target: File, maxBytes: Long = MAX_DAT_BYTES): Long {
+    fun downloadDatFile(
+        url: String,
+        target: File,
+        socksPort: Int,
+        maxBytes: Long = MAX_DAT_BYTES,
+    ): Long {
         val temp = File(target.parentFile, "${target.name}.download")
         return try {
-            val size = downloadToFile(url, temp, maxBytes)
+            val size = downloadToFile(url, temp, maxBytes, socksPort)
             if (size < MIN_DAT_BYTES) throw IOException("${target.name} file too small ($size bytes)")
             val headerBuf = ByteArray(64)
             val headerLen = temp.inputStream().use { input ->
@@ -90,10 +106,11 @@ object RuleAssetUpdater {
         }
     }
 
-    fun downloadToFile(url: String, target: File, maxBytes: Long): Long {
+    fun downloadToFile(url: String, target: File, maxBytes: Long, socksPort: Int): Long {
         target.parentFile?.mkdirs()
         FileOutputStream(target).use { out ->
-            val result = SocksHttpClient.directDownloadToStream(
+            val result = SocksHttpClient.requestToStream(
+                socksPort = socksPort,
                 url = url,
                 sink = out,
                 headers = mapOf(
@@ -101,8 +118,7 @@ object RuleAssetUpdater {
                     "Accept-Encoding" to "identity",
                 ),
                 maxBodyBytes = maxBytes,
-                connectTimeoutMs = 20_000,
-                readTimeoutMs = 60_000,
+                timeoutMs = 120_000,
             )
             out.flush()
             runCatching { out.fd.sync() }

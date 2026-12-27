@@ -121,6 +121,54 @@ object SocksHttpClient {
         throw IOException("too many redirects")
     }
 
+    /** HTTP(S) GET through a local SOCKS5 proxy, streaming body bytes into [sink]. */
+    fun requestToStream(
+        socksPort: Int,
+        url: String,
+        sink: java.io.OutputStream,
+        headers: Map<String, String> = emptyMap(),
+        maxBodyBytes: Long = 25L * 1024L * 1024L,
+        timeoutMs: Int = 30_000,
+        signal: CancellationSignal? = null,
+    ): HttpProbeResult {
+        signal?.throwIfCancelled()
+        var current = URI(url)
+        val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        repeat(4) { hop ->
+            signal?.throwIfCancelled()
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+            if (remainingMs <= 0) throw SocketTimeoutException("request deadline exceeded")
+            val r = requestOnce(
+                socksPort = socksPort,
+                uri = current,
+                readBody = true,
+                maxBodyBytes = maxBodyBytes,
+                timeoutMs = remainingMs,
+                captureBody = false,
+                signal = signal,
+                headers = headers,
+                connectTimeoutMs = remainingMs,
+                bodySink = sink,
+            )
+            val location = r.location
+            if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
+                current = current.resolve(location.replace(" ", "%20"))
+                if (hop == 3) {
+                    return HttpProbeResult(
+                        r.status, r.bytesRead, r.totalMs, null, r.bodyDurationMs, r.responseDurationMs,
+                        r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
+                    )
+                }
+            } else {
+                return HttpProbeResult(
+                    r.status, r.bytesRead, r.totalMs, null, r.bodyDurationMs, r.responseDurationMs,
+                    r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
+                )
+            }
+        }
+        throw IOException("too many redirects")
+    }
+
     /** Direct IPv4-only GET streaming the response body into [sink]; used for rule assets. */
     fun directDownloadToStream(
         url: String,

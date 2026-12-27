@@ -925,7 +925,7 @@ class VapkVpnService : VpnService() {
         private const val CHANNEL_ID = "vapk_vpn"
         private const val NOTIFICATION_ID = 1001
         private const val TAG = "VapkService"
-        private const val SOCKS_PORT = 10808
+        const val SOCKS_PORT = 10808
         const val API_PORT = 10815
         const val BALANCER_TAG = "active"
 

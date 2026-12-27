@@ -1700,17 +1700,26 @@ object DesktopController {
         DesktopRuntime.setUpdateState(true, "正在更新分流规则...")
         refreshExecutor.execute {
             try {
+                if (!DesktopRuntime.state().running) {
+                    DesktopRuntime.setUpdateState(false, "请先连接后再通过代理更新分流规则（当前继续使用内置规则）")
+                    return@execute
+                }
                 val assetDir = DesktopStore.assetDir()
                 val result = RuleAssetUpdater.update(
                     gfwlistUrl = prefs.gfwlistUrl,
                     geositeUrl = prefs.geositeUrl,
                     gfwlistFile = File(assetDir, "gfwlist.txt"),
                     geositeFile = File(assetDir, "geosite.dat"),
+                    socksPort = prefs.socksPort,
                 )
                 val messages = ArrayList<String>()
                 if (result.message.isNotBlank()) messages.add(result.message)
                 val geoipResult = runCatching {
-                    RuleAssetUpdater.downloadDatFile(prefs.geoipUrl, File(assetDir, "geoip.dat"))
+                    RuleAssetUpdater.downloadDatFile(
+                        prefs.geoipUrl,
+                        File(assetDir, "geoip.dat"),
+                        socksPort = prefs.socksPort,
+                    )
                 }
                 geoipResult.onSuccess { size -> messages.add("geoip: ${size / 1024} KB") }
                     .onFailure { messages.add("geoip update failed: ${it.message ?: it.javaClass.simpleName}") }

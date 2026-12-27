@@ -707,8 +707,10 @@ public class SchedulerCoordinator(
         var testedCount = 0
         var usableCount = 0
         val testedKeys = ArrayList<String>()
+        val requeueKeys = LinkedHashSet<String>()
         var budgetStopped = false
         var coreFailures = 0
+        var consecutiveCoreFailures = 0
         emit(
             "scheduler-events/1", "full_refresh_started",
             mapOf(
@@ -721,7 +723,8 @@ public class SchedulerCoordinator(
             ),
         )
         publishTaskRunning("正在全量刷新 0/${scanNodes.size}（逐节点测速）...", snapshot)
-        for (chunk in scanNodes.chunked(waveSize)) {
+        val fullRefreshWaves = scanNodes.chunked(waveSize)
+        for ((waveIndex, chunk) in fullRefreshWaves.withIndex()) {
             if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
             if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
                 return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
@@ -761,17 +764,29 @@ public class SchedulerCoordinator(
                 probeFactory.open(waveNodes, probePreferences(prefs))
             } catch (t: Throwable) {
                 if (activeSignal === signal) activeSignal = null
+                coreFailures += 1
+                consecutiveCoreFailures += 1
                 emit(
                     "scheduler-events/1", "probe_core_failed",
                     mapOf(
                         "phase" to "full_refresh", "error" to errorDetail(t),
                         "errorClass" to t.javaClass.simpleName, "nodeCount" to waveNodes.size,
+                        "wave" to waveIndex + 1, "waveCount" to fullRefreshWaves.size,
+                        "consecutiveFailures" to consecutiveCoreFailures,
                     ),
                 )
                 emitProbeCore("probe_core_closed", "full_refresh", waveNodes.size, coreStartedMs, errorDetail(t))
-                coreFailures += 1
-                if (coreFailures >= 2) break else continue
+                requeueKeys.addAll(waveNodes.map { it.uniqueKey() })
+                if (coreFailures >= 2) {
+                    for (later in fullRefreshWaves.drop(waveIndex + 1)) {
+                        requeueKeys.addAll(later.map { it.uniqueKey() })
+                    }
+                    break
+                } else {
+                    continue
+                }
             }
+            consecutiveCoreFailures = 0
             val waveResults = ArrayList<Pair<com.vapk.core.model.ProxyNode, ProbeResult>>()
             try {
                 val pool = Executors.newFixedThreadPool(waveNodes.size.coerceAtLeast(1)) { r ->
@@ -870,6 +885,27 @@ public class SchedulerCoordinator(
         if (!profileMatches(input.profileId)) {
             return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
         }
+        if (requeueKeys.isNotEmpty()) {
+            var admitted = 0
+            for (key in requeueKeys) {
+                val c = snapshot.candidates[key] ?: continue
+                if (c.isQuarantined(input.nowWallMs)) continue
+                if (key !in snapshot.screenedPending && snapshot.screenedPending.size < policy.screenedPendingMax) {
+                    snapshot.screenedPending.add(key)
+                }
+                if (key in snapshot.screenedPending &&
+                    key !in snapshot.admittedKeys && snapshot.admittedKeys.size < policy.newQueueMax
+                ) {
+                    snapshot.admittedKeys.add(key)
+                    c.admittedInCycle = true
+                    admitted++
+                }
+            }
+            emit(
+                "scheduler-events/1", "full_refresh_requeued",
+                mapOf("nodeCount" to requeueKeys.size, "admitted" to admitted, "coreFailures" to coreFailures),
+            )
+        }
         val testedCandidates = testedKeys.mapNotNull { snapshot.candidates[it] }
         val best = testedCandidates
             .filter {
@@ -961,7 +997,7 @@ public class SchedulerCoordinator(
         emit(
             "scheduler-events/1", "full_refresh_finished",
             mapOf(
-                "status" to if (budgetStopped) "partial" else "done",
+                "status" to if (budgetStopped || coreFailures > 0) "partial" else "done",
                 "tested" to testedCount,
                 "total" to scanNodes.size,
                 "usable" to usableCount,
@@ -1296,23 +1332,25 @@ public class SchedulerCoordinator(
         }
         publishTaskRunning("正在延迟筛选 ${candidates.size} 个节点（首次连接）...", snapshot)
         val screening = runScreeningPhase(candidates, prefs, phase = "bootstrap_screen")
+        if (!screening.started) {
+            val error = screening.errorClass ?: "unknown"
+            emit("scheduler-events/1", "bootstrap_failed", mapOf("reason" to "screen_core", "error" to error))
+            stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("筛选核心启动失败：$error", snapshot)
+            return SchedulerTickResult("failed", message = "筛选核心启动失败：$error")
+        }
         val latencies = screening.latencies
-        val screeningStarted = screening.started
-        if (screeningStarted) {
-            repeat(screening.probeStartedCount) {
-                engine.chargeBudget(
-                    snapshot, 0L, wasRequestSent = true,
-                    nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
-                    localDayKey = input.localDayKey, bootId = input.bootId,
-                )
-            }
+        repeat(screening.probeStartedCount) {
+            engine.chargeBudget(
+                snapshot, 0L, wasRequestSent = true,
+                nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey, bootId = input.bootId,
+            )
         }
         engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
         engine.promoteNewQueue(snapshot, snapshot.activeNodeKey, input.nowWallMs)
-        val waveLimit = if (input.isRoaming) 1 else policy.bootstrapWaveSize
-        var probeNodes = snapshot.admittedKeys.take(waveLimit).mapNotNull { key ->
-            snapshot.candidates[key]?.node
-        }
+        val waveLimit = (if (input.isRoaming) 1 else policy.bootstrapWaveSize).coerceAtLeast(1)
+        var probeNodes = snapshot.admittedKeys.mapNotNull { snapshot.candidates[it]?.node }
         if (probeNodes.isEmpty() && input.manualRefresh) {
             // Single-node subscriptions exclude the active node from the new queue, so a manual
             // refresh still re-probes it instead of reporting that no node is usable.
@@ -1328,32 +1366,11 @@ public class SchedulerCoordinator(
             publishTaskCompleted("节点延迟筛选后均不可用", snapshot)
             return SchedulerTickResult("failed", message = "节点延迟筛选后均不可用")
         }
-        var waveConcurrency = if (probeNodes.size == 1 || input.isRoaming || input.connected) {
-            1
-        } else {
-            policy.bootstrapWaveConcurrency
-        }
-        if (sub.quotaLimited && probeNodes.size > 1 && !engine.canAfford(
-                snapshot,
-                quotaLimited = true,
-                dailyBudgetMb = sub.dailyTestBudgetMb,
-                reserveBytes = policy.bootstrapMinReserveBytes,
-                nowWallMs = input.nowWallMs,
-                nowElapsedMs = input.nowElapsedMs,
-                localDayKey = input.localDayKey,
-                bootId = input.bootId,
-            )
-        ) {
-            // Not enough budget for a 2-route wave: degrade to one route rather than skip.
-            probeNodes = probeNodes.take(1)
-            waveConcurrency = 1
-            emit("scheduler-events/1", "bootstrap_wave", mapOf("degraded" to "single_route"))
-        }
         if (sub.quotaLimited && !engine.canAfford(
                 snapshot,
                 quotaLimited = true,
                 dailyBudgetMb = sub.dailyTestBudgetMb,
-                reserveBytes = if (probeNodes.size > 1) policy.bootstrapMinReserveBytes else singleReserve,
+                reserveBytes = singleReserve,
                 nowWallMs = input.nowWallMs,
                 nowElapsedMs = input.nowElapsedMs,
                 localDayKey = input.localDayKey,
@@ -1366,77 +1383,168 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
         val results = LinkedHashMap<String, ProbeResult>()
-        val signal = CancellationSignal()
-        activeSignal = signal
-        publishTaskRunning("正在测速 ${probeNodes.joinToString("、") { it.name }}（首次连接）...", snapshot)
-        val bootstrapCoreMs = System.nanoTime() / 1_000_000L
-        emitProbeCore("probe_core_started", "bootstrap", probeNodes.size, bootstrapCoreMs)
-        val session = try {
-            probeFactory.open(probeNodes, probePreferences(prefs))
-        } catch (t: Throwable) {
-            if (activeSignal === signal) activeSignal = null
+        val chargedResultKeys = HashSet<String>()
+        var cancelledExternally = false
+        var coreFailures = 0
+        var consecutiveCoreFailures = 0
+        var budgetStopped = false
+        val waves = probeNodes.chunked(waveLimit)
+        for ((waveIndex, wave) in waves.withIndex()) {
+            if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+            if (stateStore.subscriptionEpoch(input.subscriptionId) != bootstrapEpoch) {
+                return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+            }
+            if (!profileMatches(input.profileId)) {
+                stateStore.saveSchedulerSnapshot(snapshot)
+                publishTaskCompleted("网络已切换，更新已取消", snapshot)
+                return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
+            }
+            var waveNodes = wave
+            var waveConcurrency = if (waveNodes.size == 1 || input.isRoaming || input.connected) {
+                1
+            } else {
+                policy.bootstrapWaveConcurrency
+            }
+            if (sub.quotaLimited) {
+                fun waveReserve(nodes: Int): Long = if (nodes > 1) {
+                    nodes.toLong() * (policy.routineSampleBytes + policy.requestOverheadBytes * 2L)
+                } else {
+                    singleReserve
+                }
+                while (waveNodes.isNotEmpty() && !engine.canAfford(
+                        snapshot,
+                        quotaLimited = true,
+                        dailyBudgetMb = sub.dailyTestBudgetMb,
+                        reserveBytes = waveReserve(waveNodes.size),
+                        nowWallMs = input.nowWallMs,
+                        nowElapsedMs = input.nowElapsedMs,
+                        localDayKey = input.localDayKey,
+                        bootId = input.bootId,
+                    )
+                ) {
+                    waveNodes = waveNodes.dropLast(1)
+                }
+                if (waveNodes.isEmpty()) {
+                    budgetStopped = true
+                    break
+                }
+                if (waveNodes.size < wave.size) {
+                    waveConcurrency = 1
+                    emit(
+                        "scheduler-events/1", "bootstrap_wave",
+                        mapOf("wave" to waveIndex + 1, "degraded" to "single_route"),
+                    )
+                }
+            }
+            val signal = CancellationSignal()
+            activeSignal = signal
+            publishTaskRunning("正在测速 ${waveNodes.joinToString("、") { it.name }}（首次连接）...", snapshot)
             emit(
-                "scheduler-events/1", "probe_core_failed",
+                "scheduler-events/1", "bootstrap_wave",
                 mapOf(
-                    "phase" to "bootstrap", "error" to errorDetail(t),
-                    "errorClass" to t.javaClass.simpleName, "nodeCount" to probeNodes.size,
+                    "wave" to waveIndex + 1,
+                    "waveCount" to waves.size,
+                    "nodeCount" to waveNodes.size,
+                    "concurrency" to waveConcurrency,
                 ),
             )
-            emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs, errorDetail(t))
-            publishTaskCompleted("测速核心启动失败：${t.javaClass.simpleName}", snapshot)
-            return SchedulerTickResult("failed", message = "测速核心启动失败：${t.javaClass.simpleName}")
-        }
-        var earlyStopped = false
-        try {
-            val pool = Executors.newFixedThreadPool(minOf(waveConcurrency, probeNodes.size.coerceAtLeast(1))) { r ->
-                Thread(r, "vapk-bootstrap").apply { isDaemon = true }
+            val bootstrapCoreMs = System.nanoTime() / 1_000_000L
+            emitProbeCore("probe_core_started", "bootstrap", waveNodes.size, bootstrapCoreMs)
+            val session = try {
+                probeFactory.open(waveNodes, probePreferences(prefs))
+            } catch (t: Throwable) {
+                if (activeSignal === signal) activeSignal = null
+                coreFailures += 1
+                consecutiveCoreFailures += 1
+                emit(
+                    "scheduler-events/1", "probe_core_failed",
+                    mapOf(
+                        "phase" to "bootstrap", "error" to errorDetail(t),
+                        "errorClass" to t.javaClass.simpleName, "nodeCount" to waveNodes.size,
+                        "wave" to waveIndex + 1, "consecutiveFailures" to consecutiveCoreFailures,
+                    ),
+                )
+                emitProbeCore("probe_core_closed", "bootstrap", waveNodes.size, bootstrapCoreMs, errorDetail(t))
+                if (consecutiveCoreFailures >= 2) break else continue
             }
+            consecutiveCoreFailures = 0
+            var waveEarlyStopped = false
+            var waveFoundUsable = false
             try {
-                val completion = ExecutorCompletionService<Pair<String, ProbeResult?>>(pool)
-                val futures = probeNodes.map { node ->
-                    completion.submit(Callable {
-                        val res = runCatching {
-                            session.probeRoutineBootstrap(node, signal, policy.bootstrapSampleTimeoutMs)
-                        }.getOrNull()
-                        node.uniqueKey() to res
-                    })
+                val pool = Executors.newFixedThreadPool(minOf(waveConcurrency, waveNodes.size.coerceAtLeast(1))) { r ->
+                    Thread(r, "vapk-bootstrap").apply { isDaemon = true }
                 }
-                val deadlineNanos = System.nanoTime() + policy.probeWindowMaxMs * 1_000_000L
-                var completed = 0
-                while (completed < probeNodes.size) {
-                    val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                    val future = runCatching { completion.poll(remainingMs, TimeUnit.MILLISECONDS) }.getOrNull() ?: break
-                    completed += 1
-                    val pair = runCatching { future.get() }.getOrNull() ?: continue
-                    val res = pair.second ?: continue
-                    results[pair.first] = res
-                    if (res.complete && res.score.speedMbps >= policy.bootstrapMinSpeedMbps) {
-                        // First-connection priority: reuse completed same-wave results, cancel the rest
-                        // and let steady single-flight WARMUP handle remaining candidates.
-                        earlyStopped = true
-                        signal.cancel()
-                        break
+                try {
+                    val completion = ExecutorCompletionService<Pair<String, ProbeResult?>>(pool)
+                    val futures = waveNodes.map { node ->
+                        completion.submit(Callable {
+                            val res = runCatching {
+                                session.probeRoutineBootstrap(node, signal, policy.bootstrapSampleTimeoutMs)
+                            }.getOrNull()
+                            node.uniqueKey() to res
+                        })
                     }
+                    val deadlineNanos = System.nanoTime() + policy.probeWindowMaxMs * 1_000_000L
+                    var completed = 0
+                    while (completed < waveNodes.size) {
+                        val remainingNs = deadlineNanos - System.nanoTime()
+                        if (remainingNs <= 0L) break
+                        val future = runCatching { completion.poll(remainingNs, TimeUnit.NANOSECONDS) }.getOrNull() ?: break
+                        completed += 1
+                        val pair = runCatching { future.get() }.getOrNull() ?: continue
+                        val res = pair.second ?: continue
+                        results[pair.first] = res
+                        if (res.complete && res.score.speedMbps >= policy.bootstrapMinSpeedMbps) {
+                            // First-connection priority: reuse completed results, cancel rest of wave
+                            // and let steady WARMUP handle remaining candidates.
+                            waveEarlyStopped = true
+                            waveFoundUsable = true
+                            signal.cancel()
+                            break
+                        }
+                    }
+                    if (waveEarlyStopped) futures.forEach { it.cancel(true) }
+                } finally {
+                    pool.shutdownNow()
+                    runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
                 }
-                if (earlyStopped) futures.forEach { it.cancel(true) }
             } finally {
-                pool.shutdownNow()
-                runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
+                runCatching { session.close() }
+                emitProbeCore("probe_core_closed", "bootstrap", waveNodes.size, bootstrapCoreMs)
+                if (activeSignal === signal) activeSignal = null
             }
-        } finally {
-            runCatching { session.close() }
-            emitProbeCore("probe_core_closed", "bootstrap", probeNodes.size, bootstrapCoreMs)
-            if (activeSignal === signal) activeSignal = null
-            if (signal.isCancelled && !earlyStopped) {
-                stateStore.saveSchedulerSnapshot(snapshot)
-                publishTaskCompleted("更新已取消", snapshot)
-                return SchedulerTickResult("cancelled", message = "已取消")
+            // Charge this wave's actual probe bytes before checking budget for the next wave.
+            for ((resultKey, result) in results) {
+                if (chargedResultKeys.add(resultKey)) {
+                    chargeProbeResult(snapshot, result, input)
+                }
             }
+            if (signal.isCancelled && !waveEarlyStopped) {
+                cancelledExternally = true
+                break
+            }
+            if (waveFoundUsable) break
+        }
+        if (cancelledExternally) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("更新已取消", snapshot)
+            return SchedulerTickResult("cancelled", message = "已取消")
+        }
+        if (results.isEmpty() && coreFailures > 0) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            val message = "测速核心启动失败（已尝试 $coreFailures 次）"
+            publishTaskCompleted(message, snapshot)
+            return SchedulerTickResult("failed", message = message)
+        }
+        if (results.isEmpty() && budgetStopped) {
+            stateStore.saveSchedulerSnapshot(snapshot)
+            publishTaskCompleted("更新失败：今日测试预算不足，已保留缓存节点", snapshot)
+            return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
         var best: Pair<String, ProbeResult>? = null
         for ((key, res) in results) {
             val cand = snapshot.candidates[key] ?: continue
-            chargeProbeResult(snapshot, res, input)
+            if (chargedResultKeys.add(key)) chargeProbeResult(snapshot, res, input)
             val token = snapshot.slotCounter + 1L
             snapshot.slotCounter = token
             val slotId = "boot-$token"
@@ -1464,8 +1572,9 @@ public class SchedulerCoordinator(
         } else null
         val chosen = manualChoice ?: best ?: run {
             stateStore.saveSchedulerSnapshot(snapshot)
-            publishTaskCompleted("本轮未找到可用节点", snapshot)
-            return SchedulerTickResult("failed", message = "本轮未找到可用节点")
+            val message = if (budgetStopped) "今日测试预算不足，已保留缓存节点" else "本轮未找到可用节点"
+            publishTaskCompleted(message, snapshot)
+            return SchedulerTickResult("failed", message = message)
         }
         val bestCand = snapshot.candidates[chosen.first]
         snapshot.activeNodeKey = chosen.first

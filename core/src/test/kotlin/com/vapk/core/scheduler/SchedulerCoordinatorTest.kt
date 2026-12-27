@@ -231,11 +231,19 @@ class SchedulerCoordinatorTest {
         probeLatencyForScreen: (ProxyNode, Long) -> Long = { _, _ -> 60L },
         probeRoutineBootstrap: (ProxyNode, Long) -> ProbeResult = { node, _ -> probeRoutine(node) },
         onProbePreferences: (RefreshPreferences) -> Unit = {},
-    ): SchedulerCoordinator = SchedulerCoordinator(
+        probeOpenFailures: Int = 0,
+        probeOpenFailIndices: Set<Int> = emptySet(),
+    ): SchedulerCoordinator {
+        val probeOpens = java.util.concurrent.atomic.AtomicInteger(0)
+        return SchedulerCoordinator(
         store = store,
         stateStore = stateStore,
         runtime = runtime,
         probeFactory = ProbeSessionFactory { _, probePrefs ->
+            val call = probeOpens.incrementAndGet()
+            if ((probeOpenFailures > 0 && call <= probeOpenFailures) || call in probeOpenFailIndices) {
+                throw java.io.IOException("synthetic probe core start failure")
+            }
             onProbePreferences(probePrefs)
             object : ProbeSession {
                 override fun probeQuick(node: ProxyNode): ProbeResult = probeRoutine(node)
@@ -271,7 +279,8 @@ class SchedulerCoordinatorTest {
         allowActiveCalibrationProvider = allowActiveCalibrationProvider,
         diagnosticsEnabledProvider = diagnosticsEnabledProvider,
         deepDiagnosticsAllowedProvider = deepDiagnosticsAllowedProvider ?: diagnosticsEnabledProvider,
-    )
+        )
+    }
 
     private fun input(
         now: Long,
@@ -469,6 +478,120 @@ class SchedulerCoordinatorTest {
         assertEquals(snap.activeNodeKey, pool.nodes.first().uniqueKey())
         assertTrue(snap.candidates.values.any { it.lastDecisionAtMs > 0L })
         assertTrue(snap.budget.usedBytes > 0L)
+    }
+
+    @Test
+    fun bootstrapContinuesToNextWaveWhenFirstWaveHasNoUsableNode() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val yamlFive = (1..5).joinToString("proxies:\n", separator = "\n") {
+            "  - {name: N$it, type: vless, server: n$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
+        }
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            subscriptionYaml = yamlFive,
+            probeRoutineBootstrap = { node, _ ->
+                val n = calls.incrementAndGet()
+                probeResult(node, if (n <= 4) 0.5 else 9.0)
+            },
+        )
+
+        val result = coord.manualRefresh(input(1_000L, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        assertEquals(5, calls.get())
+        assertTrue(store.pools["s1" to "p"]!!.nodes.isNotEmpty())
+    }
+
+    @Test
+    fun bootstrapProbeCoreFailureInFirstWaveContinuesToNextWave() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val yamlFive = (1..5).joinToString("proxies:\n", separator = "\n") {
+            "  - {name: N$it, type: vless, server: n$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
+        }
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            subscriptionYaml = yamlFive,
+            probeOpenFailIndices = setOf(2),
+            probeRoutineBootstrap = { node, _ ->
+                calls.incrementAndGet()
+                probeResult(node, 9.0)
+            },
+        )
+
+        val result = coord.manualRefresh(input(1_000L, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun fullRefreshCoreFailureRequeuesAffectedNodesAndContinues() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val yamlSix = (1..6).joinToString("proxies:\n", separator = "\n") {
+            "  - {name: F$it, type: vless, server: f$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
+        }
+        val events = ArrayList<Pair<String, Map<String, Any?>>>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            subscriptionYaml = yamlSix,
+            probeOpenFailIndices = setOf(1),
+            probeRoutine = { node -> probeResult(node, 12.0) },
+            diagnostics = DiagnosticsSink { _, event, fields -> events.add(event to fields) },
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false, manual = true), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertTrue(result.message, result.message.contains("测速 3/6"))
+        val snap = stateStore.snapshots["s1" to "p"]!!
+        val failedWaveKeys = snap.candidates.values
+            .filter { it.node.name in setOf("F1", "F2", "F3") }
+            .map { it.nodeKey }
+            .toSet()
+        assertEquals(3, failedWaveKeys.size)
+        assertTrue(snap.screenedPending.containsAll(failedWaveKeys))
+        assertTrue(snap.admittedKeys.containsAll(failedWaveKeys))
+        assertTrue(events.any { it.first == "full_refresh_requeued" && it.second["nodeCount"] == 3 })
+        assertTrue(events.any { it.first == "full_refresh_finished" && it.second["status"] == "partial" })
+    }
+
+    @Test
+    fun fullRefreshConsecutiveCoreFailuresRequeueRemainingWaves() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = false }
+        val yamlNine = (1..9).joinToString("proxies:\n", separator = "\n") {
+            "  - {name: G$it, type: vless, server: g$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
+        }
+        val events = ArrayList<Pair<String, Map<String, Any?>>>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            subscriptionYaml = yamlNine,
+            probeOpenFailIndices = setOf(1, 2),
+            probeRoutine = { node -> probeResult(node, 12.0) },
+            diagnostics = DiagnosticsSink { _, event, fields -> events.add(event to fields) },
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false, manual = true), hasUsablePool = true)
+
+        assertEquals("failed", result.action)
+        val snap = stateStore.snapshots["s1" to "p"]!!
+        val allKeys = snap.candidates.values.filter { it.node.name.startsWith("G") }.map { it.nodeKey }.toSet()
+        assertEquals(9, allKeys.size)
+        assertTrue(snap.screenedPending.containsAll(allKeys))
+        assertEquals(allKeys, snap.admittedKeys.toSet())
+        assertTrue(events.any { it.first == "full_refresh_requeued" && it.second["nodeCount"] == 9 })
+        assertEquals(2, events.count { it.first == "probe_core_failed" })
     }
 
     @Test

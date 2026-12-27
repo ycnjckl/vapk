@@ -7,6 +7,7 @@ import com.vapk.core.net.ExitRegionPersistence
 import com.vapk.core.net.ExitRegionService
 import com.vapk.core.net.ProbePoolRunner
 import com.vapk.core.probe.LocalProbePorts
+import com.vapk.core.probe.ProbeCoreMutex
 import com.vapk.tv.xray.XrayConfigBuilderHolder
 import com.vapk.tv.xray.XrayNative
 import libv2ray.CoreController
@@ -53,21 +54,22 @@ object ExitRegionResolver {
             }
         }
         val runner = object : ProbePoolRunner {
-            override fun <T> withProbePorts(nodes: List<ProxyNode>, block: (Map<String, Int>) -> T): T? {
-                XrayNative.ensureInitialized(app)
-                val basePort = LocalProbePorts.allocate(nodes.size)
-                val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
-                val core: CoreController = Libv2ray.newCoreController(XrayNative.noopCallback)
-                var started = false
-                return try {
-                    core.startLoop(pool.json, -1)
-                    started = true
-                    LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { core.isRunning }
-                    block(pool.portsByNodeKey)
-                } finally {
-                    if (started) runCatching { core.stopLoop() }
+            override fun <T> withProbePorts(nodes: List<ProxyNode>, block: (Map<String, Int>) -> T): T? =
+                ProbeCoreMutex.withLock {
+                    XrayNative.ensureInitialized(app)
+                    val basePort = LocalProbePorts.allocate(nodes.size)
+                    val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
+                    val core: CoreController = Libv2ray.newCoreController(XrayNative.noopCallback)
+                    var started = false
+                    try {
+                        core.startLoop(pool.json, -1)
+                        started = true
+                        LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { core.isRunning }
+                        block(pool.portsByNodeKey)
+                    } finally {
+                        if (started) runCatching { core.stopLoop() }
+                    }
                 }
-            }
         }
         service = ExitRegionService(persistence, runner)
     }

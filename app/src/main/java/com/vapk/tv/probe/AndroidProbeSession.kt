@@ -3,6 +3,7 @@ package com.vapk.tv.probe
 import android.util.Log
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.probe.LocalProbePorts
+import com.vapk.core.probe.ProbeCoreMutex
 import com.vapk.core.probe.ProbeDiagnostic
 import com.vapk.core.probe.ProbeResult
 import com.vapk.core.probe.SharedProbeSession
@@ -26,26 +27,37 @@ class AndroidProbeSession(
 ) : ProbeSession {
     private val core: CoreController
     private val delegate: SharedProbeSession
+    @Volatile private var lockHeld = false
 
     init {
         require(nodes.isNotEmpty()) { "没有可测试的节点" }
-        XrayNative.ensureInitialized(VapkRuntime.context())
-        val basePort = LocalProbePorts.allocate(nodes.size)
-        val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
-        val controller = Libv2ray.newCoreController(XrayNative.noopCallback)
+        ProbeCoreMutex.acquire()
+        lockHeld = true
         try {
-            controller.startLoop(pool.json, -1)
-            LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { controller.isRunning }
-        } catch (e: Throwable) {
-            runCatching { controller.stopLoop() }
-            throw IOException("测速核心启动失败：${e.message ?: e.javaClass.simpleName}", e)
+            XrayNative.ensureInitialized(VapkRuntime.context())
+            val basePort = LocalProbePorts.allocate(nodes.size)
+            val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
+            val controller = Libv2ray.newCoreController(XrayNative.noopCallback)
+            try {
+                controller.startLoop(pool.json, -1)
+                LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { controller.isRunning }
+            } catch (e: Throwable) {
+                runCatching { controller.stopLoop() }
+                throw IOException("测速核心启动失败：${e.message ?: e.javaClass.simpleName}", e)
+            }
+            core = controller
+            delegate = SharedProbeSession(
+                portsByKey = pool.portsByNodeKey,
+                preferences = preferences,
+                onDiagnostic = { diag -> logDiagnostic(diag) },
+            )
+        } catch (t: Throwable) {
+            if (lockHeld) {
+                lockHeld = false
+                ProbeCoreMutex.release()
+            }
+            throw t
         }
-        core = controller
-        delegate = SharedProbeSession(
-            portsByKey = pool.portsByNodeKey,
-            preferences = preferences,
-            onDiagnostic = { diag -> logDiagnostic(diag) },
-        )
     }
 
     override fun probeQuick(node: ProxyNode): ProbeResult = delegate.probeQuick(node)
@@ -67,5 +79,9 @@ class AndroidProbeSession(
 
     override fun close() {
         runCatching { core.stopLoop() }
+        if (lockHeld) {
+            lockHeld = false
+            ProbeCoreMutex.release()
+        }
     }
 }

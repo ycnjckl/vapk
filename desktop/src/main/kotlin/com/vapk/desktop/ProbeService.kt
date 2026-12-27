@@ -3,6 +3,7 @@ package com.vapk.desktop
 import com.vapk.core.config.XrayConfigBuilder
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.probe.LocalProbePorts
+import com.vapk.core.probe.ProbeCoreMutex
 import com.vapk.core.probe.ProbeDiagnostic
 import com.vapk.core.probe.ProbeResult
 import com.vapk.core.probe.SharedProbeSession
@@ -27,41 +28,53 @@ class DesktopProbeSession(
     private val resultLogFile: File
     private val delegate: SharedProbeSession
 
+    @Volatile private var lockHeld = false
+
     init {
         require(nodes.isNotEmpty()) { "没有可测试的节点" }
-        val basePort = LocalProbePorts.allocate(nodes.size)
-        val config = XrayConfigBuilder().buildProbePoolConfig(nodes, basePort)
-        portsByKey = config.portsByNodeKey
-        val id = java.util.UUID.randomUUID().toString().take(8)
-        configFile = File(DesktopStore.dataDir(), "probe-$id.json")
-        logFile = File(DesktopStore.dataDir(), "probe-xray.log")
-        logFile.writeText("")
-        resultLogFile = File(DesktopStore.dataDir(), "probe-results.log")
-        resultLogFile.appendText("--- probe session ${System.currentTimeMillis()} (${nodes.size} nodes) ---\n")
-        process = try {
-            XrayProcess.start(config.json, configFile, logFile)
-        } catch (e: Throwable) {
-            configFile.delete()
-            throw e
-        }
+        ProbeCoreMutex.acquire()
+        lockHeld = true
         try {
-            LocalProbePorts.awaitListening(portsByKey.values, 8_000) { process.isAlive }
-        } catch (e: Throwable) {
-            XrayProcess.stop(process)
-            configFile.delete()
-            val tail = XrayProcess.logTail(logFile)
-            val reason = if (!process.isAlive) {
-                "测速核心提前退出（exit=${runCatching { process.exitValue() }.getOrDefault(-1)}）"
-            } else {
-                e.message ?: "测速核心启动失败"
+            val basePort = LocalProbePorts.allocate(nodes.size)
+            val config = XrayConfigBuilder().buildProbePoolConfig(nodes, basePort)
+            portsByKey = config.portsByNodeKey
+            val id = java.util.UUID.randomUUID().toString().take(8)
+            configFile = File(DesktopStore.dataDir(), "probe-$id.json")
+            logFile = File(DesktopStore.dataDir(), "probe-xray.log")
+            logFile.writeText("")
+            resultLogFile = File(DesktopStore.dataDir(), "probe-results.log")
+            resultLogFile.appendText("--- probe session ${System.currentTimeMillis()} (${nodes.size} nodes) ---\n")
+            process = try {
+                XrayProcess.start(config.json, configFile, logFile)
+            } catch (e: Throwable) {
+                configFile.delete()
+                throw e
             }
-            throw IOException(reason + if (tail.isBlank()) "" else "\n$tail")
+            try {
+                LocalProbePorts.awaitListening(portsByKey.values, 8_000) { process.isAlive }
+            } catch (e: Throwable) {
+                XrayProcess.stop(process)
+                configFile.delete()
+                val tail = XrayProcess.logTail(logFile)
+                val reason = if (!process.isAlive) {
+                    "测速核心提前退出（exit=${runCatching { process.exitValue() }.getOrDefault(-1)}）"
+                } else {
+                    e.message ?: "测速核心启动失败"
+                }
+                throw IOException(reason + if (tail.isBlank()) "" else "\n$tail")
+            }
+            delegate = SharedProbeSession(
+                portsByKey = portsByKey,
+                preferences = preferences,
+                onDiagnostic = ::logProbeDiagnostic,
+            )
+        } catch (t: Throwable) {
+            if (lockHeld) {
+                lockHeld = false
+                ProbeCoreMutex.release()
+            }
+            throw t
         }
-        delegate = SharedProbeSession(
-            portsByKey = portsByKey,
-            preferences = preferences,
-            onDiagnostic = ::logProbeDiagnostic,
-        )
     }
 
     override fun probeQuick(node: ProxyNode): ProbeResult = delegate.probeQuick(node)
@@ -86,7 +99,11 @@ class DesktopProbeSession(
     }
 
     override fun close() {
-        XrayProcess.stop(process)
-        configFile.delete()
+        runCatching { XrayProcess.stop(process) }
+        runCatching { configFile.delete() }
+        if (lockHeld) {
+            lockHeld = false
+            ProbeCoreMutex.release()
+        }
     }
 }

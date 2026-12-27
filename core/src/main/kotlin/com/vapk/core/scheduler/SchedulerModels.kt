@@ -237,6 +237,8 @@ data class NodeCandidateState(
     var lastDecisionCode: String = "",
     var lastConfirmDecisionAtMs: Long = 0L,
     var recheckPriority: Boolean = false,
+    /** Transient diagnostics: latest relative pool replacement decision for this candidate. */
+    var lastPoolReplaceDecision: String = "",
 ) {
     val lowSuspect: Boolean
         get() = lowStreak > 0 && quarantineUntilMs <= lastTestedAtMs
@@ -334,6 +336,8 @@ data class SchedulerSnapshot(
     var activeSevereTriggerSuppressedUntilMs: Long = 0L,
     var activeCalibrationBackoffUntilMs: Long = 0L,
     var pendingRelativeRecheck: MutableList<PendingRelativeRecheck> = ArrayList(),
+    var lastDegradedMode: Boolean = false,
+    var degradedModeKnown: Boolean = false,
 ) {
     companion object {
         fun create(subscriptionId: String, profileId: String, nowMs: Long = 0L): SchedulerSnapshot =

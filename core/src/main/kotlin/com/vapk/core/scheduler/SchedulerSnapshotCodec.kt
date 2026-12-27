@@ -55,6 +55,8 @@ object SchedulerSnapshotCodec {
         out["preCalibrationRefSpeedMbps"] = s.preCalibrationRefSpeedMbps
         out["activeSevereTriggerSuppressedUntilMs"] = s.activeSevereTriggerSuppressedUntilMs
         out["activeCalibrationBackoffUntilMs"] = s.activeCalibrationBackoffUntilMs
+        out["lastDegradedMode"] = s.lastDegradedMode
+        out["degradedModeKnown"] = s.degradedModeKnown
         out["pendingRelativeRecheck"] = s.pendingRelativeRecheck.map { p ->
             mapOf(
                 "nodeKey" to p.nodeKey,
@@ -235,6 +237,8 @@ object SchedulerSnapshotCodec {
             preCalibrationRefSpeedMbps = asDouble(m["preCalibrationRefSpeedMbps"]),
             activeSevereTriggerSuppressedUntilMs = asLong(m["activeSevereTriggerSuppressedUntilMs"]) ?: 0L,
             activeCalibrationBackoffUntilMs = asLong(m["activeCalibrationBackoffUntilMs"]) ?: 0L,
+            lastDegradedMode = m["lastDegradedMode"] == true,
+            degradedModeKnown = m["degradedModeKnown"] == true,
         )
         (m["pendingRelativeRecheck"] as? List<*>)?.forEach { entry ->
             val pm = entry as? Map<*, *> ?: return@forEach

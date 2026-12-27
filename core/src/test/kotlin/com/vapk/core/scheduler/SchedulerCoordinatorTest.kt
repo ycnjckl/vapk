@@ -65,6 +65,24 @@ class SchedulerCoordinatorTest {
         )
     }
 
+    private fun probeResultWithLatency(
+        node: ProxyNode,
+        speedMbps: Double,
+        latencyMs: Long,
+        complete: Boolean = true,
+    ): ProbeResult {
+        val base = probeResult(node, speedMbps, complete)
+        val metrics = base.metrics.copy(handshakeMs = latencyMs, ttfbMs = latencyMs)
+        return base.copy(metrics = metrics, score = ScoringEngine.score(metrics))
+    }
+
+    private fun yamlFor(names: List<String>): String = buildString {
+        appendLine("proxies:")
+        names.forEach { name ->
+            appendLine("  - {name: $name, type: vless, server: ${name.lowercase()}.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}")
+        }
+    }
+
     private class FakeStore(var config: SubscriptionConfig) : RefreshStore {
         val pools = HashMap<Pair<String, String>, CandidatePool>()
         val scores = HashMap<Pair<String, String>, List<NodeScoreRecord>>()
@@ -2323,6 +2341,492 @@ class SchedulerCoordinatorTest {
         val b = saved.candidates[nodeB.uniqueKey()]!!
         assertFalse(b.recheckPriority)
         assertTrue(b.retestReason != RetestReason.RELATIVE_RECHECK)
+    }
+
+    @Test
+    fun relativeFullRefreshFallsBackToDegradedModeAndReportsCounts() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            probeRoutine = { node ->
+                probeResultWithLatency(node, if (node.name == "A") 2.0 else 3.0, 3_200L)
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        assertTrue(saved.candidates[nodeB.uniqueKey()]!!.degradedUsable)
+        assertFalse(saved.candidates[nodeB.uniqueKey()]!!.qualityUsable)
+        val finished = events.first { it["event"] == "full_refresh_finished" }
+        assertEquals(0, finished["qualityUsableCount"])
+        assertEquals(2, finished["degradedUsableCount"])
+        assertEquals(true, finished["degradedMode"])
+    }
+
+    @Test
+    fun relativeFullRefreshFailedNodesAreNotUsedAsFallback() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, 0.0, complete = false) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false), hasUsablePool = true)
+
+        assertEquals("failed", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(null, saved.activeNodeKey)
+        assertTrue(store.pools["s1" to "p"]?.nodes.isNullOrEmpty())
+    }
+
+    @Test
+    fun relativeFullRefreshKeepsActiveWhenBestBelowSpeedThreshold() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            activeRefSpeedMbps = 5.0
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.ROUTINE
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node ->
+                probeResult(node, if (node.name == "A") 5.0 else 5.8)
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = true), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertFalse(result.switched)
+        assertEquals(nodeA.uniqueKey(), stateStore.snapshots["s1" to "p"]!!.activeNodeKey)
+        assertTrue(runtime.switches.isEmpty())
+    }
+
+    @Test
+    fun relativeFullRefreshScansSeedPoolAndCanPromoteSeedAfterRetest() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val seedNode = ProxyNode(
+            name = "SEED", type = "vless", server = "seed.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        store.seedSnapshot = SeedSnapshot(
+            pool = CandidatePool(nodes = listOf(seedNode)),
+            scores = emptyList(),
+            sourceProfileId = "old-profile",
+        )
+        val tested = java.util.Collections.synchronizedList(ArrayList<String>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node ->
+                tested.add(node.name)
+                probeResult(node, if (node.name == "SEED") 10.0 else 3.0)
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = false), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertTrue(tested.contains("SEED"))
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(seedNode.uniqueKey(), saved.activeNodeKey)
+        assertEquals(seedNode.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
+    }
+
+    @Test
+    fun relativeBootstrapAllSlowScansAllPlannedWavesAndSelectsFastest() {
+        val now = 100_000_000L
+        val names = (1..10).map { "n$it" }
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val probeCalls = java.util.Collections.synchronizedList(ArrayList<String>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+            subscriptionYaml = yamlFor(names),
+            probeRoutineBootstrap = { node, _ ->
+                probeCalls.add(node.name)
+                val speed = 0.3 + 0.06 * names.indexOf(node.name) // n10 -> 0.84, n1 -> 0.3
+                probeResult(node, speed)
+            },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        assertEquals(10, probeCalls.size)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals("n10", saved.candidates[saved.activeNodeKey]!!.node.name)
+        val connectedEvent = events.first { it["event"] == "bootstrap_connected" }
+        assertEquals(false, connectedEvent["bootstrapPartial"])
+        assertEquals(false, connectedEvent["bootstrap_partial"])
+        assertEquals(10, connectedEvent["scannedCount"])
+        assertEquals(10, connectedEvent["totalPlanned"])
+        assertEquals(3, connectedEvent["completedWaves"])
+        assertEquals(3, connectedEvent["plannedWaves"])
+        assertEquals(false, connectedEvent["budgetExhausted"])
+    }
+
+    @Test
+    fun relativeBootstrapDegradedHighLatencyFallsBackAndSelectsFastest() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+            probeRoutine = { node ->
+                probeResultWithLatency(node, if (node.name == "A") 0.6 else 0.8, 3_200L)
+            },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        val connectedEvent = events.first { it["event"] == "bootstrap_connected" }
+        assertEquals(0, connectedEvent["qualityUsableCount"])
+        assertEquals(2, connectedEvent["degradedUsableCount"])
+        assertEquals(true, connectedEvent["degradedMode"])
+    }
+
+    @Test
+    fun relativeBootstrapBudgetExhaustionSelectsCompletedFastestAndMarksPartial() {
+        val now = 100_000_000L
+        val names = (1..10).map { "n$it" }
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val probeCalls = java.util.Collections.synchronizedList(ArrayList<String>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                bootstrapAllSlowBudgetMs = 100L,
+                bootstrapWaveSize = 2,
+                bootstrapWaveConcurrency = 1,
+            ),
+            subscriptionYaml = yamlFor(names),
+            probeRoutineBootstrap = { node, _ ->
+                probeCalls.add(node.name)
+                if (node.name == "n1" || node.name == "n2") {
+                    probeResult(node, if (node.name == "n1") 0.6 else 0.4)
+                } else {
+                    Thread.sleep(500L)
+                    probeResult(node, 0.9)
+                }
+            },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals("n1", saved.candidates[saved.activeNodeKey]!!.node.name)
+        val connectedEvent = events.first { it["event"] == "bootstrap_connected" }
+        assertEquals(true, connectedEvent["bootstrapPartial"])
+        assertEquals(true, connectedEvent["bootstrap_partial"])
+        assertEquals(10, connectedEvent["totalPlanned"])
+        assertEquals(true, connectedEvent["budgetExhausted"])
+        assertTrue((connectedEvent["scannedCount"] as Int) in 1..9)
+        assertTrue((connectedEvent["completedWaves"] as Int) < 5)
+    }
+
+    @Test
+    fun relativeBootstrapEarlyStopsAtOneMbpsAndIsNotMarkedPartial() {
+        val now = 100_000_000L
+        val names = (1..10).map { "n$it" }
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val probeCalls = java.util.Collections.synchronizedList(ArrayList<String>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+            subscriptionYaml = yamlFor(names),
+            probeRoutineBootstrap = { node, _ ->
+                probeCalls.add(node.name)
+                probeResult(node, if (node.name == "n1" || node.name == "n2") 2.0 else 0.5)
+            },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        assertTrue(probeCalls.size < 10)
+        val connectedEvent = events.first { it["event"] == "bootstrap_connected" }
+        assertEquals(false, connectedEvent["bootstrapPartial"])
+        assertEquals(false, connectedEvent["budgetExhausted"])
+        assertEquals(0, connectedEvent["completedWaves"])
+    }
+
+    @Test
+    fun relativeBootstrapLastWaveBudgetExhaustionReportsBudgetReasonAndPartial() {
+        val now = 100_000_000L
+        val names = listOf("n1", "n2")
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                bootstrapAllSlowBudgetMs = 100L,
+                bootstrapWaveSize = 4,
+                bootstrapWaveConcurrency = 1,
+            ),
+            subscriptionYaml = yamlFor(names),
+            probeRoutineBootstrap = { node, _ ->
+                Thread.sleep(400L)
+                probeResult(node, 0.5)
+            },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("failed", result.action)
+        val failed = events.first { it["event"] == "bootstrap_failed" }
+        assertEquals("budget", failed["reason"])
+        assertEquals(true, failed["budgetExhausted"])
+        assertEquals(true, failed["bootstrapPartial"])
+        assertEquals(true, failed["bootstrap_partial"])
+        assertEquals(0, failed["completedWaves"])
+        assertEquals(1, failed["plannedWaves"])
+        assertEquals(2, failed["totalPlanned"])
+    }
+
+    @Test
+    fun relativeBootstrapManualLockedHighLatencyNodeStillWinsOverQualityNode() {
+        val now = 100_000_000L
+        val store = FakeStore(config()).apply {
+            autoSelect = false
+            manualKey = nodeB.uniqueKey()
+        }
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+            probeRoutine = { node ->
+                if (node.name == "A") probeResultWithLatency(node, 0.5, 80L)
+                else probeResultWithLatency(node, 0.8, 3_200L)
+            },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("bootstrap_ready", result.action)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        val connectedEvent = events.first { it["event"] == "bootstrap_connected" }
+        assertEquals(false, connectedEvent["degradedMode"])
+        assertEquals(1, connectedEvent["qualityUsableCount"])
+    }
+
+    @Test
+    fun relativeFullRefreshUsesFreshRoutineForActiveRefAndIgnoresOldConfirmCache() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            activeRefSpeedMbps = 5.0
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.ROUTINE
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                confirmSpeedMbps = 99.0, confirmScore = 90.0, // stale/unbacked old field
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, if (node.name == "A") 5.0 else 6.2) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = true), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertTrue(result.switched)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        assertTrue(saved.activeRefSpeedMbps!! in 6.0..6.3)
+        assertEquals(ActiveRefSource.ROUTINE, saved.activeRefSource)
+    }
+
+    @Test
+    fun relativeFullRefreshSwitchFailureRollsBackActiveRef() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply {
+            connected = true
+            currentKey = nodeA.uniqueKey()
+            switchSucceeds = false
+        }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            activeRefSpeedMbps = 5.0
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.ROUTINE
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, if (node.name == "A") 5.0 else 6.2) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        val result = coord.manualFullRefresh(input(now, connected = true), hasUsablePool = true)
+
+        assertEquals("full_refresh_done", result.action)
+        assertFalse(result.switched)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeA.uniqueKey(), saved.activeNodeKey)
+        assertTrue(saved.activeRefSpeedMbps!! in 4.9..5.1)
+        assertEquals(ActiveRefSource.ROUTINE, saved.activeRefSource)
+    }
+
+    @Test
+    fun relativeDiagnosticsDualWriteNewFieldsAndEmitActiveRefStale() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            activeRefSpeedMbps = 5.0
+            activeRefMeasuredAtMs = now - 90 * 60_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            latestFetchedKeys = mutableListOf(nodeA.uniqueKey(), nodeB.uniqueKey())
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            probeRoutine = { node -> probeResult(node, 6.0) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        val required = listOf(
+            "validSample", "qualityUsable", "degradedUsable", "rankingSpeedMbps",
+            "rankingSampleCount", "poolRank", "poolReplaceDecision",
+            "activeRefSpeedMbps", "activeRefMeasuredAtMs", "activeRefStale",
+            "activeCalibrationAction",
+        )
+        for (eventName in listOf("probe_sample", "switch_decision", "slot_finished")) {
+            val event = events.firstOrNull { it["event"] == eventName }
+            assertNotNull("missing event $eventName: ${events.map { it["event"] }}", event)
+            required.forEach { key ->
+                assertTrue("$eventName missing $key", event!!.containsKey(key))
+            }
+        }
+        val stale = events.firstOrNull { it["event"] == "active_ref_stale" }
+        assertNotNull("active_ref_stale event missing", stale)
+        assertEquals(5.0, stale!!["activeRefSpeedMbps"])
+        assertEquals("ACTIVE_REF_STALE", stale["reason"])
     }
 
     @Test

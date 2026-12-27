@@ -1261,6 +1261,14 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             .maxByOrNull { it.timestampMs }
     }
 
+    fun activeRefStatus(snapshot: SchedulerSnapshot, nowMs: Long): ActiveRefStatus =
+        switchPolicy.activeRefStatus(
+            snapshot.activeRefSpeedMbps,
+            snapshot.activeRefMeasuredAtMs,
+            snapshot.activeRefSource,
+            nowMs,
+        )
+
     fun hasUsableConfirmCache(
         snapshot: SchedulerSnapshot,
         candidate: NodeCandidateState,

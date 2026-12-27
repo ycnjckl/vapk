@@ -44,7 +44,8 @@ jobs:
           if [ -z "${{ secrets.VAPK_RELEASE_KEYSTORE_BASE64 }}" ] || \
              [ -z "${{ secrets.VAPK_RELEASE_STORE_PASSWORD }}" ] || \
              [ -z "${{ secrets.VAPK_RELEASE_KEY_ALIAS }}" ] || \
-             [ -z "${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}" ]; then
+             [ -z "${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}" ] || \
+             [ -z "${{ secrets.VAPK_RELEASES_TOKEN }}" ]; then
             echo "Missing Android release signing secrets" >&2
             exit 1
           fi

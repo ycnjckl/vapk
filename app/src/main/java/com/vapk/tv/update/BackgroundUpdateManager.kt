@@ -525,9 +525,9 @@ object BackgroundUpdateManager {
         return "已开始 15 分钟深度诊断（每 2 分钟采样当前节点，自动停止）"
     }
 
-    fun stopDeepDiagnostics() {
+    fun stopDeepDiagnostics(reason: String = "manual") {
         schedulerExecutor.execute {
-            runCatching { schedulerCoordinator.stopDeepWindow("manual") }
+            runCatching { schedulerCoordinator.stopDeepWindow(reason) }
         }
     }
 

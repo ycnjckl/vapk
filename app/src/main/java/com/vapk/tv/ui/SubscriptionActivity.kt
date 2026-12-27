@@ -93,7 +93,7 @@ class SubscriptionActivity : Activity() {
                     Toast.makeText(this, "请先启用该订阅", Toast.LENGTH_SHORT).show()
                 } else {
                     val previousId = AppRepository.getActiveSubscriptionId()
-                    BackgroundUpdateManager.stopDeepDiagnostics()
+                    BackgroundUpdateManager.stopDeepDiagnostics("subscription_switch")
                     BackgroundUpdateManager.cancelScheduler("subscription_switch")
                     AppRepository.setActiveSubscriptionId(sub.id)
                     AppRepository.setManualNodeKey(sub.id, null)
@@ -370,7 +370,7 @@ class SubscriptionActivity : Activity() {
             .setMessage("确定删除 ${sub.name} 吗？")
             .setNegativeButton("取消", null)
             .setPositiveButton("删除") { _, _ ->
-                BackgroundUpdateManager.stopDeepDiagnostics()
+                BackgroundUpdateManager.stopDeepDiagnostics("subscription_deleted")
                 BackgroundUpdateManager.cancelScheduler("subscription_deleted")
                 BackgroundUpdateManager.emitDiagnostic(
                     "scheduler-events/1", "subscription_deleted",

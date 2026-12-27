@@ -27,14 +27,17 @@ class AndroidProbeSession(
 ) : ProbeSession {
     private val core: CoreController
     private val delegate: SharedProbeSession
+    @Volatile private var lockHeld = false
+
     init {
         require(nodes.isNotEmpty()) { "没有可测试的节点" }
-        XrayNative.ensureInitialized(VapkRuntime.context())
-        val basePort = LocalProbePorts.allocate(nodes.size)
-        val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
-        val controller = Libv2ray.newCoreController(XrayNative.noopCallback)
-        // Only guard core lifecycle (start/port listening/stop), never the network probe phase.
-        ProbeCoreMutex.withLock {
+        ProbeCoreMutex.acquire()
+        lockHeld = true
+        try {
+            XrayNative.ensureInitialized(VapkRuntime.context())
+            val basePort = LocalProbePorts.allocate(nodes.size)
+            val pool = XrayConfigBuilderHolder.builder.buildProbePoolConfig(nodes, basePort)
+            val controller = Libv2ray.newCoreController(XrayNative.noopCallback)
             try {
                 controller.startLoop(pool.json, -1)
                 LocalProbePorts.awaitListening(pool.portsByNodeKey.values, 8_000) { controller.isRunning }
@@ -42,13 +45,19 @@ class AndroidProbeSession(
                 runCatching { controller.stopLoop() }
                 throw IOException("测速核心启动失败：${e.message ?: e.javaClass.simpleName}", e)
             }
+            core = controller
+            delegate = SharedProbeSession(
+                portsByKey = pool.portsByNodeKey,
+                preferences = preferences,
+                onDiagnostic = { diag -> logDiagnostic(diag) },
+            )
+        } catch (t: Throwable) {
+            if (lockHeld) {
+                lockHeld = false
+                ProbeCoreMutex.release()
+            }
+            throw t
         }
-        core = controller
-        delegate = SharedProbeSession(
-            portsByKey = pool.portsByNodeKey,
-            preferences = preferences,
-            onDiagnostic = { diag -> logDiagnostic(diag) },
-        )
     }
 
     override fun probeQuick(node: ProxyNode): ProbeResult = delegate.probeQuick(node)
@@ -72,6 +81,10 @@ class AndroidProbeSession(
     }
 
     override fun close() {
-        ProbeCoreMutex.withLock { runCatching { core.stopLoop() } }
+        runCatching { core.stopLoop() }
+        if (lockHeld) {
+            lockHeld = false
+            ProbeCoreMutex.release()
+        }
     }
 }

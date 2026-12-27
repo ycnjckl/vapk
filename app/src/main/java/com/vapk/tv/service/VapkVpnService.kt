@@ -836,7 +836,7 @@ class VapkVpnService : VpnService() {
             "scheduler-events/1", "lifecycle_event",
             mapOf("action" to "vpn_stopped"),
         )
-        BackgroundUpdateManager.stopDeepDiagnostics()
+        BackgroundUpdateManager.stopDeepDiagnostics("vpn_stop")
         BackgroundUpdateManager.cancelScheduler("vpn_stop")
         stopPeriodicTasks()
         stopping = true

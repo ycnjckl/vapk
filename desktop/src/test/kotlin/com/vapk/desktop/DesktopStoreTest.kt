@@ -344,6 +344,27 @@ class DesktopStoreTest {
     }
 
     @Test
+    fun deleteTombstoneBlocksLateSchedulerSnapshotAndResetClearsSources() {
+        val nodeA = node("a.example.com")
+        DesktopStore.saveProfilePool(sub, pidA, CandidatePool(nodes = listOf(nodeA)))
+        DesktopStore.saveProfileScores(sub, pidA, listOf(score(nodeA)))
+        DesktopStore.saveNodeCatalog(sub, NodeCatalogSnapshot(nodes = listOf(nodeA)))
+        val snap = com.vapk.core.scheduler.SchedulerSnapshot.create(sub, pidA, 10L)
+        val stateStore = DesktopStore.schedulerStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        assertTrue(File(dir, "profiles/$sub/scheduler_$pidA.json").isFile)
+
+        DesktopStore.resetSubscriptionSources(sub)
+        assertFalse(File(dir, "profiles/$sub").exists())
+        DesktopStore.saveProfilePool(sub, pidA, CandidatePool(nodes = listOf(nodeA)))
+
+        DesktopStore.deleteSubscription(sub)
+        assertTrue(stateStore.isSubscriptionTombstoned(sub))
+        stateStore.saveSchedulerSnapshot(snap)
+        assertFalse("late snapshot save must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
+    }
+
+    @Test
     fun diagnosticsAndCalibrationSwitchesDefaultOffAndRoundTrip() {
         val defaults = DesktopStore.loadPrefs()
         assertFalse(defaults.diagnosticsEnabled)

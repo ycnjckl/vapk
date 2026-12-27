@@ -1283,7 +1283,8 @@ object DesktopController {
                 refreshQueued.set(false)
             }
             val outcomeMessage = if (outcome.error == null) {
-                outcome.message
+                // Return the persistent background label to idle; detailed summary is in outcome.
+                "空闲"
             } else {
                 "更新失败：${outcome.error}"
             }

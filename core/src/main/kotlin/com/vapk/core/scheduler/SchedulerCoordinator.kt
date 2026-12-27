@@ -1881,7 +1881,15 @@ public class SchedulerCoordinator(
                 "newQueueSize" to snapshot.admittedKeys.size,
             ),
         )
-        return SchedulerTickResult("screened", message = "已更新订阅并筛选 ${apply.admittedKeys.size}/${candidates.size} 个节点")
+        val overflow = apply.overflowKeys.size
+        val admitted = apply.admittedKeys.size
+        val message = buildString {
+            append("订阅已更新：延迟筛选 ${candidates.size} 个节点，")
+            append("${apply.keptKeys.size} 个通过")
+            append("，${admitted} 个进入测速队列")
+            if (overflow > 0) append("（${overflow} 个因队列已满未入队）")
+        }
+        return SchedulerTickResult("screened", message = message)
     }
 
     private fun executeSlot(

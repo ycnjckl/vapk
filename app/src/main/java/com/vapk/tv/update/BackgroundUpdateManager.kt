@@ -406,7 +406,9 @@ object BackgroundUpdateManager {
                     error = if (failed) message else null,
                     cancelled = cancelled,
                 )
-                VapkRuntime.setUpdateState(false, if (failed) "更新失败: $message" else message)
+                // Product summary is delivered through onDone/Toast; the persistent background
+                // status returns to idle instead of looking like a stalled progress counter.
+                VapkRuntime.setUpdateState(false, if (failed) "更新失败: $message" else "空闲")
                 onDone(outcome)
             } catch (t: Throwable) {
                 VapkRuntime.setUpdateState(false, "更新失败: ${t.message ?: t.javaClass.simpleName}")

@@ -2829,6 +2829,793 @@ class SchedulerCoordinatorTest {
         assertEquals("ACTIVE_REF_STALE", stale["reason"])
     }
 
+    private fun calibrationSettings(
+        now: Long,
+        peerSpeeds: List<Double> = listOf(0.8, 0.9),
+        activeRefSpeed: Double = 10.0,
+        activeRefMeasuredAtMs: Long = now - 10 * 60_000L,
+        activeRefSource: ActiveRefSource = ActiveRefSource.CONFIRM,
+        slotDueAtMs: Long = now + 10 * 3_600_000L,
+        peerSampleAgeMs: Long = 5 * 60_000L,
+    ): Triple<FakeStore, SchedulerSnapshot, List<ProxyNode>> {
+        val store = FakeStore(config())
+        val peers = peerSpeeds.indices.map { idx -> relativeNode("peer$idx") }
+        val all = listOf(nodeA) + peers
+        store.pools["s1" to "p"] = CandidatePool(nodes = all)
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = slotDueAtMs
+            this.activeRefSpeedMbps = activeRefSpeed
+            this.activeRefMeasuredAtMs = activeRefMeasuredAtMs
+            this.activeRefSource = activeRefSource
+            latestFetchedKeys = all.map { it.uniqueKey() }.toMutableList()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                lastScore = 42.0, lastDecisionScore = 42.0, lastDecisionSpeedMbps = activeRefSpeed,
+                lastDecisionAtMs = now - 10_000L, lastTestedAtMs = now - 10_000L,
+                lastStable = true, provisional = true, failStreak = 1, lowStreak = 2,
+                lastLabel = "AC",
+            )
+            peers.forEachIndexed { idx, peer ->
+                val sampleAt = now - peerSampleAgeMs + idx
+                val cand = freshRelativeCandidate(peer, peerSpeeds[idx], sampleCount = 2, nowMs = sampleAt + 100L)
+                cand.source = NodeSource.LEGACY
+                cand.lastDecisionAtMs = now - 10_000L
+                cand.lastTestedAtMs = now - 10_000L
+                candidates[peer.uniqueKey()] = cand
+                screenedPending.add(peer.uniqueKey())
+                admittedKeys.add(peer.uniqueKey())
+            }
+        }
+        return Triple(store, snap, peers)
+    }
+
+    @Test
+    fun relativeActiveCalibrationPeriodicUpdatesOnlyActiveRefAndSameTickSwitchesConfirmedCandidate() {
+        val now = 100_000_000L
+        val (store, snap, _) = calibrationSettings(
+            now,
+            peerSpeeds = listOf(1.0),
+            activeRefSpeed = 10.0,
+            activeRefMeasuredAtMs = now - 3 * 3_600_000L,
+            activeRefSource = ActiveRefSource.ROUTINE,
+            slotDueAtMs = now + 10 * 3_600_000L,
+        )
+        val peer = snap.candidates.entries.first { it.key != nodeA.uniqueKey() }.value
+        peer.lastStable = true
+        peer.qualityUsable = true
+        peer.degradedUsable = true
+        peer.confirmSpeedMbps = 1.0
+        peer.confirmScore = 0.0
+        peer.confirmEligible = false
+        peer.retestAfterMs = 0L
+        peer.validSamples.add(
+            NodeSample(
+                sampleId = "confirm-peer", slotId = "slot-confirm", subscriptionId = "s1",
+                profileId = "p", nodeKey = peer.nodeKey, generation = 1L, slotToken = 1L,
+                configVersion = 1, testKind = SampleKind.CONFIRM, sampleBytes = 1_048_576L,
+                latencyMs = 500L, status = 200, bytesRead = 1_048_576L, speedMbps = 1.0,
+                downloadDurationMs = 100L, timestampMs = now - 500L, complete = true,
+                expectedBytes = 1_048_576L,
+            ),
+        )
+        val stateStore = MemoryStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        var routineCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            probeRoutine = { node ->
+                routineCalls++
+                probeResult(node, if (node.name == "A") 0.5 else 0.5)
+            },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
+            ),
+        )
+
+        val result = coord.tick(input(now + 1_000L, connected = true))
+
+        assertEquals("switched", result.action)
+        assertTrue(result.switched)
+        assertEquals(peer.nodeKey, runtime.currentKey)
+        assertEquals(1, routineCalls)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        val active = saved.candidates[nodeA.uniqueKey()]!!
+        assertEquals(42.0, active.lastScore, 1e-9)
+        assertEquals("AC", active.lastLabel)
+        assertTrue(active.provisional)
+        assertEquals(1, active.failStreak)
+        assertEquals(2, active.lowStreak)
+        assertTrue(active.validSamples.isEmpty())
+        assertTrue(active.recentOutcomes.isEmpty())
+        assertEquals(0L, active.quarantineUntilMs)
+        assertEquals(10.0, saved.preCalibrationRefSpeedMbps!!, 1e-9)
+        val completed = events.first { it["event"] == "active_calibration_completed" }
+        assertEquals(10.0, completed["preCalibrationRefSpeedMbps"])
+        assertTrue((completed["measuredSpeedMbps"] as Double) in 0.49..0.51)
+        assertEquals("periodic", completed["triggerReason"])
+        assertTrue(events.any { it["event"] == "active_calibration_started" })
+        assertEquals(1.0, saved.activeRefSpeedMbps!!, 1e-9)
+        assertEquals(ActiveRefSource.CONFIRM, saved.activeRefSource)
+    }
+
+    @Test
+    fun relativeActiveCalibrationSevereTriggerSuppressesAndCapturesIndependentPreSnapshot() {
+        val now = 100_000_000L
+        val (store, snap, peers) = calibrationSettings(
+            now,
+            peerSpeeds = listOf(0.8, 0.9),
+            activeRefSpeed = 10.0,
+            activeRefMeasuredAtMs = now - 10 * 60_000L,
+            activeRefSource = ActiveRefSource.CONFIRM,
+        )
+        val stateStore = MemoryStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        var calibrationCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+            probeRoutine = { node ->
+                calibrationCalls++
+                probeResult(node, if (calibrationCalls == 1) 9.5 else 9.0)
+            },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
+            ),
+        )
+
+        coord.tick(input(now, connected = true))
+        val afterFirst = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(1, calibrationCalls)
+        assertTrue(afterFirst.activeRefSpeedMbps!! in 9.4..9.6)
+        assertEquals(ActiveRefSource.CALIBRATION, afterFirst.activeRefSource)
+        assertEquals(10.0, afterFirst.preCalibrationRefSpeedMbps!!, 1e-9)
+        assertEquals(now + 3_600_000L, afterFirst.activeSevereTriggerSuppressedUntilMs)
+        assertTrue(events.any { it["event"] == "active_calibration_suppressed" })
+        val suppressed = events.first { it["event"] == "active_calibration_suppressed" }
+        assertEquals(10.0, suppressed["preCalibrationRefSpeedMbps"])
+        assertTrue((suppressed["measuredSpeedMbps"] as Double) in 9.4..9.6)
+        peers.forEach { peer ->
+            val c = afterFirst.candidates[peer.uniqueKey()]!!
+            assertEquals(2, c.validSamples.size)
+            assertEquals(now - 10_000L, c.lastTestedAtMs)
+            assertEquals(0.0, c.lastScore, 1e-9)
+        }
+
+        // Within suppression window: slow peers must not trigger calibration again.
+        coord.tick(input(now + 10_000L, connected = true))
+        assertEquals(1, calibrationCalls)
+
+        // After suppression/60min regular age: verify preCalibration snapshot is captured fresh.
+        val t2 = afterFirst.activeSevereTriggerSuppressedUntilMs + 1_000L
+        coord.tick(input(t2, connected = true))
+        assertEquals(2, calibrationCalls)
+        val afterSecond = stateStore.snapshots["s1" to "p"]!!
+        assertTrue(afterSecond.preCalibrationRefSpeedMbps!! in 9.4..9.6)
+        assertTrue(afterSecond.activeRefSpeedMbps!! in 8.9..9.1)
+        val completedEvents = events.filter { it["event"] == "active_calibration_completed" }
+        assertEquals(2, completedEvents.size)
+        assertEquals("periodic", completedEvents.last()["triggerReason"])
+    }
+
+    @Test
+    fun relativeActiveCalibrationSevereTriggerAlsoDetectsCohesiveRejectMarginPeers() {
+        val now = 100_000_000L
+        val (store, snap, _) = calibrationSettings(
+            now,
+            peerSpeeds = listOf(8.0, 8.1),
+            activeRefSpeed = 10.0,
+            activeRefMeasuredAtMs = now - 10 * 60_000L,
+            activeRefSource = ActiveRefSource.CONFIRM,
+        )
+        snap.candidates.values.filter { it.nodeKey != nodeA.uniqueKey() }.forEach { c ->
+            c.lastConfirmTriggerCode = DecisionCode.REJECT_MARGIN.name
+            c.lastConfirmTriggerAtMs = now - 60_000L
+        }
+        val stateStore = MemoryStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+            probeRoutine = { node -> probeResult(node, 9.5) },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
+            ),
+        )
+
+        coord.tick(input(now, connected = true))
+
+        val started = events.first { it["event"] == "active_calibration_started" }
+        assertEquals("severe_degradation", started["triggerReason"])
+        assertTrue(events.any { it["event"] == "active_calibration_suppressed" })
+    }
+
+    @Test
+    fun relativeActiveCalibrationFailureBacksOffWithoutTouchingCandidateOrQuarantine() {
+        val now = 100_000_000L
+        val (store, snap, _) = calibrationSettings(
+            now,
+            peerSpeeds = listOf(0.8, 0.9),
+            activeRefSpeed = 5.0,
+            activeRefMeasuredAtMs = now - 3 * 3_600_000L,
+            activeRefSource = ActiveRefSource.ROUTINE,
+        )
+        val stateStore = MemoryStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        var probeCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+            probeRoutine = { node ->
+                probeCalls++
+                probeResult(node, 0.0, complete = false)
+            },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
+            ),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(1, probeCalls)
+        assertEquals(5.0, saved.activeRefSpeedMbps!!, 1e-9)
+        assertEquals(now - 3 * 3_600_000L, saved.activeRefMeasuredAtMs)
+        assertEquals(now + 1_000L + 900_000L, saved.activeCalibrationBackoffUntilMs)
+        val failed = events.first { it["event"] == "active_calibration_failed" }
+        assertEquals("invalid_sample", failed["reason"])
+        val active = saved.candidates[nodeA.uniqueKey()]!!
+        assertEquals(42.0, active.lastScore, 1e-9)
+        assertEquals(1, active.failStreak)
+        assertEquals(0L, active.quarantineUntilMs)
+        assertTrue(active.validSamples.isEmpty())
+
+        coord.tick(input(now + 2_000L, connected = true))
+        assertEquals("within retry backoff no second calibration probe", 1, probeCalls)
+    }
+
+    @Test
+    fun relativeActiveCalibrationRequiresEnabledFlagManualAutoselectAndBudget() {
+        val now = 100_000_000L
+        // Disabled flag: no calibration.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            var probes = 0
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node -> probes++; probeResult(node, 9.5) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = false),
+            )
+            coord.tick(input(now, connected = true))
+            assertEquals(0, probes)
+        }
+        // Manual lock: no calibration.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            store.autoSelect = false
+            store.manualKey = nodeA.uniqueKey()
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            var probes = 0
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node -> probes++; probeResult(node, 9.5) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(input(now, connected = true))
+            assertEquals(0, probes)
+        }
+        // Quota budget insufficient: rejected, backed off, node untouched.
+        run {
+            val store = FakeStore(config(quota = true, budgetMb = 1))
+            val allPeers = listOf(relativeNode("peer0"), relativeNode("peer1"))
+            val all = listOf(nodeA) + allPeers
+            store.pools["s1" to "p"] = CandidatePool(nodes = all)
+            val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+                state = SchedulerState.PROBING
+                activeNodeKey = nodeA.uniqueKey()
+                lastFetchStartedAtMs = now
+                nextSlotDueAtMs = now + 10 * 3_600_000L
+                activeRefSpeedMbps = 5.0
+                activeRefMeasuredAtMs = now - 3 * 3_600_000L
+                activeRefSource = ActiveRefSource.ROUTINE
+                latestFetchedKeys = all.map { it.uniqueKey() }.toMutableList()
+                budget = DailyBudgetState(
+                    dayKey = "20261227", dayStartWallMs = now, dayStartElapsedMs = now,
+                    usedBytes = 1_000_000L, bootId = "boot",
+                )
+                candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                    node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                    lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+                )
+                allPeers.forEachIndexed { i, peer ->
+                    candidates[peer.uniqueKey()] = freshRelativeCandidate(
+                        peer, 0.8 + i * 0.1, nowMs = now - 60_000L,
+                    )
+                }
+            }
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+            var probes = 0
+            val coord = coordinator(
+                store, stateStore, runtime,
+                diagnostics = DiagnosticsSink { _, event, fields ->
+                    events.add(fields + ("event" to event))
+                },
+                probeRoutine = { node -> probes++; probeResult(node, 9.5) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(input(now + 1_000L, connected = true))
+            assertEquals(0, probes)
+            assertTrue(events.any { it["event"] == "active_calibration_rejected" && it["reason"] == "budget" })
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(5.0, saved.activeRefSpeedMbps!!, 1e-9)
+            assertEquals(now + 1_000L + 900_000L, saved.activeCalibrationBackoffUntilMs)
+            assertEquals(0L, saved.candidates[nodeA.uniqueKey()]!!.quarantineUntilMs)
+        }
+    }
+
+    @Test
+    fun relativeActiveCalibrationSameTickQueuesPendingRoutineRecheck() {
+        val now = 100_000_000L
+        val (store, snap, _) = calibrationSettings(
+            now,
+            peerSpeeds = listOf(1.0),
+            activeRefSpeed = 5.0,
+            activeRefMeasuredAtMs = now - 3 * 3_600_000L,
+            activeRefSource = ActiveRefSource.ROUTINE,
+        )
+        val peerKey = snap.candidates.keys.first { it != nodeA.uniqueKey() }
+        snap.pendingRelativeRecheck.add(
+            PendingRelativeRecheck(
+                nodeKey = peerKey, routineSampleAtMs = now - 5 * 60_000L,
+                speedMbps = 1.0, latencyMs = 500L, reason = "ACTIVE_REF_STALE",
+                queuedAtMs = now - 60_000L, expiresAtMs = now + 900_000L,
+            ),
+        )
+        val stateStore = MemoryStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+            probeRoutine = { node -> probeResult(node, 0.5) },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
+            ),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(0.5, saved.activeRefSpeedMbps!!, 1e-9)
+        assertTrue(saved.pendingRelativeRecheck.isEmpty())
+        assertTrue(saved.candidates[peerKey]!!.recheckPriority)
+        assertEquals(RetestReason.RELATIVE_RECHECK, saved.candidates[peerKey]!!.retestReason)
+        assertTrue(events.any { it["event"] == "relative_recheck_queued" })
+    }
+
+    @Test
+    fun relativeActiveCalibrationSevereTriggerUsesRealRejectMarginRoutineFlow() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val nodeC = relativeNode("C")
+        val all = listOf(nodeA, nodeB, nodeC)
+        store.pools["s1" to "p"] = CandidatePool(nodes = all)
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            activeRefSpeedMbps = 10.0
+            activeRefMeasuredAtMs = now - 10 * 60_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            latestFetchedKeys = all.map { it.uniqueKey() }.toMutableList()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            listOf(nodeB, nodeC).forEach { n ->
+                candidates[n.uniqueKey()] = NodeCandidateState(
+                    node = n, nodeKey = n.uniqueKey(), source = NodeSource.LEGACY,
+                    lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+                )
+                screenedPending.add(n.uniqueKey())
+                admittedKeys.add(n.uniqueKey())
+            }
+        }
+        val stateStore = MemoryStateStore()
+        stateStore.saveSchedulerSnapshot(snap)
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val probeNames = java.util.Collections.synchronizedList(ArrayList<String>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+            probeRoutine = { node ->
+                probeNames.add(node.name)
+                when (node.name) {
+                    "A" -> probeResult(node, 9.5)
+                    "B" -> probeResult(node, 8.0)
+                    else -> probeResult(node, 8.1)
+                }
+            },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
+            ),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+        var saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(DecisionCode.REJECT_MARGIN.name, saved.candidates[nodeB.uniqueKey()]!!.lastConfirmTriggerCode)
+        saved.nextSlotDueAtMs = 0L
+        stateStore.saveSchedulerSnapshot(saved)
+
+        coord.tick(input(now + 2_000L, connected = true))
+        saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(DecisionCode.REJECT_MARGIN.name, saved.candidates[nodeC.uniqueKey()]!!.lastConfirmTriggerCode)
+        saved.nextSlotDueAtMs = 0L
+        stateStore.saveSchedulerSnapshot(saved)
+
+        coord.tick(input(now + 3_000L, connected = true))
+
+        assertEquals(listOf("B", "C", "A"), probeNames)
+        val started = events.first { it["event"] == "active_calibration_started" }
+        assertEquals("severe_degradation", started["triggerReason"])
+        assertTrue(events.any { it["event"] == "active_calibration_suppressed" })
+    }
+
+    @Test
+    fun relativeActiveCalibrationLegacyZeroAgeAndMinimumAgeTriggers() {
+        // LEGACY_STALE with fresh peer triggers even when the legacy age is recent.
+        run {
+            val now = 100_000_000L
+            val (store, snap, _) = calibrationSettings(
+                now,
+                peerSpeeds = listOf(0.8, 0.9),
+                activeRefSpeed = 2.0,
+                activeRefMeasuredAtMs = now - 1_000L,
+                activeRefSource = ActiveRefSource.LEGACY_STALE,
+                peerSampleAgeMs = 1_000L,
+            )
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+            val coord = coordinator(
+                store, stateStore, runtime,
+                diagnostics = DiagnosticsSink { _, event, fields ->
+                    events.add(fields + ("event" to event))
+                },
+                probeRoutine = { node -> probeResult(node, 1.0) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(input(now, connected = true))
+            val started = events.first { it["event"] == "active_calibration_started" }
+            assertEquals("legacy_stale", started["triggerReason"])
+        }
+        // measuredAt <= 0 triggers periodic calibration even without a speed reference.
+        run {
+            val now = 100_000_000L
+            val (store, snap, _) = calibrationSettings(
+                now,
+                peerSpeeds = listOf(0.8, 0.9),
+                activeRefSpeed = 0.0,
+                activeRefMeasuredAtMs = 0L,
+                activeRefSource = ActiveRefSource.UNKNOWN,
+                peerSampleAgeMs = 1_000L,
+            )
+            snap.activeRefSpeedMbps = null
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+            val coord = coordinator(
+                store, stateStore, runtime,
+                diagnostics = DiagnosticsSink { _, event, fields ->
+                    events.add(fields + ("event" to event))
+                },
+                probeRoutine = { node -> probeResult(node, 0.8) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(input(now, connected = true))
+            val started = events.first { it["event"] == "active_calibration_started" }
+            assertEquals("periodic", started["triggerReason"])
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertTrue(saved.activeRefSpeedMbps!! in 0.79..0.81)
+            assertEquals(ActiveRefSource.CALIBRATION, saved.activeRefSource)
+        }
+        // activeRef younger than 5 minutes must not trigger severe calibration.
+        run {
+            val now = 100_000_000L
+            val (store, snap, _) = calibrationSettings(
+                now,
+                peerSpeeds = listOf(0.8, 0.9),
+                activeRefSpeed = 10.0,
+                activeRefMeasuredAtMs = now - 3 * 60_000L,
+                activeRefSource = ActiveRefSource.CONFIRM,
+                peerSampleAgeMs = 1 * 60_000L,
+            )
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            var probes = 0
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node -> probes++; probeResult(node, 9.5) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(input(now, connected = true))
+            assertEquals(0, probes)
+        }
+        // Severe calibration that measures a real drop (< pre*0.80) does not suppress.
+        run {
+            val now = 100_000_000L
+            val (store, snap, _) = calibrationSettings(
+                now,
+                peerSpeeds = listOf(0.8, 0.9),
+                activeRefSpeed = 10.0,
+                activeRefMeasuredAtMs = now - 10 * 60_000L,
+                activeRefSource = ActiveRefSource.CONFIRM,
+            )
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+            val coord = coordinator(
+                store, stateStore, runtime,
+                diagnostics = DiagnosticsSink { _, event, fields ->
+                    events.add(fields + ("event" to event))
+                },
+                probeRoutine = { node -> probeResult(node, 7.0) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(input(now, connected = true))
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(0L, saved.activeSevereTriggerSuppressedUntilMs)
+            assertTrue(events.none { it["event"] == "active_calibration_suppressed" })
+            assertTrue(saved.activeRefSpeedMbps!! in 6.9..7.1)
+        }
+    }
+
+    @Test
+    fun relativeActiveCalibrationSkipsForManualRefreshUnhealthyMeteredRoaming() {
+        val now = 100_000_000L
+        val cases = listOf(
+            "manual_refresh" to (input(now, connected = true, manual = true)),
+            "unhealthy" to input(now, connected = true).copy(currentHealthy = false),
+            "metered" to input(now, connected = true).copy(isMetered = true),
+            "roaming" to input(now, connected = true).copy(isRoaming = true),
+        )
+        for ((name, tickInput) in cases) {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+            var probes = 0
+            val coord = coordinator(
+                store, stateStore, runtime,
+                diagnostics = DiagnosticsSink { _, event, fields ->
+                    events.add(fields + ("event" to event))
+                },
+                prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+                probeRoutine = { node -> probes++; probeResult(node, 9.5) },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            coord.tick(tickInput)
+            assertTrue("$name should not calibrate", events.none { it["event"] == "active_calibration_started" })
+            assertEquals("$name should not probe calibration", 0, probes)
+        }
+    }
+
+    @Test
+    fun relativeActiveCalibrationGuardsDiscardResultAndStopTick() {
+        val now = 100_000_000L
+        // Epoch change during calibration.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node ->
+                    stateStore.bumpSubscriptionEpoch("s1")
+                    probeResult(node, 9.5)
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("subscription_changed", result.action)
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
+            assertEquals(now - 10 * 60_000L, saved.activeRefMeasuredAtMs)
+        }
+        // Profile change during calibration.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node ->
+                    store.profileResolution = ProfileResolution.Resolved("other")
+                    probeResult(node, 9.5)
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("profile_mismatch", result.action)
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
+        }
+        // Subscription deletion during calibration.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node ->
+                    store.config = config().copy(id = "other-sub")
+                    probeResult(node, 9.5)
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("subscription_deleted", result.action)
+            assertFalse(stateStore.snapshots.containsKey("s1" to "p"))
+        }
+        // External cancellation during calibration.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            lateinit var coord: SchedulerCoordinator
+            coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = { node ->
+                    coord.cancelCurrent("test_cancel")
+                    probeResult(node, 9.5)
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("cancelled", result.action)
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
+        }
+    }
+
+    @Test
+    fun relativeActiveCalibrationExceptionPathsStillHonorContextGuards() {
+        val now = 100_000_000L
+        class Boom : RuntimeException("probe failed")
+        // Profile change + probe exception.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = {
+                    store.profileResolution = ProfileResolution.Resolved("other")
+                    throw Boom()
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("profile_mismatch", result.action)
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
+            assertEquals(0L, saved.activeCalibrationBackoffUntilMs)
+        }
+        // Epoch change + probe exception.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = {
+                    stateStore.bumpSubscriptionEpoch("s1")
+                    throw Boom()
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("subscription_changed", result.action)
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
+        }
+        // Subscription deletion + probe exception.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            val coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = {
+                    store.config = config().copy(id = "other-sub")
+                    throw Boom()
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("subscription_deleted", result.action)
+            assertFalse(stateStore.snapshots.containsKey("s1" to "p"))
+        }
+        // Signal cancel + probe exception.
+        run {
+            val (store, snap, _) = calibrationSettings(now)
+            val stateStore = MemoryStateStore()
+            stateStore.saveSchedulerSnapshot(snap)
+            val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+            lateinit var coord: SchedulerCoordinator
+            coord = coordinator(
+                store, stateStore, runtime,
+                probeRoutine = {
+                    coord.cancelCurrent("test_cancel")
+                    throw Boom()
+                },
+                policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = true),
+            )
+            val result = coord.tick(input(now, connected = true))
+            assertEquals("cancelled", result.action)
+            val saved = stateStore.snapshots["s1" to "p"]!!
+            assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
+            assertEquals(0L, saved.activeCalibrationBackoffUntilMs)
+        }
+    }
+
     @Test
     fun relativeTop8FlagOffKeepsLegacyPoolAdmission() {
         val now = 10_000_000L

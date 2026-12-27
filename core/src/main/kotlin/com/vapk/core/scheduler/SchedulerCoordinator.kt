@@ -236,6 +236,8 @@ public class SchedulerCoordinator(
     private var deepBytes: Long = 0L
     @Volatile
     private var deepSamples: Int = 0
+    @Volatile
+    private var lastCalibrationAction: String = "none"
 
     private var statusPrevious: String = "暂无已完成任务"
     private var statusDetail: String = "调度：等待任务"
@@ -2170,11 +2172,13 @@ public class SchedulerCoordinator(
             publishTaskIdle(snapshot)
             return SchedulerTickResult("hold_quota")
         }
-        when (snapshot.state) {
-            SchedulerState.PAUSED, SchedulerState.BOOTSTRAP, SchedulerState.BOOTSTRAP_FAILED -> Unit
-            else -> runActiveCalibrationIfDue(input, sub)?.let { calResult ->
-                stateStore.saveSchedulerSnapshot(snapshot)
-                return calResult
+        if (!policy.relativeTop8Enabled) {
+            when (snapshot.state) {
+                SchedulerState.PAUSED, SchedulerState.BOOTSTRAP, SchedulerState.BOOTSTRAP_FAILED -> Unit
+                else -> runActiveCalibrationIfDue(input, sub)?.let { calResult ->
+                    stateStore.saveSchedulerSnapshot(snapshot)
+                    return calResult
+                }
             }
         }
 
@@ -2183,6 +2187,29 @@ public class SchedulerCoordinator(
         if (!profileMatches(input.profileId)) {
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("profile_mismatch")
+        }
+        if (policy.relativeTop8Enabled &&
+            snapshot.state !in setOf(
+                SchedulerState.PAUSED, SchedulerState.BOOTSTRAP, SchedulerState.BOOTSTRAP_FAILED,
+            )
+        ) {
+            val calibrationGuard = runRelativeActiveCalibrationIfNeeded(input, sub, snapshot)
+            if (calibrationGuard != null) {
+                return when (calibrationGuard.action) {
+                    "subscription_deleted" -> deletedResult(snapshot, input.subscriptionId, input.profileId)
+                    "subscription_changed" -> staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+                    "profile_mismatch" -> {
+                        stateStore.saveSchedulerSnapshot(snapshot)
+                        calibrationGuard
+                    }
+                    "cancelled" -> {
+                        stateStore.saveSchedulerSnapshot(snapshot)
+                        publishTaskCompleted("更新已取消", snapshot)
+                        calibrationGuard
+                    }
+                    else -> calibrationGuard
+                }
+            }
         }
 
         var action = "idle"
@@ -2211,12 +2238,20 @@ public class SchedulerCoordinator(
 
         var deferredSwitchHandled = false
         if (profileMatches(input.profileId)) {
-            processPendingRelativeRecheck(snapshot, input)
             tryDeferredConfirmedSwitch(snapshot, input)?.let { deferred ->
                 action = deferred.action
                 switched = deferred.switched
                 if (deferred.message.isNotBlank()) message = deferred.message
                 deferredSwitchHandled = true
+            }
+            processPendingRelativeRecheck(snapshot, input)
+            if (!deferredSwitchHandled) {
+                tryDeferredConfirmedSwitch(snapshot, input)?.let { deferred ->
+                    action = deferred.action
+                    switched = deferred.switched
+                    if (deferred.message.isNotBlank()) message = deferred.message
+                    deferredSwitchHandled = true
+                }
             }
         }
         val canRunSlot = snapshot.state == SchedulerState.PROBING ||
@@ -2262,6 +2297,280 @@ public class SchedulerCoordinator(
         stateStore.saveSchedulerSnapshot(snapshot)
         publishTaskIdle(snapshot)
         return SchedulerTickResult(action, switched, message)
+    }
+
+    private fun severeActiveRefTrigger(
+        snapshot: SchedulerSnapshot,
+        scopeCandidates: List<NodeCandidateState>,
+        activeRefSpeed: Double?,
+        activeRefMeasuredAt: Long,
+        nowMs: Long,
+    ): Boolean {
+        if (!policy.relativeTop8Enabled) return false
+        val ref = activeRefSpeed ?: return false
+        if (ref <= 0.0 || activeRefMeasuredAt <= 0L) return false
+        if (snapshot.activeRefSource == ActiveRefSource.UNKNOWN) return false
+        if (nowMs - activeRefMeasuredAt < policy.activeCalibrationTriggerMinAgeMs) return false
+        if (nowMs < snapshot.activeSevereTriggerSuppressedUntilMs) return false
+        val recentWindowStart = nowMs - 15 * 60_000L
+        val evidence = ArrayList<Pair<NodeCandidateState, NodeSample>>()
+        for (c in scopeCandidates) {
+            if (c.quarantineUntilMs != 0L) continue
+            val sample = engine.freshValidRoutineSample(c, nowMs) ?: continue
+            if (sample.timestampMs < recentWindowStart) continue
+            if (sample.timestampMs <= activeRefMeasuredAt) continue
+            evidence.add(c to sample)
+        }
+        if (evidence.size < 2) return false
+        val speeds = evidence.map { (c, s) -> c.rankingSpeedMbps.takeIf { it > 0.0 } ?: s.speedMbps }
+        val sorted = speeds.sorted()
+        val mid = sorted.size / 2
+        val median = if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) / 2.0
+        if (median <= ref * policy.activeCalibrationSevereDropRatio) return true
+        val rejected = evidence.filter { (c, _) ->
+            c.lastConfirmTriggerCode == DecisionCode.REJECT_MARGIN.name &&
+                c.lastConfirmTriggerAtMs >= recentWindowStart &&
+                c.lastConfirmTriggerAtMs > activeRefMeasuredAt
+        }.map { (c, s) -> c.rankingSpeedMbps.takeIf { it > 0.0 } ?: s.speedMbps }
+        if (rejected.size >= policy.activeCalibrationRejectStreak) {
+            val max = rejected.maxOrNull() ?: 0.0
+            val min = rejected.minOrNull() ?: 0.0
+            if (min > 0.0 && max / min <= policy.activeCalibrationCohesionRatio) return true
+        }
+        return false
+    }
+
+    private fun calibrationContextGuard(
+        input: SchedulerTickInput,
+        epochAtStart: Long,
+        signal: CancellationSignal,
+    ): SchedulerTickResult? {
+        fun discard(action: String, message: String): SchedulerTickResult {
+            lastCalibrationAction = "none"
+            return SchedulerTickResult(action, message = message)
+        }
+        if (!stateAlive(input.subscriptionId)) {
+            return discard("subscription_deleted", "订阅已删除")
+        }
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != epochAtStart) {
+            return discard("subscription_changed", "订阅内容已变更，旧结果已丢弃")
+        }
+        if (!profileMatches(input.profileId)) {
+            return discard("profile_mismatch", "网络已切换，更新已取消")
+        }
+        if (signal.isCancelled) {
+            return discard("cancelled", "已取消")
+        }
+        return null
+    }
+
+    private fun runRelativeActiveCalibrationIfNeeded(
+        input: SchedulerTickInput,
+        sub: com.vapk.core.model.SubscriptionConfig,
+        snapshot: SchedulerSnapshot,
+    ): SchedulerTickResult? {
+        if (!policy.relativeTop8Enabled || !policy.activeAutoCalibrationEnabled) return null
+        if (input.manualRefresh || !input.currentHealthy || input.isRoaming || input.isMetered) return null
+        if (snapshot.inFlight != null) return null
+        val now = input.nowWallMs
+        if (now < snapshot.activeCalibrationBackoffUntilMs) return null
+        val autoSelect = store.loadAutoSelect()
+        val manualKey = store.getManualNodeKey(input.subscriptionId) ?: snapshot.manualNodeKey
+        if (!autoSelect && manualKey != null) return null
+        val activeKey = runtime.activeNodeKey() ?: snapshot.activeNodeKey ?: return null
+        val activeCand = snapshot.candidates[activeKey] ?: return null
+        val scopeKeys = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys
+        val scopeCandidates = scopeKeys.mapNotNull { snapshot.candidates[it] }
+        val peerCandidates = scopeCandidates.filter { it.nodeKey != activeKey }
+        val hasFreshPeer = peerCandidates.any {
+            it.quarantineUntilMs == 0L && engine.freshValidRoutineSample(it, now) != null
+        }
+        val activeAge = if (snapshot.activeRefMeasuredAtMs > 0L) {
+            (now - snapshot.activeRefMeasuredAtMs).coerceAtLeast(0L)
+        } else Long.MAX_VALUE
+        val periodic = snapshot.activeRefMeasuredAtMs <= 0L || activeAge >= policy.activeRefMaxAgeMs
+        val legacyTrigger = snapshot.activeRefSource == ActiveRefSource.LEGACY_STALE && hasFreshPeer
+        val severe = severeActiveRefTrigger(
+            snapshot, peerCandidates, snapshot.activeRefSpeedMbps, snapshot.activeRefMeasuredAtMs, now,
+        )
+        val triggerReason = when {
+            severe -> "severe_degradation"
+            periodic -> "periodic"
+            legacyTrigger -> "legacy_stale"
+            else -> return null
+        }
+        val preRef = snapshot.activeRefSpeedMbps
+        snapshot.preCalibrationRefSpeedMbps = preRef
+        val reserve = policy.latencyReserveBytes +
+            maxOf(policy.routineReserveBytes, policy.activeCalibrationSampleBytes + policy.requestOverheadBytes)
+        if (!engine.canAfford(
+                snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, reserve,
+                input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId,
+            )
+        ) {
+            snapshot.activeCalibrationBackoffUntilMs = now + policy.activeCalibrationRetryBackoffMs
+            lastCalibrationAction = "rejected_budget"
+            emit(
+                "scheduler-events/1", "active_calibration_rejected",
+                mapOf(
+                    "reason" to "budget",
+                    "triggerReason" to triggerReason,
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                    "reserveBytes" to reserve,
+                    "usedBytes" to snapshot.budget.usedBytes,
+                    "backoffUntilMs" to snapshot.activeCalibrationBackoffUntilMs,
+                ),
+            )
+            return null
+        }
+        val epochAtStart = stateStore.subscriptionEpoch(input.subscriptionId)
+        val prefs = probePreferences(preferencesProvider()).copy(
+            routineSampleBytes = policy.activeCalibrationSampleBytes,
+        )
+        val signal = CancellationSignal()
+        activeSignal = signal
+        lastCalibrationAction = "calibrating"
+        publishTaskRunning("正在校准当前节点 ${activeCand.node.name}...", snapshot)
+        emit(
+            "scheduler-events/1", "active_calibration_started",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                "nodeName" to activeCand.node.name,
+                "triggerReason" to triggerReason,
+                "preCalibrationRefSpeedMbps" to preRef,
+                "activeRefAgeMs" to activeAge.takeIf { it != Long.MAX_VALUE },
+                "reserveBytes" to reserve,
+            ),
+        )
+        val coreStartedMs = System.nanoTime() / 1_000_000L
+        emitProbeCore("probe_core_started", "active_calibration", 1, coreStartedMs)
+        val session = try {
+            probeFactory.open(listOf(activeCand.node), prefs)
+        } catch (t: Throwable) {
+            if (activeSignal === signal) activeSignal = null
+            val guard = calibrationContextGuard(input, epochAtStart, signal)
+            if (guard != null) {
+                emitProbeCore("probe_core_closed", "active_calibration", 1, coreStartedMs, errorDetail(t))
+                return guard
+            }
+            snapshot.activeCalibrationBackoffUntilMs = now + policy.activeCalibrationRetryBackoffMs
+            lastCalibrationAction = "failed"
+            emitProbeCore("probe_core_closed", "active_calibration", 1, coreStartedMs, errorDetail(t))
+            emit(
+                "scheduler-events/1", "active_calibration_failed",
+                mapOf(
+                    "reason" to "probe_core",
+                    "triggerReason" to triggerReason,
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                    "nodeName" to activeCand.node.name,
+                    "error" to errorDetail(t),
+                    "backoffUntilMs" to snapshot.activeCalibrationBackoffUntilMs,
+                ),
+            )
+            publishTaskCompleted("当前节点校准失败 ${activeCand.node.name}：探测核心启动失败", snapshot)
+            return null
+        }
+        try {
+            val result = session.probeRoutine(activeCand.node, signal)
+            chargeProbeResult(snapshot, result, input)
+            val token = snapshot.slotCounter + 1L
+            val slotId = "cal-$token-$now"
+            val plan = SlotPlan(
+                slotId, activeKey, activeCand.node.name, SlotRole.RETEST,
+                SampleKind.ACTIVE_CALIBRATION, token, now, policy.slotIntervalMs,
+            )
+            val sample = toSample(
+                snapshot, plan, result, SampleKind.ACTIVE_CALIBRATION,
+                policy.activeCalibrationSampleBytes, activeCand, now,
+            )
+            emit(
+                "probe-samples/1", "probe_sample",
+                sampleEventFields(
+                    snapshot, slotId, activeKey, activeCand.node.name, "ACTIVE_CALIBRATION",
+                    result, sample,
+                    mapOf(
+                        "activeCalibrationReason" to triggerReason,
+                        "preCalibrationRefSpeedMbps" to snapshot.preCalibrationRefSpeedMbps,
+                    ),
+                ),
+            )
+            val validSuccess = sample.downloadSuccess
+            // Context guards invalidate the calibration result without advancing/staining state.
+            calibrationContextGuard(input, epochAtStart, signal)?.let { return it }
+            if (!validSuccess) {
+                snapshot.activeCalibrationBackoffUntilMs = now + policy.activeCalibrationRetryBackoffMs
+                lastCalibrationAction = "failed"
+                emit(
+                    "scheduler-events/1", "active_calibration_failed",
+                    mapOf(
+                        "reason" to "invalid_sample",
+                        "triggerReason" to triggerReason,
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                        "nodeName" to activeCand.node.name,
+                        "backoffUntilMs" to snapshot.activeCalibrationBackoffUntilMs,
+                    ),
+                )
+                publishTaskCompleted("当前节点校准失败 ${activeCand.node.name}（invalid_sample）", snapshot)
+                return null
+            }
+            val measuredSpeed = sample.speedMbps
+            val oldRef = snapshot.preCalibrationRefSpeedMbps
+            engine.updateActiveRef(snapshot, measuredSpeed, now, ActiveRefSource.CALIBRATION)
+            snapshot.activeCalibrationBackoffUntilMs = 0L
+            if (triggerReason == "severe_degradation" && oldRef != null && oldRef > 0.0 &&
+                measuredSpeed >= oldRef * 0.80
+            ) {
+                snapshot.activeSevereTriggerSuppressedUntilMs = now + policy.activeSevereTriggerSuppressMs
+                lastCalibrationAction = "suppressed"
+                emit(
+                    "scheduler-events/1", "active_calibration_suppressed",
+                    mapOf(
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                        "nodeName" to activeCand.node.name,
+                        "preCalibrationRefSpeedMbps" to oldRef,
+                        "measuredSpeedMbps" to measuredSpeed,
+                        "suppressedUntilMs" to snapshot.activeSevereTriggerSuppressedUntilMs,
+                    ),
+                )
+            } else {
+                lastCalibrationAction = "calibrated"
+            }
+            emit(
+                "scheduler-events/1", "active_calibration_completed",
+                mapOf(
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                    "nodeName" to activeCand.node.name,
+                    "triggerReason" to triggerReason,
+                    "preCalibrationRefSpeedMbps" to oldRef,
+                    "measuredSpeedMbps" to measuredSpeed,
+                    "activeRefMeasuredAtMs" to now,
+                    "activeRefSource" to snapshot.activeRefSource.name,
+                ),
+            )
+            val speedText = String.format(java.util.Locale.US, "%.1f", measuredSpeed)
+            publishTaskCompleted("当前节点校准完成 ${activeCand.node.name}：$speedText Mbps", snapshot)
+            return null
+        } catch (t: Throwable) {
+            calibrationContextGuard(input, epochAtStart, signal)?.let { return it }
+            snapshot.activeCalibrationBackoffUntilMs = now + policy.activeCalibrationRetryBackoffMs
+            lastCalibrationAction = "failed"
+            emit(
+                "scheduler-events/1", "active_calibration_failed",
+                mapOf(
+                    "reason" to errorDetail(t),
+                    "triggerReason" to triggerReason,
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(activeKey),
+                    "nodeName" to activeCand.node.name,
+                    "backoffUntilMs" to snapshot.activeCalibrationBackoffUntilMs,
+                ),
+            )
+            publishTaskCompleted("当前节点校准失败 ${activeCand.node.name}：${t.javaClass.simpleName}", snapshot)
+            return null
+        } finally {
+            runCatching { session.close() }
+            emitProbeCore("probe_core_closed", "active_calibration", 1, coreStartedMs)
+            if (activeSignal === signal) activeSignal = null
+        }
     }
 
     private fun runActiveCalibrationIfDue(input: SchedulerTickInput, sub: com.vapk.core.model.SubscriptionConfig): SchedulerTickResult? {
@@ -3642,7 +3951,7 @@ public class SchedulerCoordinator(
             "activeRefMeasuredAtMs" to snapshot.activeRefMeasuredAtMs,
             "activeRefSource" to snapshot.activeRefSource.name,
             "activeRefStale" to (activeStatus != ActiveRefStatus.FRESH),
-            "activeCalibrationAction" to "none",
+            "activeCalibrationAction" to lastCalibrationAction,
         )
     }
 
@@ -3972,6 +4281,8 @@ public class SchedulerCoordinator(
             c.retestReason = ""
             c.lastDecisionCode = ""
             c.lastConfirmDecisionAtMs = 0L
+            c.lastConfirmTriggerCode = ""
+            c.lastConfirmTriggerAtMs = 0L
             c.recheckPriority = false
             c.lastDecisionKind = null
             c.lastDecisionAtMs = 0L

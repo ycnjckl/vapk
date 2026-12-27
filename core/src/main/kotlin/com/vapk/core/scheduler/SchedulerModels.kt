@@ -236,6 +236,8 @@ data class NodeCandidateState(
     var retestReason: String = "",
     var lastDecisionCode: String = "",
     var lastConfirmDecisionAtMs: Long = 0L,
+    var lastConfirmTriggerCode: String = "",
+    var lastConfirmTriggerAtMs: Long = 0L,
     var recheckPriority: Boolean = false,
     /** Transient diagnostics: latest relative pool replacement decision for this candidate. */
     var lastPoolReplaceDecision: String = "",

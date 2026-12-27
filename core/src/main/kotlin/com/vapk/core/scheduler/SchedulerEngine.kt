@@ -1130,6 +1130,8 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             )
             candidate.lastDecisionCode = trigger.decisionCode.name
             candidate.lastConfirmDecisionAtMs = nowMs
+            candidate.lastConfirmTriggerCode = trigger.decisionCode.name
+            candidate.lastConfirmTriggerAtMs = nowMs
             return trigger
         }
         val baseline = environmentBaselineMbps(snapshot, nowMs)

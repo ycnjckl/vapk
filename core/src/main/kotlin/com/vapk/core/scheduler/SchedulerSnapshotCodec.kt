@@ -141,6 +141,8 @@ object SchedulerSnapshotCodec {
         "retestReason" to c.retestReason,
         "lastDecisionCode" to c.lastDecisionCode,
         "lastConfirmDecisionAtMs" to c.lastConfirmDecisionAtMs,
+        "lastConfirmTriggerCode" to c.lastConfirmTriggerCode,
+        "lastConfirmTriggerAtMs" to c.lastConfirmTriggerAtMs,
         "recheckPriority" to c.recheckPriority,
     )
 
@@ -427,6 +429,8 @@ object SchedulerSnapshotCodec {
             retestReason = m["retestReason"]?.toString().orEmpty(),
             lastDecisionCode = m["lastDecisionCode"]?.toString().orEmpty(),
             lastConfirmDecisionAtMs = asLong(m["lastConfirmDecisionAtMs"]) ?: 0L,
+            lastConfirmTriggerCode = m["lastConfirmTriggerCode"]?.toString().orEmpty(),
+            lastConfirmTriggerAtMs = asLong(m["lastConfirmTriggerAtMs"]) ?: 0L,
             recheckPriority = m["recheckPriority"] == true,
         )
         (m["validSamples"] as? List<*>)?.forEach { e ->

@@ -27,6 +27,10 @@ interface SchedulerStateStore {
     fun isSubscriptionTombstoned(subscriptionId: String): Boolean = false
     fun tombstoneSubscription(subscriptionId: String) {}
     fun clearSubscriptionTombstone(subscriptionId: String) {}
+
+    /** In-memory/test stores return 0; file store persists source generations across processes. */
+    fun subscriptionEpoch(subscriptionId: String): Long = 0L
+    fun bumpSubscriptionEpoch(subscriptionId: String): Long = 0L
 }
 
 /**
@@ -109,8 +113,47 @@ class FileSchedulerStateStore(
         return File(profileDir.parentFile ?: profileDir, "tombstones")
     }
 
+    override fun subscriptionEpoch(subscriptionId: String): Long {
+        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+        val file = File(dir, "epoch_${rawStableKey(subscriptionId)}")
+        return runCatching { file.readText().trim().toLong() }.getOrDefault(0L)
+    }
+
+    override fun bumpSubscriptionEpoch(subscriptionId: String): Long = synchronized(EPOCH_LOCK) {
+        val dir = tombstoneDir?.invoke() ?: defaultTombstoneDir(subscriptionId)
+        runCatching {
+            dir.mkdirs()
+            val file = File(dir, "epoch_${rawStableKey(subscriptionId)}")
+            val next = (runCatching { file.readText().trim().toLong() }.getOrDefault(0L)) + 1L
+            val tmp = File(dir, file.name + ".tmp")
+            tmp.writeText(next.toString())
+            try {
+                java.nio.file.Files.move(
+                    tmp.toPath(), file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+            next
+        }.getOrDefault(subscriptionEpoch(subscriptionId))
+    }
+
     private fun tombstoneName(subscriptionId: String): String =
-        "deleted_${DiagnosticsPrivacy.stableShortHash(subscriptionId)}.tombstone"
+        "deleted_${rawStableKey(subscriptionId)}.tombstone"
+
+    /** Fixed storage key independent of optional diagnostics HMAC salt. */
+    private fun rawStableKey(subscriptionId: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(subscriptionId.toByteArray(Charsets.UTF_8))
+        return digest.take(8).joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
+    }
+
+    companion object {
+        private val EPOCH_LOCK = Any()
+    }
 
     private fun snapshotFile(subscriptionId: String, profileId: String): File =
         File(profilesDir(subscriptionId), "scheduler_$profileId.json")
@@ -539,6 +582,7 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "当前网络下已暂停节点测速")
         }
         val prefs = preferencesProvider()
+        val bootstrapEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
         applyConfigFingerprint(snapshot, prefs, input.nowWallMs)
         emit(
             "scheduler-events/1", "bootstrap_started",
@@ -555,6 +599,9 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "拉取订阅失败：${t.message ?: t.javaClass.simpleName}")
         }
         if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != bootstrapEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+        }
         val catalog = store.loadNodeCatalog(input.subscriptionId)
         val merged = NodeCatalog.merge(catalog, fetched.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)
@@ -811,6 +858,7 @@ public class SchedulerCoordinator(
             stateStore.deleteSchedulerSnapshot(input.subscriptionId, input.profileId)
             return SchedulerTickResult("subscription_deleted")
         }
+        val tickEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
         val snapshot = stateStore.loadSchedulerSnapshot(input.subscriptionId, input.profileId)
             ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
         if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
@@ -933,6 +981,9 @@ public class SchedulerCoordinator(
             val fetchResult = fetchAndScreen(snapshot, sub, prefs, input)
             action = fetchResult.action
             message = fetchResult.message
+            if (stateStore.subscriptionEpoch(input.subscriptionId) != tickEpoch) {
+                return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+            }
             if (!profileMatches(input.profileId)) {
                 stateStore.saveSchedulerSnapshot(snapshot)
                 return SchedulerTickResult("profile_mismatch", message = "网络已切换，更新已取消")
@@ -968,6 +1019,9 @@ public class SchedulerCoordinator(
         }
         if (!stateAlive(input.subscriptionId)) {
             return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        }
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != tickEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
         }
         stateStore.saveSchedulerSnapshot(snapshot)
         return SchedulerTickResult(action, switched, message)
@@ -1031,6 +1085,19 @@ public class SchedulerCoordinator(
 
     private fun stateAlive(subscriptionId: String): Boolean =
         store.loadSubscription(subscriptionId) != null && !stateStore.isSubscriptionTombstoned(subscriptionId)
+
+    private fun staleEpochResult(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String): SchedulerTickResult {
+        snapshot.inFlight = null
+        emit(
+            "scheduler-events/1", "discarded_stale",
+            mapOf(
+                "reason" to "subscription_changed",
+                "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(subscriptionId),
+                "profileId" to profileId,
+            ),
+        )
+        return SchedulerTickResult("subscription_changed", message = "订阅内容已变更，旧结果已丢弃")
+    }
 
     private fun deletedResult(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String): SchedulerTickResult {
         stateStore.deleteSchedulerSnapshot(subscriptionId, profileId)
@@ -1102,6 +1169,7 @@ public class SchedulerCoordinator(
         prefs: RefreshPreferences,
         input: SchedulerTickInput,
     ): SchedulerTickResult {
+        val fetchEpoch = stateStore.subscriptionEpoch(input.subscriptionId)
         snapshot.lastFetchStartedAtMs = input.nowWallMs
         snapshot.fetchGeneration += 1L
         val fetchGeneration = snapshot.fetchGeneration
@@ -1142,6 +1210,9 @@ public class SchedulerCoordinator(
         snapshot.fetchFailureCount = 0
         snapshot.fetchBackoffUntilMs = 0L
         if (!stateAlive(input.subscriptionId)) return deletedResult(snapshot, input.subscriptionId, input.profileId)
+        if (stateStore.subscriptionEpoch(input.subscriptionId) != fetchEpoch) {
+            return staleEpochResult(snapshot, input.subscriptionId, input.profileId)
+        }
         val catalog = store.loadNodeCatalog(input.subscriptionId)
         val merged = NodeCatalog.merge(catalog, result.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)

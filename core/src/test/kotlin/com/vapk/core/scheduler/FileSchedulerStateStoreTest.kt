@@ -1,5 +1,6 @@
 package com.vapk.core.scheduler
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -23,6 +24,18 @@ class FileSchedulerStateStoreTest {
             store.saveSchedulerSnapshot(snap)
             assertFalse("late save must not recreate the deleted profile dir", profileDir.exists())
             assertNull(store.loadSchedulerSnapshot("s1", "p"))
+
+            // Tombstone key must not depend on the optional diagnostics HMAC salt.
+            DiagnosticsPrivacy.configureInstallSalt("salt-a")
+            assertTrue(store.isSubscriptionTombstoned("s1"))
+            DiagnosticsPrivacy.configureInstallSalt(null)
+            assertTrue(store.isSubscriptionTombstoned("s1"))
+            assertEquals(0L, store.subscriptionEpoch("s1"))
+            assertEquals(1L, store.bumpSubscriptionEpoch("s1"))
+            assertEquals(2L, store.bumpSubscriptionEpoch("s1"))
+            assertEquals(3L, store.bumpSubscriptionEpoch("s1"))
+            // A fresh store instance reads the persisted epoch.
+            assertEquals(3L, FileSchedulerStateStore({ profileDir }).subscriptionEpoch("s1"))
 
             store.clearSubscriptionTombstone("s1")
             store.saveSchedulerSnapshot(snap)

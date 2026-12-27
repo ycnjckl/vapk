@@ -218,6 +218,7 @@ object AppRepository {
     /** URL/credential changed: drop all derived pools/scores/catalog/scheduler snapshots for this sub. */
     @Synchronized
     fun resetSubscriptionSources(id: String) {
+        schedulerStateStore().bumpSubscriptionEpoch(id)
         runCatching { profileDir(id).deleteRecursively() }
         poolFile(id).delete()
         val editor = prefs.edit()
@@ -342,6 +343,7 @@ object AppRepository {
 
     @Synchronized
     fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         val id = normalizedProfileId(profileId)
         val text = encodePool(pool).put("version", 1).toString()
         writeTextAtomic(profilePoolFile(subscriptionId, id), text)
@@ -474,6 +476,7 @@ object AppRepository {
 
     @Synchronized
     fun saveNodeCatalog(subscriptionId: String, snapshot: NodeCatalogSnapshot) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         val text = encodePool(snapshot.toCandidatePool()).put("version", 1).toString()
         writeTextAtomic(catalogFile(subscriptionId), text)
     }

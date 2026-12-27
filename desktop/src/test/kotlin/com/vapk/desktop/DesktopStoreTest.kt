@@ -361,7 +361,10 @@ class DesktopStoreTest {
         DesktopStore.deleteSubscription(sub)
         assertTrue(stateStore.isSubscriptionTombstoned(sub))
         stateStore.saveSchedulerSnapshot(snap)
-        assertFalse("late snapshot save must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
+        DesktopStore.saveProfilePool(sub, pidA, CandidatePool(nodes = listOf(nodeA)))
+        DesktopStore.saveProfileScores(sub, pidA, listOf(score(nodeA)))
+        DesktopStore.saveNodeCatalog(sub, NodeCatalogSnapshot(nodes = listOf(nodeA)))
+        assertFalse("late writes must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
     }
 
     @Test

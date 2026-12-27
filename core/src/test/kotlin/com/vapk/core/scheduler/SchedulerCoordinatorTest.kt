@@ -139,6 +139,7 @@ class SchedulerCoordinatorTest {
     private class MemoryStateStore : SchedulerStateStore {
         val snapshots = HashMap<Pair<String, String>, SchedulerSnapshot>()
         val tombstoned = HashSet<String>()
+        val epochs = HashMap<String, Long>()
 
         override fun loadSchedulerSnapshot(subscriptionId: String, profileId: String): SchedulerSnapshot? {
             if (subscriptionId in tombstoned) return null
@@ -157,6 +158,12 @@ class SchedulerCoordinatorTest {
         override fun isSubscriptionTombstoned(subscriptionId: String): Boolean = subscriptionId in tombstoned
         override fun tombstoneSubscription(subscriptionId: String) { tombstoned.add(subscriptionId) }
         override fun clearSubscriptionTombstone(subscriptionId: String) { tombstoned.remove(subscriptionId) }
+        override fun subscriptionEpoch(subscriptionId: String): Long = epochs[subscriptionId] ?: 0L
+        override fun bumpSubscriptionEpoch(subscriptionId: String): Long {
+            val next = (epochs[subscriptionId] ?: 0L) + 1L
+            epochs[subscriptionId] = next
+            return next
+        }
     }
 
     private class FakeRuntime : RefreshRuntime {
@@ -204,6 +211,7 @@ class SchedulerCoordinatorTest {
         allowActiveCalibrationProvider: () -> Boolean = { false },
         diagnosticsEnabledProvider: () -> Boolean = { true },
         deepDiagnosticsAllowedProvider: (() -> Boolean)? = null,
+        onFetch: () -> Unit = {},
     ): SchedulerCoordinator = SchedulerCoordinator(
         store = store,
         stateStore = stateStore,
@@ -222,7 +230,10 @@ class SchedulerCoordinatorTest {
         preferencesProvider = prefsProvider,
         subscriptionServiceFactory = {
             SubscriptionRefreshService(object : SubscriptionFetcher {
-                override fun fetch(url: String, headers: Map<String, String>): String = yaml
+                override fun fetch(url: String, headers: Map<String, String>): String {
+                    onFetch()
+                    return yaml
+                }
             })
         },
         diagnostics = diagnostics,
@@ -365,6 +376,24 @@ class SchedulerCoordinatorTest {
         assertTrue(res.discarded)
         assertEquals(before, snapshot.candidates[nodeB.uniqueKey()]!!.failStreak)
         assertTrue(nodeB.uniqueKey() in snapshot.screenedPending)
+    }
+
+    @Test
+    fun subscriptionSourceChangeMidFetchDiscardsStaleFetchResult() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            onFetch = { stateStore.bumpSubscriptionEpoch("s1") },
+        )
+
+        val result = coord.manualRefresh(input(1_000L, connected = false, manual = true), hasUsablePool = false)
+
+        assertEquals("subscription_changed", result.action)
+        assertTrue(store.pools.isEmpty())
+        assertTrue(stateStore.snapshots.isEmpty())
+        assertEquals(1L, stateStore.subscriptionEpoch("s1"))
     }
 
     @Test

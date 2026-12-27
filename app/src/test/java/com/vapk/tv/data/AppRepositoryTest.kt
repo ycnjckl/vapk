@@ -364,7 +364,10 @@ class AppRepositoryTest {
         AppRepository.deleteSubscription(sub)
         assertTrue(stateStore.isSubscriptionTombstoned(sub))
         stateStore.saveSchedulerSnapshot(snap)
-        assertFalse("late snapshot save must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
+        AppRepository.saveProfilePool(sub, pidA, CandidatePool(nodes = listOf(nodeA)))
+        AppRepository.saveProfileScores(sub, pidA, listOf(score(nodeA)))
+        AppRepository.saveNodeCatalog(sub, NodeCatalogSnapshot(nodes = listOf(nodeA)))
+        assertFalse("late writes must not recreate deleted subscription dir", File(dir, "profiles/$sub").exists())
     }
 
     @Test

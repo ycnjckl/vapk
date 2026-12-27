@@ -284,6 +284,7 @@ object DesktopStore {
     /** URL/credential changed: drop all derived pools/scores/catalog/scheduler snapshots for this sub. */
     @Synchronized
     fun resetSubscriptionSources(id: String) {
+        schedulerStateStore().bumpSubscriptionEpoch(id)
         runCatching { profileDir(id).deleteRecursively() }
         File(dataDir, "pool_$id.bin").delete()
         File(dataDir, "scores_$id.bin").delete()
@@ -641,6 +642,7 @@ object DesktopStore {
 
     @Synchronized
     fun saveProfilePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         val id = normalizedProfileId(profileId)
         writePoolFile(profilePoolFile(subscriptionId, id), pool)
         // Protect both the just-written profile and the actual current profile (if resolvable),
@@ -655,6 +657,7 @@ object DesktopStore {
 
     @Synchronized
     fun saveProfileScores(subscriptionId: String, profileId: String, scores: List<NodeScoreRecord>) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         writeScoresFile(profileScoresFile(subscriptionId, normalizedProfileId(profileId)), scores, withHeader = true)
     }
 
@@ -746,6 +749,7 @@ object DesktopStore {
 
     @Synchronized
     fun saveNodeCatalog(subscriptionId: String, snapshot: NodeCatalogSnapshot) {
+        if (schedulerStateStore().isSubscriptionTombstoned(subscriptionId)) return
         writePoolFile(catalogFile(subscriptionId), snapshot.toCandidatePool())
     }
 

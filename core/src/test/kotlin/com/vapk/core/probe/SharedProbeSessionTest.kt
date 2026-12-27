@@ -32,6 +32,29 @@ class SharedProbeSessionTest {
     )
 
     @Test
+    fun bootstrapProbeUsesExplicitTimeoutAndDoesNotRetry() {
+        val speedTimeouts = ArrayList<Int>()
+        var speedCalls = 0
+        val session = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39007),
+            preferences = prefs,
+            request = { _, _, readBody, _, timeoutMs, _ ->
+                if (!readBody) {
+                    HttpProbeResult(status = 204, bytesRead = 0, totalMs = 500, responseDurationMs = 100)
+                } else {
+                    speedCalls++
+                    speedTimeouts.add(timeoutMs)
+                    throw IOException("synthetic reset")
+                }
+            },
+        )
+        val result = session.probeRoutineBootstrap(node, null, 4_321L)
+        assertEquals(1, speedCalls)
+        assertEquals(listOf(4_321), speedTimeouts)
+        assertFalse(result.complete)
+    }
+
+    @Test
     fun quickProbeUsesSharedRequestResponseDurationAndActualBytes() {
         val diagnostics = ArrayList<ProbeDiagnostic>()
         val session = SharedProbeSession(

@@ -227,21 +227,37 @@ class SchedulerCoordinatorTest {
         deepDiagnosticsAllowedProvider: (() -> Boolean)? = null,
         onFetch: () -> Unit = {},
         subscriptionYaml: String = yaml,
+        policy: SchedulerPolicy = SchedulerPolicy(),
+        probeLatencyForScreen: (ProxyNode, Long) -> Long = { _, _ -> 60L },
+        probeRoutineBootstrap: (ProxyNode, Long) -> ProbeResult = { node, _ -> probeRoutine(node) },
+        onProbePreferences: (RefreshPreferences) -> Unit = {},
     ): SchedulerCoordinator = SchedulerCoordinator(
         store = store,
         stateStore = stateStore,
         runtime = runtime,
-        probeFactory = ProbeSessionFactory { _, _ ->
+        probeFactory = ProbeSessionFactory { _, probePrefs ->
+            onProbePreferences(probePrefs)
             object : ProbeSession {
                 override fun probeQuick(node: ProxyNode): ProbeResult = probeRoutine(node)
                 override fun probeSustained(node: ProxyNode): ProbeResult = probeConfirm(node)
                 override fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
                     probeRoutine(node)
+                override fun probeRoutineBootstrap(
+                    node: ProxyNode,
+                    signal: com.vapk.core.probe.CancellationSignal?,
+                    timeoutMs: Long,
+                ): ProbeResult = probeRoutineBootstrap(node, timeoutMs)
                 override fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
                     probeConfirm(node)
                 override fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): Long = 60L
+                override fun probeLatencyForScreen(
+                    node: ProxyNode,
+                    signal: com.vapk.core.probe.CancellationSignal?,
+                    timeoutMs: Long,
+                ): Long = probeLatencyForScreen(node, timeoutMs)
             }
         },
+        policy = policy,
         preferencesProvider = prefsProvider,
         subscriptionServiceFactory = {
             SubscriptionRefreshService(object : SubscriptionFetcher {
@@ -272,6 +288,57 @@ class SchedulerCoordinatorTest {
         manualRefresh = manual,
         currentHealthy = true,
     )
+
+    @Test
+    fun screeningUsesConfiguredTimeoutAndCollectsCompletedCandidatesWithinDeadline() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val seenTimeouts = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val bootstrapTimeouts = java.util.Collections.synchronizedList(ArrayList<Long>())
+        var capturedPrefs: RefreshPreferences? = null
+        val policy = SchedulerPolicy(
+            screenTimeoutMs = 123L,
+            screenWallDeadlineMs = 250L,
+            screenConcurrency = 2,
+            routineSampleBytes = 333_000L,
+            confirmSampleBytes = 777_000L,
+            deepSampleBytes = 222_000L,
+            bootstrapSampleTimeoutMs = 444L,
+        )
+        val coord = coordinator(
+            store = store,
+            stateStore = stateStore,
+            runtime = runtime,
+            policy = policy,
+            onProbePreferences = { capturedPrefs = it },
+            probeLatencyForScreen = { node, timeoutMs ->
+                seenTimeouts.add(timeoutMs)
+                if (node.name == "A") Thread.sleep(600L) else Thread.sleep(20L)
+                if (node.name == "A") -1L else 80L
+            },
+            probeRoutineBootstrap = { node, timeoutMs ->
+                bootstrapTimeouts.add(timeoutMs)
+                probeResult(node)
+            },
+        )
+        coord.manualRefresh(input(now, connected = false, manual = true), hasUsablePool = false)
+        assertEquals(2, seenTimeouts.size)
+        assertTrue(seenTimeouts.all { it == 123L })
+        assertTrue(bootstrapTimeouts.isNotEmpty() && bootstrapTimeouts.all { it == 444L })
+        assertNotNull(capturedPrefs)
+        assertEquals(333_000L, capturedPrefs!!.routineSampleBytes)
+        assertEquals(777_000L, capturedPrefs!!.confirmSampleBytes)
+        assertEquals(222_000L, capturedPrefs!!.deepSampleBytes)
+        val snapshot = stateStore.snapshots["s1" to "p"]
+        assertNotNull(snapshot)
+        val screened = snapshot!!.candidates.values.filter {
+            it.lastScreenedAtMs > 0L && it.screenedLatencyMs != null
+        }
+        assertEquals(listOf("B"), screened.map { it.node.name })
+        assertEquals(80L, screened.single().screenedLatencyMs)
+    }
 
     @Test
     fun manualRefreshBootstrapWithRecentLegacyScoresStillScreensCandidates() {

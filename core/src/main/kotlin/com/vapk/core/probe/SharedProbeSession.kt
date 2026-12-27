@@ -55,17 +55,30 @@ class SharedProbeSession(
     override fun probeRoutine(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
         node = node,
         speedUrl = preferences.speedTestUrl,
-        downloadBytes = AppDefaults.ROUTINE_SAMPLE_BYTES,
-        timeoutMs = AppDefaults.ROUTINE_TIMEOUT_MS.toInt(),
-        retryTimeoutMs = AppDefaults.ROUTINE_RETRY_TIMEOUT_MS.toInt(),
+        downloadBytes = preferences.routineSampleBytes,
+        timeoutMs = clampTimeoutMs(preferences.routineTimeoutMs),
+        retryTimeoutMs = clampTimeoutMs(preferences.routineRetryTimeoutMs),
+        signal = signal,
+    )
+
+    override fun probeRoutineBootstrap(
+        node: ProxyNode,
+        signal: CancellationSignal?,
+        timeoutMs: Long,
+    ): ProbeResult = probeWith(
+        node = node,
+        speedUrl = preferences.speedTestUrl,
+        downloadBytes = preferences.routineSampleBytes,
+        timeoutMs = clampTimeoutMs(timeoutMs),
+        retryTimeoutMs = null,
         signal = signal,
     )
 
     override fun probeConfirm(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
         node = node,
         speedUrl = preferences.speedTestUrl,
-        downloadBytes = AppDefaults.CONFIRM_SAMPLE_BYTES,
-        timeoutMs = AppDefaults.CONFIRM_TIMEOUT_MS.toInt(),
+        downloadBytes = preferences.confirmSampleBytes,
+        timeoutMs = clampTimeoutMs(preferences.confirmTimeoutMs),
         retryTimeoutMs = null,
         signal = signal,
     )
@@ -73,15 +86,27 @@ class SharedProbeSession(
     override fun probeDeep(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
         node = node,
         speedUrl = preferences.speedTestUrl,
-        downloadBytes = AppDefaults.DEEP_SAMPLE_BYTES,
-        timeoutMs = AppDefaults.DEEP_SAMPLE_TIMEOUT_MS.toInt(),
+        downloadBytes = preferences.deepSampleBytes,
+        timeoutMs = clampTimeoutMs(preferences.deepSampleTimeoutMs),
         retryTimeoutMs = null,
         signal = signal,
     )
 
+    private fun clampTimeoutMs(value: Long): Int =
+        value.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+
     override fun probeLatency(node: ProxyNode, signal: CancellationSignal?): Long {
         val port = portsByKey[node.uniqueKey()] ?: return -1L
-        return probeLatency(port, signal)
+        return probeLatency(port, signal, preferences.latencySlotTimeoutMs)
+    }
+
+    override fun probeLatencyForScreen(
+        node: ProxyNode,
+        signal: CancellationSignal?,
+        timeoutMs: Long,
+    ): Long {
+        val port = portsByKey[node.uniqueKey()] ?: return -1L
+        return probeLatency(port, signal, timeoutMs)
     }
 
     private fun probeWith(
@@ -102,7 +127,7 @@ class SharedProbeSession(
             return ProbeResult(node, metrics, score, status = -1, errorClass = ErrorClass.OTHER, complete = false)
         }
 
-        val latencyMs = probeLatency(port, signal)
+        val latencyMs = probeLatency(port, signal, preferences.latencySlotTimeoutMs)
         var status = -1
         var bytesRead = 0L
         var totalMs = 0L
@@ -222,14 +247,14 @@ class SharedProbeSession(
      * Excludes the temporary SOCKS/WS/TLS handshake, matching how users perceive node latency
      * and keeping Android/Windows comparable across different handshake speeds.
      */
-    private fun probeLatency(port: Int, signal: CancellationSignal?): Long {
+    private fun probeLatency(port: Int, signal: CancellationSignal?, timeoutMs: Long): Long {
         return try {
             val res = request(
                 port,
                 preferences.latencyTestUrl,
                 false,
                 0L,
-                AppDefaults.LATENCY_SLOT_TIMEOUT_MS.toInt(),
+                clampTimeoutMs(timeoutMs),
                 signal,
             )
             if (res.status in 200..399) res.responseDurationMs.coerceAtLeast(1L) else -1L

@@ -34,6 +34,16 @@ data class RefreshPreferences(
     val speedTestBytes: Int = AppDefaults.SPEED_TEST_BYTES,
     val latencyTestUrl: String = AppDefaults.LATENCY_TEST_URL,
     val speedTestUrl: String = AppDefaults.SPEED_TEST_URL,
+    // Scheduler probe parameters are filled from SchedulerPolicy by the coordinator so custom
+    // policies/tests are not silently overridden by hardcoded AppDefaults constants.
+    val latencySlotTimeoutMs: Long = AppDefaults.LATENCY_SLOT_TIMEOUT_MS,
+    val routineSampleBytes: Long = AppDefaults.ROUTINE_SAMPLE_BYTES,
+    val routineTimeoutMs: Long = AppDefaults.ROUTINE_TIMEOUT_MS,
+    val routineRetryTimeoutMs: Long = AppDefaults.ROUTINE_RETRY_TIMEOUT_MS,
+    val confirmSampleBytes: Long = AppDefaults.CONFIRM_SAMPLE_BYTES,
+    val confirmTimeoutMs: Long = AppDefaults.CONFIRM_TIMEOUT_MS,
+    val deepSampleBytes: Long = AppDefaults.DEEP_SAMPLE_BYTES,
+    val deepSampleTimeoutMs: Long = AppDefaults.DEEP_SAMPLE_TIMEOUT_MS,
 )
 
 /** Another profile's pool/scores (or legacy/catalog) used to seed a brand-new network profile. */
@@ -137,10 +147,22 @@ interface ProbeSession : Closeable {
     fun probeQuick(node: ProxyNode): ProbeResult
     fun probeSustained(node: ProxyNode): ProbeResult
     fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeQuick(node)
+    /** Bootstrap sample: one 256KB attempt with the configured bootstrap timeout, no retry. */
+    fun probeRoutineBootstrap(
+        node: ProxyNode,
+        signal: com.vapk.core.probe.CancellationSignal? = null,
+        timeoutMs: Long,
+    ): ProbeResult = probeRoutine(node, signal)
     fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeSustained(node)
     /** DEEP diagnostic sample: fixed 256KB, 10s single attempt without retry. */
     fun probeDeep(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): ProbeResult = probeRoutine(node, signal)
     fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal? = null): Long = -1L
+    /** Latency screen probe with an explicit per-request timeout (defaults to [probeLatency]). */
+    fun probeLatencyForScreen(
+        node: ProxyNode,
+        signal: com.vapk.core.probe.CancellationSignal? = null,
+        timeoutMs: Long,
+    ): Long = probeLatency(node, signal)
     override fun close() {}
 }
 

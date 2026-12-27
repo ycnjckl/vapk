@@ -475,7 +475,7 @@ public class SchedulerCoordinator(
         val signal = CancellationSignal()
         activeSignal = signal
         val session = try {
-            probeFactory.open(listOf(node), prefs)
+            probeFactory.open(listOf(node), probePreferences(prefs))
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "deep", "error" to t.javaClass.simpleName))
@@ -752,7 +752,7 @@ public class SchedulerCoordinator(
             val coreStartedMs = System.nanoTime() / 1_000_000L
             emitProbeCore("probe_core_started", "full_refresh", waveNodes.size, coreStartedMs)
             val session = try {
-                probeFactory.open(waveNodes, prefs)
+                probeFactory.open(waveNodes, probePreferences(prefs))
             } catch (t: Throwable) {
                 if (activeSignal === signal) activeSignal = null
                 emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "full_refresh", "error" to t.javaClass.simpleName))
@@ -1225,9 +1225,11 @@ public class SchedulerCoordinator(
             return SchedulerTickResult("failed", message = "今日测试预算不足，已保留缓存节点")
         }
         publishTaskRunning("正在延迟筛选 ${candidates.size} 个节点（首次连接）...", snapshot)
-        val (latencies, screeningStarted) = runScreeningPhase(candidates, prefs)
+        val screening = runScreeningPhase(candidates, prefs, phase = "bootstrap_screen")
+        val latencies = screening.latencies
+        val screeningStarted = screening.started
         if (screeningStarted) {
-            for (node in candidates) {
+            repeat(screening.probeStartedCount) {
                 engine.chargeBudget(
                     snapshot, 0L, wasRequestSent = true,
                     nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
@@ -1300,7 +1302,7 @@ public class SchedulerCoordinator(
         val bootstrapCoreMs = System.nanoTime() / 1_000_000L
         emitProbeCore("probe_core_started", "bootstrap", probeNodes.size, bootstrapCoreMs)
         val session = try {
-            probeFactory.open(probeNodes, prefs)
+            probeFactory.open(probeNodes, probePreferences(prefs))
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "bootstrap", "error" to t.javaClass.simpleName))
@@ -1317,7 +1319,9 @@ public class SchedulerCoordinator(
                 val completion = ExecutorCompletionService<Pair<String, ProbeResult?>>(pool)
                 val futures = probeNodes.map { node ->
                     completion.submit(Callable {
-                        val res = runCatching { session.probeRoutine(node, signal) }.getOrNull()
+                        val res = runCatching {
+                            session.probeRoutineBootstrap(node, signal, policy.bootstrapSampleTimeoutMs)
+                        }.getOrNull()
                         node.uniqueKey() to res
                     })
                 }
@@ -1441,46 +1445,99 @@ public class SchedulerCoordinator(
         )
     }
 
+    private data class ScreeningProbeOutcome(
+        val latencies: Map<String, Long?>,
+        val started: Boolean,
+        val errorClass: String? = null,
+        val probeStartedCount: Int = 0,
+    )
+
+    private fun probePreferences(prefs: RefreshPreferences): RefreshPreferences = prefs.copy(
+        latencySlotTimeoutMs = policy.latencySlotTimeoutMs,
+        routineSampleBytes = policy.routineSampleBytes,
+        routineTimeoutMs = policy.routineTimeoutMs,
+        routineRetryTimeoutMs = policy.routineRetryTimeoutMs,
+        confirmSampleBytes = policy.confirmSampleBytes,
+        confirmTimeoutMs = policy.confirmTimeoutMs,
+        deepSampleBytes = policy.deepSampleBytes,
+        deepSampleTimeoutMs = policy.deepSampleTimeoutMs,
+    )
+
     private fun runScreeningPhase(
         candidates: List<com.vapk.core.model.ProxyNode>,
         prefs: RefreshPreferences,
-    ): Pair<Map<String, Long?>, Boolean> {
+        phase: String = "bootstrap_screen",
+    ): ScreeningProbeOutcome {
         val latencies = LinkedHashMap<String, Long?>()
         val signal = CancellationSignal()
         activeSignal = signal
+        val coreStartedMs = System.nanoTime() / 1_000_000L
+        emitProbeCore("probe_core_started", phase, candidates.size, coreStartedMs)
+        val startedProbes = java.util.concurrent.atomic.AtomicInteger(0)
         val session = try {
-            probeFactory.open(candidates, prefs)
+            probeFactory.open(candidates, probePreferences(prefs))
         } catch (t: Throwable) {
             if (activeSignal === signal) activeSignal = null
-            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
-            return latencies to false
+            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to phase, "error" to t.javaClass.simpleName))
+            emitProbeCore("probe_core_closed", phase, candidates.size, coreStartedMs, t.javaClass.simpleName)
+            return ScreeningProbeOutcome(latencies, started = false, errorClass = t.javaClass.simpleName)
         }
         try {
-            val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
+            val concurrency = minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))
+            val pool = Executors.newFixedThreadPool(concurrency) { r ->
                 Thread(r, "vapk-screen").apply { isDaemon = true }
             }
             try {
+                val completion = ExecutorCompletionService<Pair<String, Long?>>(pool)
+                // Collect in completion order (never in submission order) so one slow head node
+                // cannot block already-finished candidates from being recorded before the deadline.
                 val futures = candidates.map { node ->
-                    pool.submit(Callable {
-                        val ms = runCatching { session.probeLatency(node, signal) }.getOrNull()
+                    completion.submit(Callable {
+                        startedProbes.incrementAndGet()
+                        val ms = runCatching {
+                            session.probeLatencyForScreen(node, signal, policy.screenTimeoutMs)
+                        }.getOrNull()
                         node.uniqueKey() to ms
                     })
                 }
-                val deadline = System.nanoTime() + policy.screenWallDeadlineMs * 1_000_000L
-                for (f in futures) {
-                    val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                    val pair = runCatching { f.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                // The wall budget must cover all waves of the configured per-request timeout;
+                // otherwise a normal slow batch is cancelled mid-flight and reports timeouts even
+                // though each probe was still inside its own timeout.
+                val waves = ((candidates.size + concurrency - 1) / concurrency).coerceAtLeast(1)
+                val wallBudgetMs = maxOf(
+                    policy.screenWallDeadlineMs,
+                    policy.screenTimeoutMs.coerceAtLeast(1L) * waves,
+                )
+                val deadlineNs = System.nanoTime() + wallBudgetMs * 1_000_000L
+                var collected = 0
+                while (collected < candidates.size) {
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) break
+                    val future = runCatching { completion.poll(remainingNs, TimeUnit.NANOSECONDS) }.getOrNull() ?: break
+                    collected++
+                    val pair = runCatching { future.get() }.getOrNull() ?: continue
                     latencies[pair.first] = pair.second
+                }
+                if (collected < futures.size) {
+                    signal.cancel()
+                    futures.forEach { it.cancel(true) }
                 }
             } finally {
                 pool.shutdownNow()
             }
-        } catch (_: Throwable) {
+            return ScreeningProbeOutcome(
+                latencies = latencies,
+                started = true,
+                probeStartedCount = startedProbes.get(),
+            )
+        } catch (t: Throwable) {
+            emit("scheduler-events/1", "screen_failed", mapOf("error" to t.javaClass.simpleName))
         } finally {
             runCatching { session.close() }
+            emitProbeCore("probe_core_closed", phase, candidates.size, coreStartedMs)
             if (activeSignal === signal) activeSignal = null
         }
-        return latencies to true
+        return ScreeningProbeOutcome(latencies, started = true, probeStartedCount = startedProbes.get())
     }
 
     fun cancelCurrent(reason: String) {
@@ -1728,7 +1785,7 @@ public class SchedulerCoordinator(
         activeSignal = signal
         publishTaskRunning("正在复测当前节点 ${cand.node.name}...", snapshot)
         val session = try {
-            probeFactory.open(listOf(cand.node), prefs)
+            probeFactory.open(listOf(cand.node), probePreferences(prefs))
         } catch (_: Throwable) {
             if (activeSignal === signal) activeSignal = null
             publishTaskCompleted("当前节点复测失败 ${cand.node.name}：核心启动失败", snapshot)
@@ -1983,48 +2040,15 @@ public class SchedulerCoordinator(
             publishTaskCompleted(message, snapshot)
             return SchedulerTickResult("fetch_only", message = message)
         }
-        val latencies = LinkedHashMap<String, Long?>()
-        val signal = CancellationSignal()
-        activeSignal = signal
         publishTaskRunning("正在延迟筛选 ${candidates.size} 个节点...", snapshot)
-        val screenCoreMs = System.nanoTime() / 1_000_000L
-        emitProbeCore("probe_core_started", "screen", candidates.size, screenCoreMs)
-        val session = try {
-            probeFactory.open(candidates, prefs)
-        } catch (t: Throwable) {
-            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
-            emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs, t.javaClass.simpleName)
-            val message = "筛选核心启动失败：${t.javaClass.simpleName}"
-            publishTaskCompleted("筛选失败：${t.javaClass.simpleName}", snapshot)
+        val screening = runScreeningPhase(candidates, prefs, phase = "screen")
+        if (!screening.started) {
+            val error = screening.errorClass ?: "unknown"
+            val message = "筛选核心启动失败：$error"
+            publishTaskCompleted("筛选失败：$error", snapshot)
             return SchedulerTickResult("screen_core_failed", message = message)
         }
-        try {
-            val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
-                Thread(r, "vapk-screen").apply { isDaemon = true }
-            }
-            try {
-                val futures = candidates.map { node ->
-                    pool.submit(Callable {
-                        val ms = runCatching { session.probeLatency(node, signal) }.getOrNull()
-                        node.uniqueKey() to ms
-                    })
-                }
-                val deadline = System.nanoTime() + policy.screenWallDeadlineMs * 1_000_000L
-                for (f in futures) {
-                    val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                    val pair = runCatching { f.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull()
-                    if (pair != null) latencies[pair.first] = pair.second
-                }
-            } finally {
-                pool.shutdownNow()
-            }
-        } catch (t: Throwable) {
-            emit("scheduler-events/1", "screen_failed", mapOf("error" to t.javaClass.simpleName))
-        } finally {
-            runCatching { session.close() }
-            emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs)
-            if (activeSignal === signal) activeSignal = null
-        }
+        val latencies = screening.latencies
         val fetchedKeys = result.pool.nodes.map { it.uniqueKey() }.toSet()
         val newKeys = result.pool.nodes
             .filter { node -> catalog.nodes.none { it.uniqueKey() == node.uniqueKey() } }
@@ -2038,8 +2062,9 @@ public class SchedulerCoordinator(
             input.nowWallMs,
             prioritizeFreshKeys = prioritizeFreshKeys,
         )
-        // Every submitted 204 screen attempt is charged (including wall-deadline timeouts).
-        for (node in candidates) {
+        // Only screen tasks that actually started are charged; queued-but-cancelled tasks never
+        // sent a request and must not consume budget.
+        repeat(screening.probeStartedCount) {
             engine.chargeBudget(
                 snapshot, 0L, wasRequestSent = true,
                 nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
@@ -2265,7 +2290,7 @@ public class SchedulerCoordinator(
         val probeCoreStartedMs = System.nanoTime() / 1_000_000L
         emitProbeCore("probe_core_started", "slot", 1, probeCoreStartedMs)
         val session = try {
-            probeFactory.open(listOf(candidate.node), prefs)
+            probeFactory.open(listOf(candidate.node), probePreferences(prefs))
         } catch (t: Throwable) {
             engine.completeSlot(snapshot, input.nowWallMs, jitter)
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "slot", "error" to t.javaClass.simpleName))

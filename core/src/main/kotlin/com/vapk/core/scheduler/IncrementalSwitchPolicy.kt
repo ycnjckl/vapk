@@ -75,6 +75,7 @@ data class SchedulerPolicy(
     val diagnosticsMaxBytes: Long = AppDefaults.DIAGNOSTICS_MAX_BYTES,
     val diagnosticsSegmentBytes: Long = AppDefaults.DIAGNOSTICS_SEGMENT_BYTES,
     val diagnosticsKeepDays: Int = AppDefaults.DIAGNOSTICS_KEEP_DAYS,
+    val bootstrapSampleTimeoutMs: Long = AppDefaults.BOOTSTRAP_SAMPLE_TIMEOUT_MS,
 )
 
 data class SwitchDecision(

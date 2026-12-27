@@ -67,6 +67,12 @@ class AndroidProbeSession(
     override fun probeRoutine(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
         delegate.probeRoutine(node, signal)
 
+    override fun probeRoutineBootstrap(
+        node: ProxyNode,
+        signal: com.vapk.core.probe.CancellationSignal?,
+        timeoutMs: Long,
+    ): ProbeResult = delegate.probeRoutineBootstrap(node, signal, timeoutMs)
+
     override fun probeConfirm(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): ProbeResult =
         delegate.probeConfirm(node, signal)
 
@@ -75,6 +81,12 @@ class AndroidProbeSession(
 
     override fun probeLatency(node: ProxyNode, signal: com.vapk.core.probe.CancellationSignal?): Long =
         delegate.probeLatency(node, signal)
+
+    override fun probeLatencyForScreen(
+        node: ProxyNode,
+        signal: com.vapk.core.probe.CancellationSignal?,
+        timeoutMs: Long,
+    ): Long = delegate.probeLatencyForScreen(node, signal, timeoutMs)
 
     private fun logDiagnostic(diagnostic: ProbeDiagnostic) {
         runCatching { Log.d("VapkProbe", diagnostic.formatLine()) }

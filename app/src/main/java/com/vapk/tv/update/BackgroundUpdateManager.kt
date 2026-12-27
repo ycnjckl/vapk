@@ -222,7 +222,22 @@ object BackgroundUpdateManager {
         manualRefresh: Boolean,
     ): SchedulerTickInput {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps = runCatching { cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
+        val activeCaps = runCatching { cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
+        // While our VPN is the default network its capabilities may not mirror the underlying
+        // transport; inspect the first validated non-VPN network so metered detection stays accurate.
+        val caps = if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+            runCatching {
+                cm?.allNetworks?.firstNotNullOfOrNull { network ->
+                    val c = cm.getNetworkCapabilities(network)
+                    if (c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    ) c else null
+                }
+            }.getOrNull()
+        } else {
+            activeCaps
+        }
         val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.let { !it } ?: false
         val roaming = if (Build.VERSION.SDK_INT >= 28) {
             caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) == false

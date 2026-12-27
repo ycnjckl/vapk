@@ -129,6 +129,15 @@ class SchedulerCoordinator(
         }
         val snapshot = stateStore.loadSchedulerSnapshot(input.subscriptionId, input.profileId)
             ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, input.nowWallMs)
+        if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
+            hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
+        }
+        runtime.activeNodeKey()?.let { liveActive ->
+            if (liveActive != snapshot.activeNodeKey) {
+                snapshot.activeNodeKey = liveActive
+                snapshot.candidates[liveActive]?.source = NodeSource.ACTIVE
+            }
+        }
         if (!input.connected) {
             engine.updateState(snapshot, SchedulerState.IDLE, null, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
@@ -213,6 +222,40 @@ class SchedulerCoordinator(
     }
 
     private fun stateAlive(subscriptionId: String): Boolean = store.loadSubscription(subscriptionId) != null
+
+    private fun hydrateFromLegacySnapshot(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String) {
+        val ownPool = store.loadProfilePool(subscriptionId, profileId)
+        val seed = if (ownPool == null) store.loadSeedSnapshot(subscriptionId, profileId) else null
+        val pool = ownPool ?: seed?.pool ?: return
+        if (pool.nodes.isEmpty()) return
+        val scores = store.loadProfileScores(subscriptionId, profileId)
+            .ifEmpty { seed?.scores.orEmpty() }
+            .associateBy { it.nodeKey }
+        for (node in pool.nodes) {
+            val key = node.uniqueKey()
+            val score = scores[key]
+            val state = NodeCandidateState(
+                node = node,
+                nodeKey = key,
+                source = if (score != null) NodeSource.LEGACY else NodeSource.HISTORICAL,
+                lastScore = score?.score ?: 0.0,
+                lastDecisionScore = score?.score ?: 0.0,
+                lastDecisionSpeedMbps = score?.speedMbps ?: 0.0,
+                lastDecisionAtMs = score?.timestamp ?: 0L,
+                lastDecisionKind = if (score != null) SampleKind.ROUTINE else null,
+                lastLabel = score?.label.orEmpty(),
+                lastEligible = score?.eligible ?: false,
+                lastStable = score?.stable ?: false,
+                lastTestedAtMs = score?.timestamp ?: 0L,
+                retestAfterMs = 0L,
+            )
+            snapshot.candidates[key] = state
+        }
+        snapshot.activeNodeKey = runtime.activeNodeKey() ?: pool.nodes.firstOrNull()?.uniqueKey()
+        snapshot.autoSelectedNodeKey = snapshot.autoSelectedNodeKey ?: snapshot.activeNodeKey
+        snapshot.lastFetchStartedAtMs = store.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
+        snapshot.state = if (snapshot.activeNodeKey != null) SchedulerState.PROBING else SchedulerState.IDLE_NO_CANDIDATES
+    }
 
     private fun fetchAndScreen(
         snapshot: SchedulerSnapshot,

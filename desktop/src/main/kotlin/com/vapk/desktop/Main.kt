@@ -882,10 +882,10 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             "空闲"
         }
         val previous = state.updatePrevious.ifBlank { "暂无已完成任务" }
-        val detail = state.updateDetail.ifBlank { "等待任务" }
+        val detail = state.updateDetail.ifBlank { "调度：等待任务" }
         return "<html><b>后台任务：${escapeHtml(current)}</b><br>" +
             "上一条：${escapeHtml(previous)}<br>" +
-            "调度：${escapeHtml(detail)}</html>"
+            "${escapeHtml(detail)}</html>"
     }
 
     private fun setupTray() {

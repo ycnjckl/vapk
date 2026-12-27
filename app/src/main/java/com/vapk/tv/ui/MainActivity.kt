@@ -244,8 +244,9 @@ class MainActivity : Activity(), RuntimeListener {
             }
             append("后台任务：")
             appendLine(current)
-            appendLine("上一条：${state.updatePrevious.ifBlank { "暂无已完成任务" }}")
-            append("调度：${state.updateDetail.ifBlank { "等待任务" }}")
+            append("上一条：${state.updatePrevious.ifBlank { "暂无已完成任务" }}")
+            appendLine()
+            append(state.updateDetail.ifBlank { "调度：等待任务" })
         }
         errorView.text = state.lastError?.let { "提示：$it" } ?: ""
         connectButton.text = if (state.connected) "断开连接" else "连接"

@@ -83,6 +83,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
 
     private lateinit var setAutoConnect: JCheckBox
     private lateinit var setAutoSelect: JCheckBox
+    private lateinit var setDiagnosticsEnabled: JCheckBox
+    private lateinit var setDiagnosticsDeepEnabled: JCheckBox
     private lateinit var setMinimizeTray: JCheckBox
     private lateinit var setSocksPort: JTextField
     private lateinit var setHttpPort: JTextField
@@ -356,6 +358,12 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fieldBlock("geoip 规则地址", setGeoipUrl, "用于识别 IP 归属地，默认即可。"))
         advancedPanel.add(Ui.spacer(4))
+        setDiagnosticsEnabled = Ui.checkBox("启用诊断日志（本地 JSONL，默认关闭）")
+        setDiagnosticsDeepEnabled = Ui.checkBox("允许深度诊断抓取（需手动启动 15 分钟窗口）")
+        advancedPanel.add(setDiagnosticsEnabled)
+        advancedPanel.add(setDiagnosticsDeepEnabled)
+        advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
+        advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(ruleUpdatedLabel)
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("更新分流规则") { DesktopController.updateRules() })
@@ -408,6 +416,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGfwUrl.text = p.gfwlistUrl
         setGeositeUrl.text = p.geositeUrl
         setGeoipUrl.text = p.geoipUrl
+        setDiagnosticsEnabled.isSelected = p.diagnosticsEnabled
+        setDiagnosticsDeepEnabled.isSelected = p.diagnosticsDeepEnabled
         val updated = DesktopStore.getRuleUpdatedAt()
         ruleUpdatedLabel.text = if (updated > 0L) {
             "分流规则更新时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(updated))}"
@@ -447,6 +457,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             gfwlistUrl = setGfwUrl.text.trim().ifBlank { old.gfwlistUrl },
             geositeUrl = setGeositeUrl.text.trim().ifBlank { old.geositeUrl },
             geoipUrl = setGeoipUrl.text.trim().ifBlank { old.geoipUrl },
+            diagnosticsEnabled = setDiagnosticsEnabled.isSelected,
+            diagnosticsDeepEnabled = setDiagnosticsDeepEnabled.isSelected,
         )
         DesktopController.savePreferences(newPrefs)
         settingsMessage.foreground = Ui.GREEN

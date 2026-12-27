@@ -871,6 +871,44 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun cachedConfirmedCandidateRejectedByDwellSwitchesAfterUpgrade() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = now + 300_000L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 0.0, lastDecisionSpeedMbps = 1.9,
+                lastDecisionAtMs = now - 1_000_000L, lastDecisionKind = SampleKind.ROUTINE,
+                lastEligible = false, lastTestedAtMs = now - 1_000_000L,
+                lastSwitchSuccessAtMs = now - 900_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionScore = 31.0, lastDecisionSpeedMbps = 3.5,
+                lastDecisionAtMs = now - 600_000L, lastDecisionKind = SampleKind.CONFIRM,
+                lastEligible = true, lastStable = true,
+                confirmScore = 31.0, confirmSpeedMbps = 3.5, confirmEligible = true,
+                retestAfterMs = 0L, lastTestedAtMs = now - 600_000L,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        val result = coord.tick(input(now, connected = true))
+
+        assertEquals("switched", result.action)
+        assertTrue(result.switched)
+        assertEquals(nodeB.uniqueKey(), runtime.currentKey)
+    }
+
+    @Test
     fun changedProbeConfigInvalidatesSamplesAndVersions() {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()

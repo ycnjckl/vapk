@@ -2039,12 +2039,16 @@ public class SchedulerCoordinator(
         val now = input.nowWallMs
         val due = snapshot.candidates.values
             .filter { c ->
-                c.nodeKey != activeKey &&
-                    !c.isQuarantined(now) &&
-                    c.retestAfterMs in 1L..now &&
-                    c.confirmEligible &&
-                    c.confirmSpeedMbps != null &&
-                    c.confirmScore != null
+                if (c.nodeKey == activeKey || c.isQuarantined(now)) return@filter false
+                if (!c.confirmEligible || c.confirmSpeedMbps == null || c.confirmScore == null) return@filter false
+                val deferred = c.retestAfterMs in 1L..now
+                // Also recover confirmed candidates that were rejected by dwell/cooldown before
+                // this deferred marker existed (upgrade path) or whose marker was cleared.
+                val cachedConfirmed = c.retestAfterMs == 0L &&
+                    c.lastDecisionKind == SampleKind.CONFIRM &&
+                    c.lastDecisionAtMs > 0L &&
+                    now - c.lastDecisionAtMs <= policy.nodeSampleTtlMs
+                deferred || cachedConfirmed
             }
             .mapNotNull { c ->
                 val decision = engine.decideSwitch(snapshot, c.nodeKey, input.currentHealthy, autoSelect, now)

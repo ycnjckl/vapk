@@ -201,6 +201,9 @@ class SchedulerCoordinatorTest {
         probeConfirm: (ProxyNode) -> ProbeResult = { probeResult(it) },
         diagnostics: DiagnosticsSink? = null,
         prefsProvider: () -> RefreshPreferences = { RefreshPreferences(autoSelect = true) },
+        allowActiveCalibrationProvider: () -> Boolean = { false },
+        diagnosticsEnabledProvider: () -> Boolean = { true },
+        deepDiagnosticsAllowedProvider: (() -> Boolean)? = null,
     ): SchedulerCoordinator = SchedulerCoordinator(
         store = store,
         stateStore = stateStore,
@@ -223,6 +226,9 @@ class SchedulerCoordinatorTest {
             })
         },
         diagnostics = diagnostics,
+        allowActiveCalibrationProvider = allowActiveCalibrationProvider,
+        diagnosticsEnabledProvider = diagnosticsEnabledProvider,
+        deepDiagnosticsAllowedProvider = deepDiagnosticsAllowedProvider ?: diagnosticsEnabledProvider,
     )
 
     private fun input(
@@ -605,6 +611,67 @@ class SchedulerCoordinatorTest {
         assertEquals(listOf(nodeB.uniqueKey()), store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() })
         assertTrue(saved.candidates[nodeB.uniqueKey()]!!.lastSwitchSuccessAtMs > 0L)
         assertTrue(runtime.syncedPools.isNotEmpty())
+    }
+
+    @Test
+    fun deepWindowRespectsDiagnosticsSwitchesAndStopsWhenDisabled() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        var diagnosticsOn = false
+        val events = ArrayList<String>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, _ -> events.add(event) },
+            diagnosticsEnabledProvider = { diagnosticsOn },
+        )
+        assertFalse(coord.startDeepWindow(now, nodeA.uniqueKey()))
+        diagnosticsOn = true
+        assertTrue(coord.startDeepWindow(now, nodeA.uniqueKey(), nowElapsedMs = now))
+
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY)
+            state = SchedulerState.PROBING
+            lastFetchStartedAtMs = now
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        diagnosticsOn = false
+        val result = coord.tick(input(now + 1_000L, connected = true))
+
+        assertEquals("deep_stopped_disabled", result.action)
+        assertFalse(coord.isDeepActive(now + 1_000L))
+        assertTrue(events.contains("deep_window_started"))
+        assertTrue(events.contains("deep_window_stopped"))
+    }
+
+    @Test
+    fun activeCalibrationRequiresConfirmedCandidateBlockedByCurrentScore() {
+        val now = 100_000_000L
+        val engine = SchedulerEngine(SchedulerPolicy())
+        val base = SchedulerSnapshot.create("s1", "p", now).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastScore = 60.0, lastDecisionScore = 60.0, lastDecisionSpeedMbps = 20.0,
+                lastDecisionAtMs = now - 10_000L,
+                lastEligible = true, lastStable = true, lastTestedAtMs = now - 10_000L, lastSwitchSuccessAtMs = now - 3_600_000L,
+            )
+        }
+        // No confirmed candidate yet.
+        assertFalse(engine.hasConfirmedCandidateBlockedByCurrent(base, nodeA.uniqueKey(), now, true))
+        base.candidates[nodeB.uniqueKey()] = NodeCandidateState(
+            node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+            confirmScore = 40.0, confirmSpeedMbps = 8.0, confirmEligible = true,
+            routineScore = 40.0, routineEligible = true,
+            lastScore = 40.0, lastDecisionScore = 40.0, lastDecisionAtMs = now - 10_000L,
+            lastEligible = true, lastStable = true, lastTestedAtMs = now - 10_000L,
+        )
+        assertTrue(engine.hasConfirmedCandidateBlockedByCurrent(base, nodeA.uniqueKey(), now, true))
+        // Manually locked disables automatic promotion, so calibration is not justified by a candidate.
+        base.manualNodeKey = nodeA.uniqueKey()
+        assertFalse(engine.hasConfirmedCandidateBlockedByCurrent(base, nodeA.uniqueKey(), now, false))
     }
 
     @Test

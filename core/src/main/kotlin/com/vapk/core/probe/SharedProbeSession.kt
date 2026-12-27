@@ -64,7 +64,7 @@ class SharedProbeSession(
     override fun probeConfirm(node: ProxyNode, signal: CancellationSignal?): ProbeResult = probeWith(
         node = node,
         speedUrl = preferences.speedTestUrl,
-        downloadBytes = preferences.speedTestBytes.toLong(),
+        downloadBytes = AppDefaults.CONFIRM_SAMPLE_BYTES,
         timeoutMs = AppDefaults.CONFIRM_TIMEOUT_MS.toInt(),
         retryTimeoutMs = null,
         signal = signal,
@@ -213,7 +213,7 @@ class SharedProbeSession(
                 preferences.latencyTestUrl,
                 false,
                 0L,
-                AppDefaults.LATENCY_PROBE_TIMEOUT_MS,
+                AppDefaults.LATENCY_SLOT_TIMEOUT_MS.toInt(),
                 signal,
             )
             if (res.status in 200..399) res.responseDurationMs.coerceAtLeast(1L) else -1L

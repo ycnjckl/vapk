@@ -478,6 +478,27 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         )
     }
 
+    /** True when a confirmed eligible candidate exists but the current node's stale score blocks it. */
+    fun hasConfirmedCandidateBlockedByCurrent(
+        snapshot: SchedulerSnapshot,
+        activeKey: String?,
+        nowMs: Long,
+        autoSelect: Boolean,
+    ): Boolean {
+        if (activeKey == null) return false
+        return snapshot.candidates.values.any { c ->
+            if (c.nodeKey == activeKey || c.confirmScore == null || c.confirmSpeedMbps == null ||
+                !c.confirmEligible || c.isQuarantined(nowMs)
+            ) return@any false
+            val decision = decideSwitch(snapshot, c.nodeKey, true, autoSelect, nowMs)
+            !decision.accepted && decision.decisionCode in setOf(
+                DecisionCode.REJECT_MARGIN,
+                DecisionCode.REJECT_NOT_STABLE,
+                DecisionCode.REJECT_NOT_ELIGIBLE,
+            )
+        }
+    }
+
     fun decideSwitch(
         snapshot: SchedulerSnapshot,
         candidateKey: String,
@@ -774,6 +795,19 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             candidate.validSamples = (routines + confirms).sortedBy { it.timestampMs }.toMutableList()
         }
         val score = scoreSample(sample, candidate)
+        if (sample.testKind == SampleKind.ACTIVE_CALIBRATION) {
+            // Calibration refreshes the active score/age only; it must not feed elimination
+            // streaks, provisional flags or quarantine decisions.
+            candidate.lastScore = score.score
+            candidate.lastDecisionScore = score.score
+            candidate.lastDecisionSpeedMbps = sample.speedMbps
+            candidate.lastDecisionAtMs = nowMs
+            candidate.lastDecisionKind = sample.testKind
+            candidate.lastLabel = score.label
+            candidate.lastEligible = score.eligible
+            candidate.lastStable = computeTemporalStable(candidate)
+            return
+        }
         when (sample.testKind) {
             SampleKind.ROUTINE -> {
                 val routines = candidate.validSamples.filter { it.testKind == SampleKind.ROUTINE && it.speedSampleValid }

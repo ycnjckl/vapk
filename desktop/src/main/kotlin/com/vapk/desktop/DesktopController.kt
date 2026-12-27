@@ -357,19 +357,21 @@ object DesktopController {
         profileId: String,
         connected: Boolean,
         manualRefresh: Boolean,
-    ): SchedulerTickInput = SchedulerTickInput(
+    ): SchedulerTickInput = WindowsNetworkStatus.current().let { net ->
+        SchedulerTickInput(
         subscriptionId = subscriptionId,
         profileId = profileId,
         connected = connected,
-        isMetered = false,
-        isRoaming = false,
+        isMetered = net.metered,
+        isRoaming = net.roaming,
         nowWallMs = System.currentTimeMillis(),
         nowElapsedMs = System.nanoTime() / 1_000_000L,
         localDayKey = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()),
         bootId = desktopBootId,
         manualRefresh = manualRefresh,
         currentHealthy = DesktopRuntime.state().lastHealthHealthy,
-    )
+        )
+    }
 
     fun flushDiagnostics() {
         if (File(DesktopStore.dataDir(), "diagnostics").exists()) {

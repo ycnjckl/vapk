@@ -449,6 +449,11 @@ object BackgroundUpdateManager {
         }
     }
 
+    /** Structured local diagnostics (no-op unless the user enabled diagnostics). */
+    fun emitDiagnostic(schema: String, event: String, fields: Map<String, Any?>) {
+        runCatching { diagnostics.emit(schema, event, fields) }
+    }
+
     fun isSchedulerActive(): Boolean = schedulerActive
 
     fun isRefreshActive(): Boolean = refreshQueued.get() || schedulerActive || VapkRuntime.state().updateRunning

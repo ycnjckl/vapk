@@ -630,7 +630,7 @@ class VapkVpnService : VpnService() {
                 // Never run health failover while a full refresh is probing nodes: the probes use
                 // CPU/network and can make the active-path check look temporarily dead, which used
                 // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
-                if (VapkRuntime.state().updateRunning || BackgroundUpdateManager.isSchedulerActive()) return@scheduleWithFixedDelay
+                if (VapkRuntime.state().updateRunning || BackgroundUpdateManager.isRefreshActive()) return@scheduleWithFixedDelay
                 val healthy = ActivePathChecker.check(3000)
                 if (healthy) {
                     healthFailures = 0

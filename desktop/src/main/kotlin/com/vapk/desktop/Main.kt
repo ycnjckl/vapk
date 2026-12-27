@@ -399,6 +399,30 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             JOptionPane.showMessageDialog(this, "已停止深度诊断", "深度诊断", JOptionPane.INFORMATION_MESSAGE)
         })
         advancedPanel.add(Ui.spacer(4))
+        advancedPanel.add(Ui.fullButton("查看 Xray 日志") {
+            val chunks = ArrayList<String>()
+            for (name in listOf("xray-run.log", "xray-error.log", "xray-access.log")) {
+                val f = File(DesktopStore.dataDir(), name)
+                if (f.isFile) {
+                    val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
+                    chunks.add("== $name (${lines.size} lines) ==")
+                    chunks.add(lines.takeLast(80).joinToString("\n"))
+                } else {
+                    chunks.add("== $name: missing ==")
+                }
+            }
+            val area = JTextArea(chunks.joinToString("\n"), 18, 80).apply {
+                isEditable = false
+                setText(chunks.joinToString("\n"))
+            }
+            val scroll = JScrollPane(area).apply {
+                preferredSize = Dimension(760, 420)
+                verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_ALWAYS
+                horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+            }
+            JOptionPane.showMessageDialog(this, scroll, "Xray 日志", JOptionPane.INFORMATION_MESSAGE)
+        })
+        advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(ruleUpdatedLabel)
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("更新分流规则") { DesktopController.updateRules() })

@@ -272,6 +272,7 @@ object BackgroundUpdateManager {
         cancelScheduler("manual_refresh")
         single.execute {
             val profileId = profileIdOverride ?: currentProfileId()
+            VapkRuntime.setUpdateState(true, "正在更新订阅...")
             try {
                 val state = VapkRuntime.state()
                 val connected = state.connected && state.subscriptionId == subscriptionId
@@ -305,16 +306,30 @@ object BackgroundUpdateManager {
                     eligible = 0,
                     bestNodeKey = bestKey,
                     bestNodeName = pool?.nodes?.firstOrNull { it.uniqueKey() == bestKey }?.name,
-                    bestLabel = null,
-                    bestSpeedMbps = 0.0,
-                    bestLatencyMs = -1,
+                    bestLabel = bestKey?.let { key ->
+                        AppRepository.loadProfileScores(subscriptionId, profileId)
+                            .firstOrNull { it.nodeKey == key }?.label
+                    },
+                    bestSpeedMbps = bestKey?.let { key ->
+                        AppRepository.loadProfileScores(subscriptionId, profileId)
+                            .firstOrNull { it.nodeKey == key }?.speedMbps
+                    } ?: 0.0,
+                    bestLatencyMs = bestKey?.let { key ->
+                        AppRepository.loadProfileScores(subscriptionId, profileId)
+                            .firstOrNull { it.nodeKey == key }?.latencyMs
+                    } ?: -1,
                     message = message,
                     error = if (failed) message else null,
                     cancelled = cancelled,
                 )
                 VapkRuntime.setUpdateState(false, if (failed) "更新失败: $message" else message)
                 onDone(outcome)
+            } catch (t: Throwable) {
+                VapkRuntime.setUpdateState(false, "更新失败: ${t.message ?: t.javaClass.simpleName}")
             } finally {
+                if (VapkRuntime.state().updateRunning) {
+                    VapkRuntime.setUpdateState(false, "更新失败")
+                }
                 refreshQueued.set(false)
             }
         }
@@ -378,6 +393,8 @@ object BackgroundUpdateManager {
     }
 
     fun isSchedulerActive(): Boolean = schedulerActive
+
+    fun isRefreshActive(): Boolean = refreshQueued.get() || schedulerActive || VapkRuntime.state().updateRunning
 
     fun startDeepDiagnostics(): String {
         val prefs = AppRepository.loadPreferences()
@@ -458,7 +475,20 @@ object BackgroundUpdateManager {
 
     /** Shared tick entry used by connection startup, app foreground and the periodic timer. */
     fun maybeRefreshIfStale(subscriptionId: String) {
-        schedulerTick(VapkRuntime.context(), subscriptionId)
+        val context = VapkRuntime.context()
+        val state = VapkRuntime.state()
+        val profileId = currentProfileId()
+        if (!state.connected || state.subscriptionId != subscriptionId) {
+            val ownPool = AppRepository.loadProfilePool(subscriptionId, profileId)
+            val last = AppRepository.getProfileLastUpdate(subscriptionId, profileId) ?: 0L
+            val now = System.currentTimeMillis()
+            val intervalMs = AppRepository.loadPreferences().refreshIntervalMinutes * 60_000L
+            if (ownPool != null && ownPool.nodes.isNotEmpty() && last > 0L && now - last < intervalMs) return
+            if (refreshQueued.get() || state.updateRunning) return
+            refreshWithCooldown(context, subscriptionId, profileId)
+            return
+        }
+        schedulerTick(context, subscriptionId)
     }
 
     fun updateRules(context: Context, onDone: (RuleUpdateResult) -> Unit = {}) {

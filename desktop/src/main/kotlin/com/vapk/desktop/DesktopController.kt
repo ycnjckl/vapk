@@ -756,7 +756,7 @@ object DesktopController {
                 // Never health-failover while a refresh is probing; probes can make the active
                 // path look temporarily dead and used to switch nodes mid-refresh.
                 if (shuttingDown || !DesktopRuntime.state().running ||
-                    DesktopRuntime.state().updateRunning || schedulerActive
+                    DesktopRuntime.state().updateRunning || schedulerActive || refreshQueued.get()
                 ) {
                     return@scheduleWithFixedDelay
                 }
@@ -1050,6 +1050,7 @@ object DesktopController {
         DesktopRuntime.update { it.copy(lastError = null) }
         refreshExecutor.execute {
             val profileId = DesktopStore.currentProfileId()
+            DesktopRuntime.setUpdateState(true, "正在更新订阅...")
             val outcome = try {
                 val state = DesktopRuntime.state()
                 val connected = state.running && state.subscriptionId == subscriptionId
@@ -1099,6 +1100,17 @@ object DesktopController {
                     error = if (failed) message else null,
                     cancelled = cancelled,
                 )
+            } catch (t: Throwable) {
+                DesktopRuntime.setUpdateState(false, "更新失败：${t.message ?: t.javaClass.simpleName}")
+                DesktopRuntime.update {
+                    it.copy(
+                        lastError = "更新失败：${t.message ?: t.javaClass.simpleName}",
+                        statusText = if (!it.running && it.statusText == "等待可用节点...") "未连接" else it.statusText,
+                    )
+                }
+                pendingConnect = false
+                refreshQueued.set(false)
+                return@execute
             } finally {
                 refreshQueued.set(false)
             }
@@ -1312,7 +1324,10 @@ object DesktopController {
         val sub = DesktopStore.activeSubscription()
         if (!enabled && sub != null) {
             val key = DesktopRuntime.state().activeNodeKey ?: DesktopStore.getManualNodeKey(sub.id)
-            if (key != null) DesktopStore.setManualNodeKey(sub.id, key)
+            if (key != null) {
+                DesktopStore.setManualNodeKey(sub.id, key)
+                recordManualSwitch(sub.id, DesktopStore.currentProfileId(), key)
+            }
         }
         DesktopStore.savePrefs(prefs.copy(autoSelect = enabled))
         DesktopRuntime.update { it.copy(lastError = null) }

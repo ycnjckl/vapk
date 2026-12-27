@@ -347,6 +347,33 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun manualSwitchUpdatesSnapshotManualLockAndSelectionVersion() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.manualKey = nodeB.uniqueKey()
+        val snap = SchedulerSnapshot.create("s1", "p", 1_000L).apply {
+            activeNodeKey = nodeA.uniqueKey()
+            state = SchedulerState.PROBING
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY)
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY)
+        }
+        val versionBefore = snap.selectionVersion
+        stateStore.saveSchedulerSnapshot(snap)
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordManualSwitch("s1", "p", nodeB.uniqueKey(), 5_000L))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        assertEquals(nodeB.uniqueKey(), saved.manualNodeKey)
+        assertEquals(versionBefore + 1, saved.selectionVersion)
+        assertEquals(5_000L, saved.candidates[nodeB.uniqueKey()]!!.lastSwitchSuccessAtMs)
+        assertEquals(nodeB.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
+    }
+
+    @Test
     fun healthFailoverQuarantinesOldActiveAndPromotesFallback() {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()

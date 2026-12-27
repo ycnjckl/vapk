@@ -343,6 +343,17 @@ object DesktopController {
         runCatching { schedulerCoordinator.cancelCurrent(reason) }
     }
 
+    fun recordManualSwitch(subscriptionId: String, profileId: String, nodeKey: String) {
+        runCatching {
+            schedulerCoordinator.recordManualSwitch(
+                subscriptionId = subscriptionId,
+                profileId = profileId,
+                nodeKey = nodeKey,
+                nowMs = System.currentTimeMillis(),
+            )
+        }
+    }
+
     fun recordHealthFailover(
         subscriptionId: String,
         profileId: String,
@@ -1274,14 +1285,18 @@ object DesktopController {
         val prefs = DesktopStore.loadPrefs()
         if (prefs.autoSelect) DesktopStore.savePrefs(prefs.copy(autoSelect = false))
         DesktopStore.setManualNodeKey(sub.id, nodeKey)
+        cancelScheduler("manual_switch")
         if (DesktopRuntime.state().running) {
             controlExecutor.execute {
-                switchNodeBlocking(sub.id, profileId, pool, nodeKey, updateManualKey = true)
+                if (switchNodeBlocking(sub.id, profileId, pool, nodeKey, updateManualKey = true)) {
+                    recordManualSwitch(sub.id, profileId, nodeKey)
+                }
             }
         } else {
             DesktopRuntime.update {
                 it.copy(activeNodeKey = nodeKey, activeNodeName = node.name, activeServer = node.server, activePort = node.port)
             }
+            recordManualSwitch(sub.id, profileId, nodeKey)
         }
     }
 

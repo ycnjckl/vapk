@@ -340,6 +340,54 @@ public class SchedulerCoordinator(
         return true
     }
 
+    /**
+     * Records a user-selected node switch in the scheduler snapshot: invalidates the current
+     * slot token, bumps selectionVersion, preserves the manual lock, and starts the dwell period.
+     */
+    @Synchronized
+    fun recordManualSwitch(
+        subscriptionId: String,
+        profileId: String,
+        nodeKey: String,
+        nowMs: Long,
+    ): Boolean {
+        if (store.currentProfileId() != profileId) return false
+        val snapshot = stateStore.loadSchedulerSnapshot(subscriptionId, profileId)
+            ?: SchedulerSnapshot.create(subscriptionId, profileId, nowMs)
+        if (snapshot.activeNodeKey == null && snapshot.candidates.isEmpty()) {
+            hydrateFromLegacySnapshot(snapshot, subscriptionId, profileId)
+        }
+        var candidate = snapshot.candidates[nodeKey]
+        if (candidate == null) {
+            val node = store.loadNodeCatalog(subscriptionId).nodes.firstOrNull { it.uniqueKey() == nodeKey }
+                ?: return false
+            candidate = NodeCandidateState(node = node, nodeKey = nodeKey, source = NodeSource.HISTORICAL)
+            snapshot.candidates[nodeKey] = candidate
+        }
+        activeSignal?.cancel()
+        snapshot.activeNodeKey = nodeKey
+        snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
+        if (store.loadAutoSelect()) snapshot.autoSelectedNodeKey = nodeKey
+        snapshot.selectionVersion += 1
+        candidate.lastSwitchSuccessAtMs = nowMs
+        candidate.lastSwitchFailureAtMs = 0L
+        candidate.switchFailureCount = 0
+        candidate.switchCooldownUntilMs = 0L
+        snapshot.inFlight = null
+        snapshot.lastUpdatedAtMs = nowMs
+        val pool = buildPool(snapshot, subscriptionId, profileId, nowMs)
+        if (pool.nodes.isNotEmpty()) {
+            savePoolAndScores(snapshot, pool, subscriptionId, profileId)
+            runtime.syncActivePool(subscriptionId, profileId, pool)
+        }
+        stateStore.saveSchedulerSnapshot(snapshot)
+        emit(
+            "scheduler-events/1", "manual_switch",
+            mapOf("nodeId" to DiagnosticsPrivacy.stableShortHash(nodeKey), "nodeName" to candidate.node.name),
+        )
+        return true
+    }
+
     private fun runBootstrap(input: SchedulerTickInput, snapshot: SchedulerSnapshot): SchedulerTickResult {
         val sub = store.loadSubscription(input.subscriptionId)
             ?: return SchedulerTickResult("failed", message = "未找到订阅")
@@ -357,6 +405,9 @@ public class SchedulerCoordinator(
         val catalog = store.loadNodeCatalog(input.subscriptionId)
         val merged = NodeCatalog.merge(catalog, fetched.pool, protectKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.manualNodeKey, snapshot.lastGoodNodeKey))
         store.saveNodeCatalog(input.subscriptionId, merged)
+        // Keep the scheduler snapshot's manual lock aligned with persisted preferences if the
+        // user cleared or changed the manual key outside the node-switch path.
+        snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
         val candidates = engine.selectCandidatesForScreening(snapshot, merged.nodes, input.nowWallMs, policy.batchFetchMaxNodes)
         if (candidates.isEmpty()) {
@@ -571,6 +622,7 @@ public class SchedulerCoordinator(
                 snapshot.candidates[liveActive]?.source = NodeSource.ACTIVE
             }
         }
+        snapshot.manualNodeKey = store.getManualNodeKey(input.subscriptionId)
         if (!input.connected) {
             stopDeepWindow("vpn_disconnected")
             engine.updateState(snapshot, SchedulerState.IDLE, null, input.nowWallMs)

@@ -400,6 +400,17 @@ object BackgroundUpdateManager {
         }
     }
 
+    fun recordManualSwitch(subscriptionId: String, nodeKey: String) {
+        runCatching {
+            schedulerCoordinator.recordManualSwitch(
+                subscriptionId = subscriptionId,
+                profileId = currentProfileId(),
+                nodeKey = nodeKey,
+                nowMs = System.currentTimeMillis(),
+            )
+        }
+    }
+
     /** Shared tick entry used by connection startup, app foreground and the periodic timer. */
     fun maybeRefreshIfStale(subscriptionId: String) {
         schedulerTick(VapkRuntime.context(), subscriptionId)

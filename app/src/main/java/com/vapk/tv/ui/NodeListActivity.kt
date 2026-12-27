@@ -13,6 +13,7 @@ import com.vapk.tv.net.ExitRegionResolver
 import com.vapk.tv.net.IpLocationResolver
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.service.VapkVpnService
+import com.vapk.tv.update.BackgroundUpdateManager
 import java.util.Locale
 
 class NodeListActivity : Activity() {
@@ -66,7 +67,10 @@ class NodeListActivity : Activity() {
                 // Freeze the current active node as the manual lock target.
                 val activeKey = VapkRuntime.state().activeNodeKey
                 AppRepository.savePreferences(p.copy(autoSelect = false))
-                if (sub != null && activeKey != null) AppRepository.setManualNodeKey(sub.id, activeKey)
+                if (sub != null && activeKey != null) {
+                    AppRepository.setManualNodeKey(sub.id, activeKey)
+                    BackgroundUpdateManager.recordManualSwitch(sub.id, activeKey)
+                }
                 Toast.makeText(this, "已切换为手动锁定模式", Toast.LENGTH_SHORT).show()
             } else {
                 AppRepository.savePreferences(p.copy(autoSelect = true))
@@ -145,7 +149,9 @@ class NodeListActivity : Activity() {
                     AppRepository.savePreferences(AppRepository.loadPreferences().copy(autoSelect = false))
                 }
                 AppRepository.setManualNodeKey(sub.id, key)
+                BackgroundUpdateManager.cancelScheduler("manual_switch")
                 val switched = VapkVpnService.switchNode(key)
+                BackgroundUpdateManager.recordManualSwitch(sub.id, key)
                 val regionNow = IpLocationResolver.cached(node.server) ?: "属地加载中"
                 val exitNow = ExitRegionResolver.cached(node)?.label ?: "出口未检测"
                 val prefix = if (wasAuto) "已切换为手动锁定；" else ""

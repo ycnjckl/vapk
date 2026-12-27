@@ -3,6 +3,7 @@ package com.vapk.core.scheduler
 import com.vapk.core.config.SimpleJson
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -12,6 +13,8 @@ object DiagnosticsExporter {
         diagnosticsDir: File,
         outFile: File,
         redactEndpoints: Boolean = true,
+        platform: String = "",
+        appVersion: String = "",
         clock: () -> Long = { System.currentTimeMillis() },
     ): Boolean = runCatching {
         outFile.parentFile?.mkdirs()
@@ -20,8 +23,15 @@ object DiagnosticsExporter {
             .orEmpty()
         ZipOutputStream(FileOutputStream(outFile)).use { zip ->
             val manifest = LinkedHashMap<String, Any?>()
+            manifest["schemaVersion"] = 1
             manifest["exportedAt"] = clock()
+            manifest["appVersion"] = appVersion
+            manifest["platform"] = platform
+            manifest["redactionApplied"] = redactEndpoints
             manifest["redactEndpoints"] = redactEndpoints
+            manifest["xrayIncluded"] = false
+            manifest["deepWindowIncluded"] = false
+            manifest["buildInfo"] = "vapk-core"
             manifest["files"] = files.map { it.name }
             zip.putNextEntry(ZipEntry("manifest.json"))
             zip.write(JsonlDiagnosticsSink.toJson(manifest).toByteArray(Charsets.UTF_8))
@@ -29,19 +39,22 @@ object DiagnosticsExporter {
             for (file in files) {
                 zip.putNextEntry(ZipEntry(file.name))
                 if (file.name.endsWith(".jsonl")) {
-                    val redacted = file.useLines { lines ->
-                        lines.mapNotNull { line ->
-                            val map = SimpleJson.parseObject(line) ?: return@mapNotNull null
+                    file.useLines { lines ->
+                        lines.forEach { line ->
+                            val map = SimpleJson.parseObject(line) ?: return@forEach
                             val sanitized = DiagnosticsPrivacy.sanitize(map, redactEndpoints)
-                            JsonlDiagnosticsSink.toJson(sanitized)
-                        }.toList()
-                    }
-                    redacted.forEach { line ->
-                        zip.write(line.toByteArray(Charsets.UTF_8))
-                        zip.write("\n".toByteArray(Charsets.UTF_8))
+                            zip.write(JsonlDiagnosticsSink.toJson(sanitized).toByteArray(Charsets.UTF_8))
+                            zip.write("\n".toByteArray(Charsets.UTF_8))
+                        }
                     }
                 } else {
-                    zip.write(file.readBytes())
+                    // meta.json is rebuilt from the whitelist instead of copying arbitrary fields.
+                    val safeMeta = DiagnosticsMeta.readSanitized(diagnosticsDir)
+                    val payload = LinkedHashMap<String, Any?>()
+                    payload.putAll(safeMeta ?: emptyMap())
+                    payload["redactionApplied"] = redactEndpoints
+                    payload["xrayIncluded"] = false
+                    zip.write(JsonlDiagnosticsSink.toJson(payload).toByteArray(Charsets.UTF_8))
                 }
                 zip.closeEntry()
             }

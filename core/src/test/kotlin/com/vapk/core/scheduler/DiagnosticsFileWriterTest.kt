@@ -78,6 +78,97 @@ class DiagnosticsFileWriterTest {
     }
 
     @Test
+    fun separateSchemaFilesAndMetaWhitelistAvoidSensitiveData() {
+        val dir = tempDir()
+        val writer = DiagnosticsFileWriter(
+            dir = dir,
+            clock = { 1_760_000_000_000L },
+            metaFields = mapOf(
+                "platform" to "android",
+                "appVersion" to "1.2.3",
+                "url" to "https://secret.example/sub?token=abc",
+                "token" to "abc",
+            ),
+        )
+        try {
+            writer.emit("scheduler-events/1", "slot_started", mapOf("slotId" to "s1"))
+            writer.emit("probe-samples/1", "probe_sample", mapOf("slotId" to "s1", "nodeName" to "HK"))
+            writer.emit("decisions/1", "switch_decision", mapOf("decision" to "REJECTED"))
+            writer.emit(
+                "scheduler-events/1", "secret_probe",
+                mapOf(
+                    "nodeName" to "Bearer abcdef123456",
+                    "raw" to "11111111-2222-3333-4444-555555555555 Authorization: Cookie=xyz",
+                ),
+            )
+        } finally {
+            writer.close()
+        }
+        assertTrue(File(dir, "scheduler-events-20251227-00.jsonl").isFile ||
+            dir.listFiles { f -> f.name.startsWith("scheduler-events-") }!!.isNotEmpty())
+        assertTrue(dir.listFiles { f -> f.name.startsWith("probe-samples-") }!!.isNotEmpty())
+        assertTrue(dir.listFiles { f -> f.name.startsWith("decisions-") }!!.isNotEmpty())
+        val meta = File(dir, "meta.json").readText()
+        assertTrue(meta.contains("android"))
+        assertFalse(meta.contains("secret.example"))
+        assertFalse(meta.contains("token"))
+        val all = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }!!.joinToString("\n") { it.readText() }
+        assertFalse(all.contains("abcdef123456"))
+        assertFalse(all.contains("11111111-2222-3333-4444-555555555555"))
+        assertFalse(all.contains("Authorization: Cookie"))
+    }
+
+    @Test
+    fun disabledWriterCreatesNoDirectoryOrFilesAndSeesNoEvents() {
+        val parent = tempDir()
+        val dir = File(parent, "diagnostics")
+        val writer = DiagnosticsFileWriter(dir = dir, enabled = { false })
+        writer.emit("scheduler-events/1", "fetch_started", mapOf("profileId" to "p"))
+        writer.close()
+        assertFalse(dir.exists())
+        assertEquals(0L, writer.droppedCount())
+        parent.deleteRecursively()
+    }
+
+    @Test
+    fun totalSizeCapIsEnforcedEvenAcrossActiveSegments() {
+        val dir = tempDir()
+        val writer = DiagnosticsFileWriter(
+            dir = dir,
+            maxTotalBytes = 420L,
+            segmentBytes = 180L,
+            clock = { 1_760_000_000_000L },
+        )
+        try {
+            repeat(60) { i ->
+                writer.emit("probe-samples/1", "probe_sample", mapOf("slotId" to "slot-$i", "value" to "x".repeat(40)))
+            }
+        } finally {
+            writer.close()
+        }
+        val total = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.sumOf { it.length() } ?: 0L
+        assertTrue("diagnostics total bytes $total exceeded cap", total <= 420L)
+    }
+
+    @Test
+    fun installSaltMakesPseudonymousHashesUnlinkable() {
+        try {
+            DiagnosticsPrivacy.configureInstallSalt(null)
+            val plain = DiagnosticsPrivacy.stableShortHash("node-key")
+            DiagnosticsPrivacy.configureInstallSalt("salt-a")
+            val a1 = DiagnosticsPrivacy.stableShortHash("node-key")
+            val a2 = DiagnosticsPrivacy.stableShortHash("node-key")
+            DiagnosticsPrivacy.configureInstallSalt("salt-b")
+            val b = DiagnosticsPrivacy.stableShortHash("node-key")
+            assertEquals(a1, a2)
+            assertTrue(plain != a1)
+            assertTrue(a1 != b)
+        } finally {
+            DiagnosticsPrivacy.configureInstallSalt(null)
+        }
+    }
+
+    @Test
     fun exporterWritesRedactedZipAndClearAllRemovesFiles() {
         val dir = tempDir()
         val writer = DiagnosticsFileWriter(dir, clock = { 1_760_000_000_000L }, redactEndpoints = true)
@@ -93,6 +184,10 @@ class DiagnosticsFileWriterTest {
             ZipFile(out).use { zip ->
                 val names = zip.entries().asSequence().map { it.name }.toList()
                 assertTrue(names.contains("manifest.json"))
+                assertTrue(names.contains("meta.json"))
+                val manifestText = zip.getInputStream(zip.getEntry("manifest.json")).bufferedReader().readText()
+                assertTrue(manifestText.contains("redactionApplied"))
+                assertTrue(manifestText.contains("schemaVersion"))
                 val eventName = names.first { it.endsWith(".jsonl") }
                 val content = zip.getInputStream(zip.getEntry(eventName)).bufferedReader().readText()
                 assertTrue(content.contains("slot_scheduled"))

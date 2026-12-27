@@ -4,6 +4,7 @@ import java.io.BufferedWriter
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -14,8 +15,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Shared local JSONL diagnostics writer: single daemon worker, bounded queue, daily/4MiB segment
- * rotation, keep-days/total-size pruning. Never blocks callers or propagates write failures.
+ * Shared local JSONL diagnostics writer: single daemon worker, bounded queue, per-schema files
+ * (scheduler-events/probe-samples/decisions/network-events/health/events), 4MiB segments, strict
+ * total-size cap and keep-days pruning. Never blocks callers or propagates write failures.
+ * Quiet when [enabled] returns false so a default-off switch creates no directory/files.
  */
 class DiagnosticsFileWriter(
     private val dir: File,
@@ -24,57 +27,67 @@ class DiagnosticsFileWriter(
     private val keepDays: Int = 7,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val redactEndpoints: Boolean = false,
+    private val enabled: () -> Boolean = { true },
+    private val metaFields: Map<String, Any?> = emptyMap(),
+    private val onWriteError: ((Throwable) -> Unit)? = null,
 ) : DiagnosticsSink, Closeable {
-    private val queue = ArrayBlockingQueue<String>(1024)
+    private data class PendingEvent(val schema: String, val line: String)
+
+    private class StreamState {
+        var day: String = ""
+        var segment: Int = 0
+        var size: Long = 0L
+        var writer: BufferedWriter? = null
+        var currentFile: File? = null
+    }
+
+    private val queue = ArrayBlockingQueue<PendingEvent>(1024)
     private val dropped = AtomicLong(0L)
+    private val droppedTotal = AtomicLong(0L)
+    private val writeErrors = AtomicLong(0L)
     private val running = AtomicBoolean(true)
     private val started = AtomicBoolean(false)
     private var worker: Thread? = null
-    @Volatile
-    private var writer: BufferedWriter? = null
-    private var currentDay = ""
-    private var segmentIndex = 0
-    private var currentSize = 0L
+    private val writeLock = Any()
+    private val streams = HashMap<String, StreamState>()
+    private var metaWritten = false
+    private var lastPruneAtMs = 0L
+    private var lastErrorReportAtMs = 0L
 
     override fun emit(schema: String, event: String, fields: Map<String, Any?>) {
-        if (!running.get()) return
-        val sanitized = DiagnosticsPrivacy.sanitize(fields, redactEndpoints) as? Map<String, Any?> ?: emptyMap()
-        val payload = LinkedHashMap<String, Any?>()
-        payload.putAll(sanitized.filterKeys { it !in headerKeys })
-        payload["v"] = 1
-        payload["schema"] = schema
-        payload["event"] = event
-        payload["ts"] = clock()
-        var line = JsonlDiagnosticsSink.toJson(payload)
-        if (line.toByteArray(Charsets.UTF_8).size > DiagnosticsPrivacy.MAX_EVENT_BYTES) {
-            val minimal = LinkedHashMap<String, Any?>()
-            minimal["v"] = 1
-            minimal["schema"] = schema
-            minimal["event"] = event
-            minimal["ts"] = clock()
-            minimal["truncated"] = true
-            line = JsonlDiagnosticsSink.toJson(minimal)
-        }
+        if (!running.get() || !enabled()) return
+        val line = formatLine(schema, event, fields)
         ensureWorker()
-        if (!queue.offer(line)) {
+        if (!queue.offer(PendingEvent(schema, line))) {
             dropped.incrementAndGet()
+            droppedTotal.incrementAndGet()
         }
     }
 
-    /** Best-effort synchronous flush used before export; does not stop the worker. */
+    /** Best-effort flush used before export; synchronized with the worker writer. */
     fun flush() {
-        val writer = writer ?: return
-        runCatching { writer.flush() }
+        val writerList = synchronized(writeLock) { streams.values.mapNotNull { it.writer } }
+        writerList.forEach { runCatching { it.flush() } }
     }
+
+    /** Total events dropped because the bounded queue was full (for tests/status). */
+    fun droppedCount(): Long = droppedTotal.get()
 
     override fun close() {
         if (!running.compareAndSet(true, false)) return
         val w = worker
         if (w != null && w !== Thread.currentThread()) {
-            runCatching { w.join(1500L) }
+            runCatching { w.join(3000L) }
         }
-        runCatching { writer?.close() }
-        writer = null
+        synchronized(writeLock) {
+            streams.values.forEach { st ->
+                runCatching { st.writer?.flush() }
+                runCatching { st.writer?.close() }
+                st.writer = null
+            }
+            streams.clear()
+            pruneLocked()
+        }
     }
 
     private fun ensureWorker() {
@@ -87,87 +100,278 @@ class DiagnosticsFileWriter(
 
     private fun workerLoop() {
         var lastFlush = System.currentTimeMillis()
+        writeMetaIfNeeded()
         while (running.get() || !queue.isEmpty()) {
             try {
-                val line = queue.poll(250L, TimeUnit.MILLISECONDS)
-                if (line != null) {
-                    writeLine(line)
+                val pending = queue.poll(250L, TimeUnit.MILLISECONDS)
+                if (pending != null) writePending(pending)
+                val drops = dropped.getAndSet(0L)
+                if (drops > 0L) {
+                    writePending(
+                        PendingEvent(
+                            "scheduler-events/1",
+                            formatLine(
+                                "scheduler-events/1", "diagnostics_dropped",
+                                mapOf("droppedCount" to drops, "droppedTotal" to droppedTotal.get()),
+                            ),
+                        ),
+                    )
                 }
-                val now = System.currentTimeMillis()
+                val now = clock()
                 if (now - lastFlush >= 1000L) {
-                    runCatching { writer?.flush() }
+                    synchronized(writeLock) { streams.values.forEach { runCatching { it.writer?.flush() } } }
                     lastFlush = now
+                }
+                if (now - lastPruneAtMs >= 30_000L) {
+                    synchronized(writeLock) { pruneLocked() }
+                    lastPruneAtMs = now
                 }
             } catch (_: InterruptedException) {
                 break
-            } catch (_: Throwable) {
-                // Diagnostics must never crash the caller; drop and continue.
+            } catch (t: Throwable) {
+                reportWriteError(t)
             }
         }
-        runCatching { writer?.flush() }
-        runCatching { writer?.close() }
-        writer = null
+        runCatching { writerLoopClose() }
     }
 
-    private fun writeLine(line: String) {
-        val bytes = line.toByteArray(Charsets.UTF_8).size + 1
-        val day = dayKey(clock())
-        if (writer == null || day != currentDay || (currentSize > 0 && currentSize + bytes > segmentBytes)) {
-            runCatching { writer?.close() }
-            writer = null
-            openNext(day)
+    private fun writerLoopClose() {
+        while (true) {
+            val pending = queue.poll() ?: break
+            writePending(pending)
         }
-        val w = writer ?: return
-        w.write(line)
-        w.newLine()
-        currentSize += bytes
+        val drops = dropped.getAndSet(0L)
+        if (drops > 0L) {
+            writePending(
+                PendingEvent(
+                    "scheduler-events/1",
+                    formatLine(
+                        "scheduler-events/1", "diagnostics_dropped",
+                        mapOf("droppedCount" to drops, "droppedTotal" to droppedTotal.get()),
+                    ),
+                ),
+            )
+        }
+        synchronized(writeLock) {
+            streams.values.forEach { st ->
+                runCatching { st.writer?.flush() }
+                runCatching { st.writer?.close() }
+                st.writer = null
+            }
+        }
     }
 
-    private fun openNext(day: String) {
+    private fun writePending(pending: PendingEvent) {
+        val bytes = pending.line.toByteArray(Charsets.UTF_8).size + 1
+        synchronized(writeLock) {
+            val prefix = prefixForSchema(pending.schema)
+            val state = streams.getOrPut(prefix) { StreamState() }
+            val day = dayKey(clock())
+            val effectiveSegmentBytes = maxOf(1L, minOf(segmentBytes, maxTotalBytes))
+            if (state.writer == null || day != state.day || (state.size > 0L && state.size + bytes > effectiveSegmentBytes)) {
+                runCatching { state.writer?.close() }
+                state.writer = null
+                openNext(prefix, state, day, effectiveSegmentBytes)
+            }
+            val w = state.writer
+            if (w == null) {
+                reportWriteError(IOException("diagnostics writer unavailable"))
+                return
+            }
+            try {
+                w.write(pending.line)
+                w.newLine()
+                state.size += bytes
+                if (totalBytesLocked() > maxTotalBytes) pruneLocked()
+            } catch (t: Throwable) {
+                reportWriteError(t)
+                runCatching { state.writer?.close() }
+                state.writer = null
+            }
+        }
+    }
+
+    private fun openNext(prefix: String, state: StreamState, day: String, effectiveSegmentBytes: Long) {
         runCatching { dir.mkdirs() }
-        if (day != currentDay) {
-            currentDay = day
-            segmentIndex = 0
+        if (day != state.day) {
+            state.day = day
+            state.segment = 0
         } else {
-            segmentIndex += 1
+            state.segment += 1
         }
-        var file = File(dir, "events-$day-${String.format(Locale.US, "%02d", segmentIndex)}.jsonl")
-        while (file.exists() && file.length() >= segmentBytes) {
-            segmentIndex += 1
-            file = File(dir, "events-$day-${String.format(Locale.US, "%02d", segmentIndex)}.jsonl")
+        var file = File(dir, "$prefix-$day-${String.format(Locale.US, "%02d", state.segment)}.jsonl")
+        while (file.exists() && file.length() >= effectiveSegmentBytes) {
+            state.segment += 1
+            file = File(dir, "$prefix-$day-${String.format(Locale.US, "%02d", state.segment)}.jsonl")
         }
-        currentSize = if (file.exists()) file.length() else 0L
+        state.size = if (file.exists()) file.length() else 0L
+        state.currentFile = file
         val fos = FileOutputStream(file, true)
-        writer = BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8))
-        prune()
+        state.writer = BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8))
+        pruneLocked()
     }
 
-    private fun prune() {
+    private fun totalBytesLocked(): Long =
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.sumOf { it.length() } ?: 0L
+
+    private fun pruneLocked() {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
-            ?.sortedBy { it.name } ?: return
+            ?.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name }) ?: return
+        val currentNames = streams.values.mapNotNull { it.currentFile?.name }.toSet()
         val cutoff = clock() - keepDays.coerceAtLeast(1) * 24L * 3_600_000L
         for (f in files) {
-            if (f.lastModified() < cutoff && f.absolutePath != File(dir, currentFileGuess()).absolutePath) {
+            if (f.name !in currentNames && f.lastModified() < cutoff) {
                 runCatching { f.delete() }
             }
         }
-        var total = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.sumOf { it.length() } ?: 0L
+        fun allFiles(): List<File> =
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }?.toList().orEmpty()
+        var total = allFiles().sumOf { it.length() }
         if (total <= maxTotalBytes) return
-        val remaining = (dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") } ?: emptyArray())
-            .sortedBy { it.name }
+        val remaining = allFiles().sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
         for (f in remaining) {
             if (total <= maxTotalBytes) break
-            if (f.name.contains("-${String.format(Locale.US, "%02d", segmentIndex)}.jsonl")) continue
+            if (f.name in currentNames) continue
             val len = f.length()
             if (runCatching { f.delete() }.getOrDefault(false)) total -= len
         }
+        if (total <= maxTotalBytes) return
+        // Hard cap: even active streams may be rotated out when total exceeds the configured cap.
+        val activeFiles = allFiles().sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
+        for (f in activeFiles) {
+            if (total <= maxTotalBytes) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                total -= len
+                streams.values.forEach { st ->
+                    if (st.currentFile?.name == f.name) {
+                        runCatching { st.writer?.close() }
+                        st.writer = null
+                        st.currentFile = null
+                        st.size = 0L
+                    }
+                }
+            }
+        }
     }
 
-    private fun currentFileGuess(): String = "events-$currentDay-${String.format(Locale.US, "%02d", segmentIndex)}.jsonl"
+    private fun writeMetaIfNeeded() {
+        if (metaWritten) return
+        synchronized(writeLock) {
+            if (metaWritten) return
+            runCatching {
+                dir.mkdirs()
+                val fields = LinkedHashMap<String, Any?>()
+                fields.putAll(metaFields)
+                fields["schemaVersion"] = 1
+                fields["createdAt"] = clock()
+                DiagnosticsMeta.write(dir, fields)
+            }.onFailure { reportWriteError(it) }
+            metaWritten = true
+            lastPruneAtMs = clock()
+        }
+    }
+
+    private fun prefixForSchema(schema: String): String {
+        val lower = schema.lowercase(Locale.ROOT)
+        return when {
+            lower.startsWith("scheduler-events") -> "scheduler-events"
+            lower.startsWith("probe-samples") -> "probe-samples"
+            lower.startsWith("decisions") -> "decisions"
+            lower.startsWith("network-events") -> "network-events"
+            lower.startsWith("health") -> "health"
+            else -> "events"
+        }
+    }
+
+    private fun formatLine(schema: String, event: String, fields: Map<String, Any?>): String {
+        val sanitized = DiagnosticsPrivacy.sanitize(fields, redactEndpoints) as? Map<String, Any?> ?: emptyMap()
+        val payload = LinkedHashMap<String, Any?>()
+        payload.putAll(sanitized.filterKeys { it !in headerKeys })
+        payload["v"] = 1
+        payload["schema"] = schema
+        payload["event"] = event
+        payload["ts"] = clock()
+        var line = JsonlDiagnosticsSink.toJson(payload)
+        if (line.toByteArray(Charsets.UTF_8).size > DiagnosticsPrivacy.MAX_EVENT_BYTES) {
+            val compact = LinkedHashMap(payload)
+            compact.entries
+                .filter { it.key !in headerKeys && it.value is String && (it.value as String).length > 64 }
+                .sortedByDescending { (it.value as String).length }
+                .forEach { (k, v) -> compact[k] = (v as String).take(64) + "..." }
+            line = JsonlDiagnosticsSink.toJson(compact)
+        }
+        if (line.toByteArray(Charsets.UTF_8).size > DiagnosticsPrivacy.MAX_EVENT_BYTES) {
+            val minimal = LinkedHashMap<String, Any?>()
+            minimal["v"] = 1
+            minimal["schema"] = schema
+            minimal["event"] = event
+            minimal["ts"] = clock()
+            minimal["truncated"] = true
+            minimal["originalBytes"] = line.length
+            line = JsonlDiagnosticsSink.toJson(minimal)
+        }
+        return line
+    }
+
+    private fun reportWriteError(t: Throwable) {
+        val count = writeErrors.incrementAndGet()
+        val now = clock()
+        if (now - lastErrorReportAtMs >= 10 * 60_000L) {
+            lastErrorReportAtMs = now
+            runCatching { onWriteError?.invoke(t) }
+            runCatching { System.err.println("vapk diagnostics write error ($count): ${t.javaClass.simpleName}") }
+        }
+    }
 
     private fun dayKey(ts: Long): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(ts))
 
     companion object {
         private val headerKeys = setOf("v", "schema", "event", "ts")
+    }
+}
+
+/** Safe local meta whitelist writer/reader. Never exports raw unknown or sensitive fields. */
+object DiagnosticsMeta {
+    private val allowedKeys = setOf(
+        "schemaVersion", "createdAt", "updatedAt", "platform", "appVersion",
+        "diagnosticsDeepEnabled", "deepWindowIncluded", "speedUrlKey", "latencyUrlKey",
+        "redactionApplied", "xrayIncluded",
+    )
+
+    fun write(dir: File, fields: Map<String, Any?>): Boolean = runCatching {
+        dir.mkdirs()
+        val safe = sanitizeMeta(fields)
+        val file = File(dir, "meta.json")
+        val tmp = File(dir, "meta.json.tmp")
+        tmp.writeText(JsonlDiagnosticsSink.toJson(safe))
+        try {
+            java.nio.file.Files.move(
+                tmp.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Throwable) {
+            tmp.copyTo(file, overwrite = true)
+            tmp.delete()
+        }
+    }.isSuccess
+
+    fun readSanitized(dir: File): Map<String, Any?>? = runCatching {
+        val file = File(dir, "meta.json")
+        if (!file.isFile) return null
+        val parsed = com.vapk.core.config.SimpleJson.parseObject(file.readText()) ?: return null
+        sanitizeMeta(parsed)
+    }.getOrNull()
+
+    private fun sanitizeMeta(fields: Map<*, *>): LinkedHashMap<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        for ((rawKey, rawValue) in fields) {
+            val key = rawKey?.toString() ?: continue
+            if (key !in allowedKeys) continue
+            val safe = DiagnosticsPrivacy.sanitize(rawValue, redactEndpoints = false) as? String
+            out[key] = safe ?: rawValue?.let { DiagnosticsPrivacy.sanitize(it, redactEndpoints = false) }
+        }
+        return out
     }
 }

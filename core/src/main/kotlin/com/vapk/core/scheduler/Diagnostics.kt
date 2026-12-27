@@ -11,14 +11,37 @@ fun interface DiagnosticsSink {
 object DiagnosticsPrivacy {
     /** Never persist these keys, even if a caller accidentally includes them. */
     private val forbiddenKeys = setOf(
-        "url", "subscriptionurl", "token", "uuid", "password", "cipher", "privatekey", "private_key",
-        "shortid", "short_id", "headers", "authorization", "cookie", "useragent", "user_agent",
-        "ssid", "bssid", "serial", "imei", "phone", "latencyurl", "speedurl",
+        "url", "subscriptionurl", "token", "uuid", "password", "passwd", "secret", "cipher",
+        "privatekey", "private_key", "shortid", "short_id", "headers", "wsheaders", "header",
+        "authorization", "cookie", "cookieheader", "useragent", "user_agent",
+        "ssid", "bssid", "serial", "imei", "phone", "latencyurl", "speedurl", "apikey", "api_key",
+    )
+    private val sensitiveKeyFragments = listOf(
+        "token", "secret", "password", "passwd", "authorization", "cookie", "uuid",
+        "privatekey", "private_key", "shortid", "short_id", "header", "apikey", "api_key",
     )
     private val urlRegex = Regex("""(?:https?|socks5h?)://\S+""", RegexOption.IGNORE_CASE)
-    private val tokenQueryRegex = Regex("""(?i)(token|key|secret|password|auth|uuid)=[^&\s]+""")
+    private val tokenQueryRegex = Regex("""(?i)(token|key|secret|password|passwd|auth|uuid|api[_-]?key)=[^&\s]+""")
+    private val uuidRegex = Regex("""(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b""")
+    private val bearerRegex = Regex("""(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}""")
+    private val headerLineRegex = Regex("""(?i)\b(authorization|cookie|proxy-authorization)\s*:\s*[^\r\n]+""")
+    private val longSecretHexRegex = Regex("""(?i)\b[0-9a-f]{32,}\b""")
     private const val MAX_TEXT_LENGTH = 256
     const val MAX_EVENT_BYTES = 8192
+
+    @Volatile
+    private var installSalt: String? = null
+
+    /** Local per-install salt used only for pseudonymous HMAC ids; never written to diagnostics. */
+    fun configureInstallSalt(salt: String?) {
+        installSalt = salt?.takeIf { it.isNotBlank() }
+    }
+
+    private fun isSensitiveKey(key: String): Boolean {
+        val lower = key.lowercase(Locale.ROOT)
+        if (lower in forbiddenKeys) return true
+        return sensitiveKeyFragments.any { lower.contains(it) }
+    }
 
     fun sanitize(value: Any?, redactEndpoints: Boolean = false): Any? = when (value) {
         null -> null
@@ -26,8 +49,8 @@ object DiagnosticsPrivacy {
             val out = LinkedHashMap<String, Any?>()
             for ((rawKey, rawValue) in value) {
                 val key = rawKey?.toString() ?: continue
-                if (key.lowercase(Locale.ROOT) in forbiddenKeys) continue
-                if (redactEndpoints && key.lowercase(Locale.ROOT) in setOf("endpoint", "nodename", "subscriptionname")) {
+                if (isSensitiveKey(key)) continue
+                if (redactEndpoints && key.lowercase(Locale.ROOT) in setOf("endpoint", "nodename", "subscriptionname", "server")) {
                     out[key] = rawValue?.toString()?.let { "redacted:${stableShortHash(it)}" }
                 } else {
                     out[key] = sanitize(rawValue, redactEndpoints)
@@ -43,14 +66,25 @@ object DiagnosticsPrivacy {
     }
 
     fun sanitizeText(text: String): String {
-        val redacted = tokenQueryRegex.replace(urlRegex.replace(text, "<url>")) { m ->
-            "${m.groupValues[1]}=<redacted>"
-        }
+        var redacted = urlRegex.replace(text, "<url>")
+        redacted = tokenQueryRegex.replace(redacted) { m -> "${m.groupValues[1]}=<redacted>" }
+        redacted = bearerRegex.replace(redacted) { m -> "${m.groupValues[1]} <redacted>" }
+        redacted = headerLineRegex.replace(redacted, "<header-redacted>")
+        redacted = uuidRegex.replace(redacted, "<uuid>")
+        redacted = longSecretHexRegex.replace(redacted, "<hex-redacted>")
         return if (redacted.length > MAX_TEXT_LENGTH) redacted.take(MAX_TEXT_LENGTH - 3) + "..." else redacted
     }
 
     fun stableShortHash(value: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        val salt = installSalt
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        val digest = if (salt != null) {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(javax.crypto.spec.SecretKeySpec(salt.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            mac.doFinal(bytes)
+        } else {
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        }
         return digest.take(6).joinToString("") { String.format(Locale.US, "%02x", it) }
     }
 }

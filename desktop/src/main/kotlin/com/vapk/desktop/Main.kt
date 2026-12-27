@@ -382,6 +382,20 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             JOptionPane.showMessageDialog(this, "诊断数据已清除", "诊断", JOptionPane.INFORMATION_MESSAGE)
         })
         advancedPanel.add(Ui.spacer(4))
+        advancedPanel.add(Ui.fullButton("开始深度诊断（15分钟，仅当前节点）") {
+            JOptionPane.showMessageDialog(
+                this,
+                DesktopController.startDeepDiagnostics(),
+                "深度诊断",
+                JOptionPane.INFORMATION_MESSAGE,
+            )
+        })
+        advancedPanel.add(Ui.spacer(4))
+        advancedPanel.add(Ui.fullButton("停止深度诊断") {
+            DesktopController.stopDeepDiagnostics()
+            JOptionPane.showMessageDialog(this, "已停止深度诊断", "深度诊断", JOptionPane.INFORMATION_MESSAGE)
+        })
+        advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(ruleUpdatedLabel)
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("更新分流规则") { DesktopController.updateRules() })

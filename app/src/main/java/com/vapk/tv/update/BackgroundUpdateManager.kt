@@ -325,6 +325,28 @@ object BackgroundUpdateManager {
 
     fun isSchedulerActive(): Boolean = schedulerActive
 
+    fun startDeepDiagnostics(): String {
+        val prefs = AppRepository.loadPreferences()
+        if (!prefs.diagnosticsEnabled || !prefs.diagnosticsDeepEnabled) {
+            return "请先在高级设置中开启“诊断日志”和“深度诊断抓取”"
+        }
+        val state = VapkRuntime.state()
+        if (!state.connected) return "请先连接 Vapk 后再开始深度诊断"
+        val subId = state.subscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return "当前没有活动订阅"
+        val nodeKey = state.activeNodeKey
+        schedulerExecutor.execute {
+            runCatching { schedulerCoordinator.startDeepWindow(System.currentTimeMillis(), nodeKey) }
+        }
+        schedulerTick(VapkRuntime.context(), subId)
+        return "已开始 15 分钟深度诊断（每 2 分钟采样当前节点，自动停止）"
+    }
+
+    fun stopDeepDiagnostics() {
+        schedulerExecutor.execute {
+            runCatching { schedulerCoordinator.stopDeepWindow("manual") }
+        }
+    }
+
     fun cancelScheduler(reason: String) {
         runCatching { schedulerCoordinator.cancelCurrent(reason) }
     }

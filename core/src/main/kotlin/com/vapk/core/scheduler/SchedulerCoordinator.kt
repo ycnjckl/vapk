@@ -97,7 +97,7 @@ interface SchedulerProbeAdapter : ProbeSessionFactory
  * single-flight ROUTINE/CONFIRM slots, switching and diagnostics; platform layers only provide
  * timers, network state, storage and runtime switching.
  */
-class SchedulerCoordinator(
+public class SchedulerCoordinator(
     private val store: RefreshStore,
     private val stateStore: SchedulerStateStore,
     private val runtime: RefreshRuntime,
@@ -113,6 +113,170 @@ class SchedulerCoordinator(
 ) {
     @Volatile
     private var activeSignal: CancellationSignal? = null
+    @Volatile
+    private var deepUntilWallMs: Long = 0L
+    @Volatile
+    private var deepNodeKey: String? = null
+    private var deepLastSampleAtMs: Long = 0L
+    private var deepBytes: Long = 0L
+    private var deepSamples: Int = 0
+
+    fun isDeepActive(nowMs: Long = System.currentTimeMillis()): Boolean = deepUntilWallMs > nowMs
+
+    @Synchronized
+    fun startDeepWindow(nowMs: Long, nodeKey: String?, durationMinutes: Int = policy.deepWindowMinutes): Boolean {
+        val key = nodeKey ?: runtime.activeNodeKey() ?: return false
+        deepUntilWallMs = nowMs + durationMinutes.coerceAtLeast(1) * 60_000L
+        deepNodeKey = key
+        deepLastSampleAtMs = 0L
+        deepBytes = 0L
+        deepSamples = 0
+        emit(
+            "scheduler-events/1", "deep_window_started",
+            mapOf(
+                "nodeId" to DiagnosticsPrivacy.stableShortHash(key),
+                "durationMinutes" to durationMinutes,
+                "untilWallMs" to deepUntilWallMs,
+            ),
+        )
+        return true
+    }
+
+    @Synchronized
+    fun stopDeepWindow(reason: String) {
+        if (deepUntilWallMs <= 0L && deepNodeKey == null) return
+        val bytes = deepBytes
+        val samples = deepSamples
+        val nodeKey = deepNodeKey
+        deepUntilWallMs = 0L
+        deepNodeKey = null
+        deepLastSampleAtMs = 0L
+        emit(
+            "scheduler-events/1", "deep_window_stopped",
+            mapOf(
+                "reason" to reason,
+                "bytesUsed" to bytes,
+                "samples" to samples,
+                "nodeId" to nodeKey?.let { DiagnosticsPrivacy.stableShortHash(it) }.orEmpty(),
+            ),
+        )
+    }
+
+    private fun handleDeepWindow(input: SchedulerTickInput, sub: com.vapk.core.model.SubscriptionConfig): SchedulerTickResult? {
+        if (deepUntilWallMs <= 0L) return null
+        val now = input.nowWallMs
+        if (now >= deepUntilWallMs) {
+            stopDeepWindow("expired")
+            return null
+        }
+        val activeKey = runtime.activeNodeKey() ?: snapshotActiveKeyForDeep()
+        if (activeKey == null || activeKey != deepNodeKey) {
+            stopDeepWindow("active_node_changed")
+            return null
+        }
+        if (input.isMetered && !policy.deepAllowedOnMetered) {
+            stopDeepWindow("metered")
+            return SchedulerTickResult("deep_stopped_metered")
+        }
+        if (input.isRoaming && !policy.deepAllowedOnRoaming) {
+            stopDeepWindow("roaming")
+            return SchedulerTickResult("deep_stopped_roaming")
+        }
+        // DEEP window pauses regular probes and samples the current node every 2 minutes.
+        val due = deepLastSampleAtMs == 0L || now - deepLastSampleAtMs >= policy.deepSampleIntervalMs
+        if (due) {
+            val reserve = policy.deepSampleBytes + policy.requestOverheadBytes
+            if (!engineCanAfford(sub, reserve, input)) {
+                stopDeepWindow("budget")
+                return SchedulerTickResult("deep_stopped_budget")
+            }
+            val key = deepNodeKey ?: return null
+            val snapshot = lastLoadedSnapshot ?: SchedulerSnapshot.create(input.subscriptionId, input.profileId, now)
+            val node = snapshot.candidates[key]?.node ?: store.loadNodeCatalog(input.subscriptionId).nodes.firstOrNull { it.uniqueKey() == key }
+            if (node == null) {
+                stopDeepWindow("active_node_missing")
+                return SchedulerTickResult("deep_stopped_node_missing")
+            }
+            val ok = runDeepSample(node, key, snapshot, sub, input)
+            if (!ok) {
+                stopDeepWindow("probe_failed")
+                return SchedulerTickResult("deep_probe_failed")
+            }
+            deepLastSampleAtMs = now
+            deepSamples += 1
+            return SchedulerTickResult("deep_sample")
+        }
+        return SchedulerTickResult("deep_waiting")
+    }
+
+    private fun snapshotActiveKeyForDeep(): String? = lastLoadedSnapshot?.activeNodeKey
+
+    private fun engineCanAfford(
+        sub: com.vapk.core.model.SubscriptionConfig,
+        reserveBytes: Long,
+        input: SchedulerTickInput,
+    ): Boolean {
+        val snapshot = lastLoadedSnapshot ?: return !sub.quotaLimited
+        return engine.canAfford(
+            snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, reserveBytes,
+            input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId,
+        )
+    }
+
+    private fun runDeepSample(
+        node: com.vapk.core.model.ProxyNode,
+        nodeKey: String,
+        snapshot: SchedulerSnapshot,
+        sub: com.vapk.core.model.SubscriptionConfig,
+        input: SchedulerTickInput,
+    ): Boolean {
+        val prefs = preferencesProvider()
+        val signal = CancellationSignal()
+        activeSignal = signal
+        val session = try {
+            probeFactory.open(listOf(node), prefs)
+        } catch (t: Throwable) {
+            if (activeSignal === signal) activeSignal = null
+            emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "deep", "error" to t.javaClass.simpleName))
+            return false
+        }
+        return try {
+            val res = session.probeRoutine(node, signal)
+            val bytes = if (res.complete) res.bytesRead else 0L
+            engine.chargeBudget(
+                snapshot, res.bytesRead, wasRequestSent = true,
+                nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
+                localDayKey = input.localDayKey, bootId = input.bootId,
+            )
+            deepBytes += res.bytesRead.coerceAtLeast(0L) + policy.requestOverheadBytes
+            emit(
+                "probe-samples/1", "probe_sample",
+                mapOf(
+                    "slotId" to "deep-${input.nowWallMs}",
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(nodeKey),
+                    "nodeName" to node.name,
+                    "testKind" to "DEEP_DIAGNOSTIC",
+                    "speedMbps" to res.score.speedMbps,
+                    "latencyMs" to res.metrics.latencyMs,
+                    "bytesRead" to bytes,
+                    "status" to res.status,
+                    "errorClass" to res.errorClass.name,
+                    "environment" to res.environment.name,
+                    "outcome" to if (res.complete) "COMMITTED" else "DISCARDED_ABORTED",
+                ),
+            )
+            res.complete
+        } catch (t: Throwable) {
+            emit("scheduler-events/1", "deep_sample_failed", mapOf("error" to t.javaClass.simpleName))
+            false
+        } finally {
+            runCatching { session.close() }
+            if (activeSignal === signal) activeSignal = null
+        }
+    }
+
+    @Volatile
+    private var lastLoadedSnapshot: SchedulerSnapshot? = null
 
     fun cancelCurrent(reason: String) {
         activeSignal?.cancel()
@@ -139,11 +303,17 @@ class SchedulerCoordinator(
             }
         }
         if (!input.connected) {
+            stopDeepWindow("vpn_disconnected")
             engine.updateState(snapshot, SchedulerState.IDLE, null, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)
             return SchedulerTickResult("idle_disconnected")
         }
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+        lastLoadedSnapshot = snapshot
+        handleDeepWindow(input, sub)?.let { deepResult ->
+            stateStore.saveSchedulerSnapshot(snapshot)
+            return deepResult
+        }
         if (input.isRoaming) {
             engine.updateState(snapshot, SchedulerState.PAUSED, HoldReason.ROAMING_LIMIT, input.nowWallMs)
             stateStore.saveSchedulerSnapshot(snapshot)

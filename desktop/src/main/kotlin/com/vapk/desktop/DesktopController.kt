@@ -311,6 +311,28 @@ object DesktopController {
         }
     }
 
+    fun startDeepDiagnostics(): String {
+        val prefs = DesktopStore.loadPrefs()
+        if (!prefs.diagnosticsEnabled || !prefs.diagnosticsDeepEnabled) {
+            return "请先在高级设置中开启“诊断日志”和“深度诊断抓取”"
+        }
+        val state = DesktopRuntime.state()
+        if (!state.running) return "请先连接 Vapk 后再开始深度诊断"
+        val nodeKey = state.activeNodeKey ?: return "当前没有活动节点"
+        schedulerExecutor.execute {
+            runCatching { schedulerCoordinator.startDeepWindow(System.currentTimeMillis(), nodeKey) }
+        }
+        val sub = DesktopStore.activeSubscription()
+        if (sub != null) schedulerTick(sub.id)
+        return "已开始 15 分钟深度诊断（每 2 分钟采样当前节点，自动停止）"
+    }
+
+    fun stopDeepDiagnostics() {
+        schedulerExecutor.execute {
+            runCatching { schedulerCoordinator.stopDeepWindow("manual") }
+        }
+    }
+
     fun cancelScheduler(reason: String) {
         runCatching { schedulerCoordinator.cancelCurrent(reason) }
     }

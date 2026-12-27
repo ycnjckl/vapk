@@ -131,6 +131,17 @@ class SettingsActivity : Activity() {
             com.vapk.core.scheduler.DiagnosticsExporter.clearAll(java.io.File(filesDir, "diagnostics"))
             Toast.makeText(this, "诊断数据已清除", Toast.LENGTH_SHORT).show()
         })
+        advancedContainer.addView(UiKit.actionButton(this, "开始深度诊断（15分钟，仅当前节点）") {
+            Toast.makeText(
+                this,
+                com.vapk.tv.update.BackgroundUpdateManager.startDeepDiagnostics(),
+                Toast.LENGTH_LONG,
+            ).show()
+        })
+        advancedContainer.addView(UiKit.actionButton(this, "停止深度诊断") {
+            com.vapk.tv.update.BackgroundUpdateManager.stopDeepDiagnostics()
+            Toast.makeText(this, "已停止深度诊断", Toast.LENGTH_SHORT).show()
+        })
         advancedContainer.addView(UiKit.actionButton(this, "查看诊断日志") { showXrayLogs() })
 
         root.addView(UiKit.dividerSpace(this, 12))

@@ -25,8 +25,12 @@ data class HttpProbeResult(
     val responseDurationMs: Long = 0L,
     /** Declared Content-Length, or -1 when absent/invalid. */
     val contentLength: Long = -1L,
-    /** True when the server ended the body before its declared Content-Length. */
+    /** True when the server ended the body before its declared Content-Length / terminal chunk. */
     val truncatedByServer: Boolean = false,
+    /** True when the probe stopped because it reached the requested client sample cap. */
+    val truncatedByLimit: Boolean = false,
+    /** Number of HTTP redirect hops followed before the final response. */
+    val redirectCount: Int = 0,
 )
 
 /**
@@ -59,13 +63,13 @@ object SocksHttpClient {
                 if (hop == 3) {
                     return HttpProbeResult(
                         r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
-                        r.contentLength, r.truncatedByServer,
+                        r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
                     )
                 }
             } else {
                 return HttpProbeResult(
                     r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
-                    r.contentLength, r.truncatedByServer,
+                    r.contentLength, r.truncatedByServer, r.truncatedByLimit, redirectCount = hop,
                 )
             }
         }
@@ -82,6 +86,7 @@ object SocksHttpClient {
         val responseDurationMs: Long = 0L,
         val contentLength: Long = -1L,
         val truncatedByServer: Boolean = false,
+        val truncatedByLimit: Boolean = false,
     )
 
     private fun requestOnce(
@@ -190,6 +195,7 @@ object SocksHttpClient {
             val status = parts.getOrNull(1)?.toIntOrNull() ?: throw IOException("bad HTTP status: $statusLine")
             var contentLength = -1L
             var location: String? = null
+            var chunked = false
             while (true) {
                 val line = readLine(dataIn)
                 if (line.isEmpty()) break
@@ -199,6 +205,7 @@ object SocksHttpClient {
                     val value = line.substring(idx + 1).trim()
                     if (name == "content-length") contentLength = value.toLongOrNull() ?: -1L
                     if (name == "location") location = value
+                    if (name == "transfer-encoding" && value.lowercase().contains("chunked")) chunked = true
                 }
             }
             if (!readBody) {
@@ -213,36 +220,97 @@ object SocksHttpClient {
                 val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
                 return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs, contentLength = contentLength)
             }
-            val limit = when {
-                maxBodyBytes > 0 && contentLength > 0 -> minOf(maxBodyBytes, contentLength)
-                maxBodyBytes > 0 -> maxBodyBytes
-                else -> Long.MAX_VALUE
-            }
             val bodyOut = if (captureBody) ByteArrayOutputStream() else null
             val bodyStarted = System.nanoTime()
             val buf = ByteArray(16 * 1024)
             var total = 0L
-            while (total < limit) {
-                socket.soTimeout = remainingMs()
-                val want = minOf(buf.size.toLong(), limit - total).toInt()
-                val n = dataIn.read(buf, 0, want)
-                if (n < 0) break
-                if (bodyOut != null) bodyOut.write(buf, 0, n)
-                total += n
+            var hitClientCap = false
+            var truncatedByServer = false
+            if (chunked) {
+                var finished = false
+                var malformed = false
+                outer@ while (true) {
+                    if (maxBodyBytes > 0 && total >= maxBodyBytes) {
+                        hitClientCap = true
+                        break
+                    }
+                    val sizeLine = readLine(dataIn)
+                    if (sizeLine.isEmpty()) {
+                        truncatedByServer = true
+                        break
+                    }
+                    val chunkSize = sizeLine.substringBefore(';').trim().toLongOrNull(16)
+                    if (chunkSize == null || chunkSize < 0L) {
+                        malformed = true
+                        break
+                    }
+                    if (chunkSize == 0L) {
+                        // Consume optional trailers up to the terminating blank line.
+                        while (true) {
+                            val trailer = readLine(dataIn)
+                            if (trailer.isEmpty()) break
+                        }
+                        finished = true
+                        break
+                    }
+                    var remainingChunk = chunkSize
+                    while (remainingChunk > 0L) {
+                        socket.soTimeout = remainingMs()
+                        val capRemaining = if (maxBodyBytes > 0) maxBodyBytes - total else Long.MAX_VALUE
+                        if (capRemaining <= 0L) {
+                            hitClientCap = true
+                            break@outer
+                        }
+                        val want = minOf(buf.size.toLong(), remainingChunk, capRemaining).toInt()
+                        val n = dataIn.read(buf, 0, want)
+                        if (n < 0) {
+                            truncatedByServer = true
+                            break@outer
+                        }
+                        if (bodyOut != null) bodyOut.write(buf, 0, n)
+                        total += n
+                        remainingChunk -= n
+                    }
+                    if (maxBodyBytes > 0 && total >= maxBodyBytes) {
+                        hitClientCap = true
+                        break
+                    }
+                    // Consume CRLF after chunk payload; EOF here means truncation.
+                    val cr = dataIn.read()
+                    val lf = if (cr >= 0) dataIn.read() else -1
+                    if (cr != '\r'.code || lf != '\n'.code) {
+                        truncatedByServer = true
+                        break
+                    }
+                }
+                if (!hitClientCap && !finished) truncatedByServer = true
+            } else {
+                val limit = when {
+                    maxBodyBytes > 0 && contentLength > 0 -> minOf(maxBodyBytes, contentLength)
+                    maxBodyBytes > 0 -> maxBodyBytes
+                    else -> Long.MAX_VALUE
+                }
+                while (total < limit) {
+                    socket.soTimeout = remainingMs()
+                    val want = minOf(buf.size.toLong(), limit - total).toInt()
+                    val n = dataIn.read(buf, 0, want)
+                    if (n < 0) break
+                    if (bodyOut != null) bodyOut.write(buf, 0, n)
+                    total += n
+                }
+                hitClientCap = maxBodyBytes > 0 && total >= maxBodyBytes
+                truncatedByServer = contentLength > 0 && total < contentLength && !hitClientCap
             }
             val ended = System.nanoTime()
             val elapsed = (ended - started) / 1_000_000L
             val bodyMs = if (total > 0L) ((ended - bodyStarted) / 1_000_000L).coerceAtLeast(1L) else 0L
             val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
             val body = bodyOut?.toByteArray()?.toString(StandardCharsets.UTF_8)
-            // Client cap reached before Content-Length is a valid success (we asked for a sample);
-            // ending short of a declared Content-Length with no cap hit is a server truncation.
-            val hitClientCap = maxBodyBytes > 0 && total >= maxBodyBytes
-            val truncatedByServer = contentLength > 0 && total < contentLength && !hitClientCap
             return RawResult(
                 status, total, elapsed, location, body, bodyMs, responseMs,
                 contentLength = contentLength,
                 truncatedByServer = truncatedByServer,
+                truncatedByLimit = hitClientCap,
             )
         } catch (e: Throwable) {
             if (signal?.isCancelled == true) throw ProbeCancelledException()

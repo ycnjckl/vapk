@@ -164,6 +164,7 @@ object SchedulerSnapshotCodec {
         "complete" to s.complete,
         "expectedBytes" to s.expectedBytes,
         "truncatedByServer" to s.truncatedByServer,
+        "truncatedByLimit" to s.truncatedByLimit,
     )
 
     private fun fromMap(m: Map<String, Any?>): SchedulerSnapshot {
@@ -317,6 +318,7 @@ object SchedulerSnapshotCodec {
             complete = m["complete"] != false,
             expectedBytes = asLong(m["expectedBytes"]) ?: 0L,
             truncatedByServer = m["truncatedByServer"] == true,
+            truncatedByLimit = m["truncatedByLimit"] == true,
         )
     }
 

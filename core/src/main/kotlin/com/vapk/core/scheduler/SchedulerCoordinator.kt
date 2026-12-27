@@ -361,7 +361,8 @@ public class SchedulerCoordinator(
         input: SchedulerTickInput,
     ) {
         // Charge actual bytes plus one overhead unit per request attempt (latency + each speed try).
-        val extraOverhead = policy.requestOverheadBytes * result.attempts.coerceAtLeast(1).toLong()
+        val extraOverhead = policy.requestOverheadBytes *
+            (result.attempts.coerceAtLeast(1) + result.redirectCount.coerceAtLeast(0)).toLong()
         engine.chargeBudget(
             snapshot,
             result.bytesRead + extraOverhead,
@@ -420,7 +421,9 @@ public class SchedulerCoordinator(
                     "expectedBytes" to policy.deepSampleBytes,
                     "contentLength" to res.contentLength,
                     "truncatedByServer" to res.truncatedByServer,
+                    "truncatedByLimit" to res.truncatedByLimit,
                     "attempts" to res.attempts,
+                    "redirectCount" to res.redirectCount,
                     "status" to res.status,
                     "bodyMs" to res.bodyDurationMs,
                     "responseMs" to res.responseDurationMs,
@@ -1632,7 +1635,9 @@ public class SchedulerCoordinator(
         "sampleBytes" to sample.sampleBytes,
         "contentLength" to result.contentLength,
         "truncatedByServer" to result.truncatedByServer,
+        "truncatedByLimit" to result.truncatedByLimit,
         "attempts" to result.attempts,
+        "redirectCount" to result.redirectCount,
         "status" to sample.status,
         "errorClass" to result.errorClass.name,
         "environment" to result.environment.name,
@@ -1686,6 +1691,7 @@ public class SchedulerCoordinator(
             complete = ok,
             expectedBytes = sampleBytes,
             truncatedByServer = result.truncatedByServer,
+            truncatedByLimit = result.truncatedByLimit,
         )
     }
 

@@ -22,5 +22,7 @@ data class ProbeResult(
     val expectedBytes: Long = 0L,
     val contentLength: Long = -1L,
     val truncatedByServer: Boolean = false,
+    val truncatedByLimit: Boolean = false,
     val attempts: Int = 1,
+    val redirectCount: Int = 0,
 )

@@ -101,7 +101,9 @@ class SharedProbeSession(
         var responseMs = 0L
         var contentLength = -1L
         var truncatedByServer = false
+        var truncatedByLimit = false
         var attemptsUsed = 1
+        var redirects = 0
         var errorClass = ErrorClass.NONE
         var error: String? = null
         val metrics: NodeTestMetrics
@@ -132,6 +134,8 @@ class SharedProbeSession(
                     responseMs = res.responseDurationMs
                     contentLength = res.contentLength
                     truncatedByServer = res.truncatedByServer
+                    truncatedByLimit = res.truncatedByLimit
+                    redirects = res.redirectCount
                     if (res.status in 200..299 && res.bytesRead > 0L && !res.truncatedByServer) {
                         measuredDurationMs = ProbeCalculator.transferDurationMs(
                             bytesRead = res.bytesRead,
@@ -160,6 +164,8 @@ class SharedProbeSession(
                     responseMs = 0L
                     contentLength = -1L
                     truncatedByServer = false
+                    truncatedByLimit = false
+                    redirects = 0
                     errorClass = when {
                         t is ProbeCancelledException || signal?.isCancelled == true -> ErrorClass.CANCELLED
                         t is SocketTimeoutException -> ErrorClass.TIMEOUT_TRANSFER
@@ -197,7 +203,9 @@ class SharedProbeSession(
             expectedBytes = downloadBytes,
             contentLength = contentLength,
             truncatedByServer = truncatedByServer,
+            truncatedByLimit = truncatedByLimit,
             attempts = attemptsUsed,
+            redirectCount = redirects,
         )
     }
 

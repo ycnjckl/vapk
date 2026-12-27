@@ -137,6 +137,7 @@ data class NodeSample(
     val complete: Boolean = true,
     val expectedBytes: Long = sampleBytes,
     val truncatedByServer: Boolean = false,
+    val truncatedByLimit: Boolean = false,
 ) {
     val speedSampleValid: Boolean
         get() = outcome == SampleOutcome.COMMITTED &&

@@ -215,6 +215,31 @@ object AppRepository {
         saveSubscriptions(list)
     }
 
+    /** URL/credential changed: drop all derived pools/scores/catalog/scheduler snapshots for this sub. */
+    @Synchronized
+    fun resetSubscriptionSources(id: String) {
+        runCatching { profileDir(id).deleteRecursively() }
+        poolFile(id).delete()
+        val editor = prefs.edit()
+            .remove(KEY_POOL_PREFIX + id)
+            .remove(KEY_SCORES_PREFIX + id)
+            .remove(KEY_MANUAL_NODE_PREFIX + id)
+            .remove(KEY_LAST_UPDATE_PREFIX + id)
+            .remove(KEY_LAST_GOOD_PREFIX + id)
+            .remove("test_date_$id")
+            .remove("test_bytes_$id")
+        val scoresPrefix = "$KEY_SCORES_PREFIX${id}_"
+        val lastUpdatePrefix = "$KEY_LAST_UPDATE_PREFIX${id}_"
+        prefs.all.keys.forEach { key ->
+            if (key.startsWith(scoresPrefix) && NetworkProfile.isValidId(key.removePrefix(scoresPrefix))) {
+                editor.remove(key)
+            } else if (key.startsWith(lastUpdatePrefix) && NetworkProfile.isValidId(key.removePrefix(lastUpdatePrefix))) {
+                editor.remove(key)
+            }
+        }
+        editor.apply()
+    }
+
     @Synchronized
     fun deleteSubscription(id: String) {
         schedulerStateStore().tombstoneSubscription(id)

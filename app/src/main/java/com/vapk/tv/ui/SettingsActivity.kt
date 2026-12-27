@@ -266,6 +266,29 @@ class SettingsActivity : Activity() {
             allowActiveCalibration = allowActiveCalibration.isChecked,
         )
         AppRepository.savePreferences(p)
+        val changedKeys = ArrayList<String>()
+        if (old.autoStart != p.autoStart) changedKeys.add("autoStart")
+        if (old.autoConnect != p.autoConnect) changedKeys.add("autoConnect")
+        if (old.autoSelect != p.autoSelect) changedKeys.add("autoSelect")
+        if (old.refreshIntervalMinutes != p.refreshIntervalMinutes) changedKeys.add("refreshIntervalMinutes")
+        if (old.testConcurrency != p.testConcurrency) changedKeys.add("testConcurrency")
+        if (old.speedTestBytes != p.speedTestBytes) changedKeys.add("speedTestBytes")
+        if (old.latencyTestUrl != p.latencyTestUrl) changedKeys.add("latencyTestUrl")
+        if (old.speedTestUrl != p.speedTestUrl) changedKeys.add("speedTestUrl")
+        if (old.gfwlistUrl != p.gfwlistUrl) changedKeys.add("gfwlistUrl")
+        if (old.geositeUrl != p.geositeUrl) changedKeys.add("geositeUrl")
+        if (old.diagnosticsEnabled != p.diagnosticsEnabled) changedKeys.add("diagnosticsEnabled")
+        if (old.diagnosticsDeepEnabled != p.diagnosticsDeepEnabled) changedKeys.add("diagnosticsDeepEnabled")
+        if (old.allowActiveCalibration != p.allowActiveCalibration) changedKeys.add("allowActiveCalibration")
+        com.vapk.tv.update.BackgroundUpdateManager.emitDiagnostic(
+            "scheduler-events/1", "settings_changed",
+            mapOf(
+                "changedKeys" to changedKeys,
+                "diagnosticsEnabled" to p.diagnosticsEnabled,
+                "diagnosticsDeepEnabled" to p.diagnosticsDeepEnabled,
+                "allowActiveCalibration" to p.allowActiveCalibration,
+            ),
+        )
         if (!p.diagnosticsEnabled) {
             com.vapk.tv.update.BackgroundUpdateManager.stopDeepDiagnostics()
         }

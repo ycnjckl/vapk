@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import com.vapk.core.config.XrayBuildRequest
 import com.vapk.core.config.XrayBuildResult
@@ -96,6 +97,18 @@ class VapkVpnService : VpnService() {
             val fingerprint = (metered.hashCode() shl 1) xor roaming.hashCode()
             if (fingerprint == lastNetworkFingerprint) return
             lastNetworkFingerprint = fingerprint
+            BackgroundUpdateManager.emitDiagnostic(
+                "network-events/1", "network_event",
+                mapOf(
+                    "source" to "android_callback",
+                    "transport" to (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) "wifi" else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) "cellular" else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) "ethernet" else "other"),
+                    "validated" to true,
+                    "metered" to metered,
+                    "roaming" to roaming,
+                    "resolutionStatus" to "RESOLVED",
+                    "callbackKind" to "capabilities_changed",
+                ),
+            )
             if (metered || roaming) BackgroundUpdateManager.cancelScheduler("network_changed")
         }
         val subId = activeSubscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return
@@ -106,6 +119,15 @@ class VapkVpnService : VpnService() {
     private fun notifyNetworkLost() {
         lastNetworkFingerprint = null
         if (stopping || !isConnected()) return
+        BackgroundUpdateManager.emitDiagnostic(
+            "network-events/1", "network_event",
+            mapOf(
+                "source" to "android_callback",
+                "callbackKind" to "lost",
+                "resolutionStatus" to "NO_NETWORK",
+                "validated" to false,
+            ),
+        )
         BackgroundUpdateManager.cancelScheduler("network_lost")
     }
 
@@ -638,7 +660,10 @@ class VapkVpnService : VpnService() {
                 // CPU/network and can make the active-path check look temporarily dead, which used
                 // to switch nodes mid-refresh using the stale pool and show contradictory UI text.
                 if (VapkRuntime.state().updateRunning || BackgroundUpdateManager.isRefreshActive()) return@scheduleWithFixedDelay
+                val healthStarted = SystemClock.elapsedRealtime()
                 val healthy = ActivePathChecker.check(3000)
+                val healthDurationMs = (SystemClock.elapsedRealtime() - healthStarted).coerceAtLeast(0L)
+                var healthAction = "none"
                 if (healthy) {
                     healthFailures = 0
                 } else {
@@ -647,10 +672,12 @@ class VapkVpnService : VpnService() {
                     val fallbackKey = tryOrderedPoolFailover(subscriptionId, profileId, activeNodeKey)
                     if (fallbackKey != null) {
                         healthFailures = 0
+                        healthAction = "failover_started"
                     } else {
                         healthFailures += 1
                         if (healthFailures >= 2) {
                             healthFailures = 0
+                            healthAction = "refresh_requested"
                             BackgroundUpdateManager.refreshWithCooldown(
                                 applicationContext,
                                 subscriptionId,
@@ -659,6 +686,17 @@ class VapkVpnService : VpnService() {
                         }
                     }
                 }
+                BackgroundUpdateManager.emitDiagnostic(
+                    "health/1", "active_health",
+                    mapOf(
+                        "healthy" to healthy,
+                        "latencyMs" to healthDurationMs,
+                        "timeoutMs" to 3000,
+                        "consecutiveFailures" to healthFailures,
+                        "action" to healthAction,
+                        "duringProbeWindow" to false,
+                    ),
+                )
                 BackgroundUpdateManager.maybeRefreshIfStale(subscriptionId)
             } catch (_: Throwable) {
             }

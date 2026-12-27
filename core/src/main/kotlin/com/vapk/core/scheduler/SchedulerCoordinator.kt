@@ -290,6 +290,24 @@ public class SchedulerCoordinator(
 
     private fun snapshotActiveKeyForDeep(): String? = lastLoadedSnapshot?.activeNodeKey
 
+    private fun chargeProbeResult(
+        snapshot: SchedulerSnapshot,
+        result: ProbeResult,
+        input: SchedulerTickInput,
+    ) {
+        // Charge actual bytes plus one overhead unit per request attempt (latency + each speed try).
+        val extraOverhead = policy.requestOverheadBytes * result.attempts.coerceAtLeast(1).toLong()
+        engine.chargeBudget(
+            snapshot,
+            result.bytesRead + extraOverhead,
+            wasRequestSent = true,
+            nowWallMs = input.nowWallMs,
+            nowElapsedMs = input.nowElapsedMs,
+            localDayKey = input.localDayKey,
+            bootId = input.bootId,
+        )
+    }
+
     private fun engineCanAfford(
         sub: com.vapk.core.model.SubscriptionConfig,
         reserveBytes: Long,
@@ -322,11 +340,7 @@ public class SchedulerCoordinator(
         return try {
             val res = session.probeRoutine(node, signal)
             val bytes = res.bytesRead.coerceAtLeast(0L)
-            engine.chargeBudget(
-                snapshot, res.bytesRead, wasRequestSent = true,
-                nowWallMs = input.nowWallMs, nowElapsedMs = input.nowElapsedMs,
-                localDayKey = input.localDayKey, bootId = input.bootId,
-            )
+            chargeProbeResult(snapshot, res, input)
             deepBytes += res.bytesRead.coerceAtLeast(0L) + policy.requestOverheadBytes
             emit(
                 "probe-samples/1", "probe_sample",
@@ -669,7 +683,7 @@ public class SchedulerCoordinator(
         var best: Pair<String, ProbeResult>? = null
         for ((key, res) in results) {
             val cand = snapshot.candidates[key] ?: continue
-            engine.chargeBudget(snapshot, res.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            chargeProbeResult(snapshot, res, input)
             val token = snapshot.slotCounter + 1L
             snapshot.slotCounter = token
             val slotId = "boot-$token"
@@ -983,7 +997,7 @@ public class SchedulerCoordinator(
         }
         return try {
             val res = session.probeRoutine(cand.node, signal)
-            engine.chargeBudget(snapshot, res.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            chargeProbeResult(snapshot, res, input)
             val token = snapshot.slotCounter + 1L
             snapshot.slotCounter = token
             val slotId = "cal-$token"
@@ -1228,6 +1242,7 @@ public class SchedulerCoordinator(
         input: SchedulerTickInput,
         jitter: Long,
     ): SchedulerTickResult {
+        val selectionAtStart = snapshot.selectionVersion
         val candidate = snapshot.candidates[plan.nodeKey]
             ?: run {
                 engine.completeSlot(snapshot, input.nowWallMs, jitter)
@@ -1291,7 +1306,7 @@ public class SchedulerCoordinator(
             val wasQuarantined = candidate.isQuarantined(input.nowWallMs)
             val routine = session.probeRoutine(candidate.node, signal)
             val routineSample = toSample(snapshot, plan, routine, SampleKind.ROUTINE, policy.routineSampleBytes, candidate, input.nowWallMs)
-            engine.chargeBudget(snapshot, routine.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+            chargeProbeResult(snapshot, routine, input)
             val canConfirm = engine.canAfford(snapshot, sub.quotaLimited, sub.dailyTestBudgetMb, policy.confirmReserveBytes, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
             val routineResult = engine.recordSample(
                 snapshot,
@@ -1324,7 +1339,7 @@ public class SchedulerCoordinator(
                 val confirmWasQuarantined = candidate.isQuarantined(input.nowWallMs)
                 val confirm = session.probeConfirm(candidate.node, signal)
                 val confirmSample = toSample(snapshot, plan, confirm, SampleKind.CONFIRM, policy.confirmSampleBytes, candidate, input.nowWallMs)
-                engine.chargeBudget(snapshot, confirm.bytesRead, true, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
+                chargeProbeResult(snapshot, confirm, input)
                 val confirmResult = engine.recordSample(
                     snapshot,
                     confirmSample,
@@ -1389,7 +1404,18 @@ public class SchedulerCoordinator(
                 "mode" to if (autoSelect) "auto" else "manual",
             ),
         )
-        if (decision.accepted) {
+        if (decision.accepted && snapshot.selectionVersion != selectionAtStart) {
+            decisionOutcome = "STALE_SELECTION"
+            emit(
+                "decisions/1", "switch_result",
+                mapOf(
+                    "result" to "STALE_SELECTION",
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                    "selectionVersionBefore" to selectionAtStart,
+                    "selectionVersionAfter" to snapshot.selectionVersion,
+                ),
+            )
+        } else if (decision.accepted) {
             val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
             val ok = runCatching { runtime.switchToNode(input.subscriptionId, input.profileId, pool, plan.nodeKey) }.getOrDefault(false)
             engine.recordSwitchResult(snapshot, plan.nodeKey, ok, input.nowWallMs, reason = "auto")

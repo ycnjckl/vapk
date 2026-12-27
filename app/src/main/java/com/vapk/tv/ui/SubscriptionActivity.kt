@@ -92,9 +92,21 @@ class SubscriptionActivity : Activity() {
                 if (!sub.enabled) {
                     Toast.makeText(this, "请先启用该订阅", Toast.LENGTH_SHORT).show()
                 } else {
+                    val previousId = AppRepository.getActiveSubscriptionId()
+                    BackgroundUpdateManager.cancelScheduler("subscription_switch")
                     AppRepository.setActiveSubscriptionId(sub.id)
                     AppRepository.setManualNodeKey(sub.id, null)
                     VapkRuntime.refreshSubscriptionInfo()
+                    BackgroundUpdateManager.emitDiagnostic(
+                        "scheduler-events/1", "subscription_switch",
+                        mapOf(
+                            "fromSubscriptionIdHash" to (previousId?.let {
+                                com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(it)
+                            } ?: ""),
+                            "toSubscriptionIdHash" to com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(sub.id),
+                        ),
+                    )
+                    if (!VapkRuntime.state().connected) BackgroundUpdateManager.maybeRefreshIfStale(sub.id)
                     Toast.makeText(this, "已切换到 ${sub.name}，重连后使用", Toast.LENGTH_SHORT).show()
                     reload()
                 }
@@ -324,10 +336,23 @@ class SubscriptionActivity : Activity() {
                     dailyTestBudgetMb = budgetEdit.text.toString().toIntOrNull()?.coerceIn(1, 2000) ?: 100,
                     preserveProviderRules = preserveProviderRules,
                 )
+                val urlChanged = existing != null && existing.url != url
+                if (urlChanged) {
+                    BackgroundUpdateManager.cancelScheduler("subscription_url_changed")
+                    AppRepository.resetSubscriptionSources(config.id)
+                }
                 AppRepository.upsertSubscription(config)
                 if (AppRepository.getActiveSubscriptionId() == null) {
                     AppRepository.setActiveSubscriptionId(config.id)
                 }
+                BackgroundUpdateManager.emitDiagnostic(
+                    "scheduler-events/1",
+                    if (existing == null) "subscription_created" else "subscription_updated",
+                    mapOf(
+                        "subscriptionIdHash" to com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(config.id),
+                        "urlChanged" to urlChanged,
+                    ),
+                )
                 VapkRuntime.refreshSubscriptionInfo()
                 BackgroundUpdateManager.maybeRefreshIfStale(config.id)
                 if (existing == null) {
@@ -345,6 +370,10 @@ class SubscriptionActivity : Activity() {
             .setNegativeButton("取消", null)
             .setPositiveButton("删除") { _, _ ->
                 BackgroundUpdateManager.cancelScheduler("subscription_deleted")
+                BackgroundUpdateManager.emitDiagnostic(
+                    "scheduler-events/1", "subscription_deleted",
+                    mapOf("subscriptionIdHash" to com.vapk.core.scheduler.DiagnosticsPrivacy.stableShortHash(sub.id)),
+                )
                 AppRepository.deleteSubscription(sub.id)
                 BackgroundUpdateManager.clearProfileCooldowns(sub.id)
                 VapkRuntime.refreshSubscriptionInfo()

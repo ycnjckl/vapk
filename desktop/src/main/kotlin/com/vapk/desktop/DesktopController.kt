@@ -310,6 +310,11 @@ object DesktopController {
         currentHealthy = true,
     )
 
+    /** Structured local diagnostics (no-op unless the user enabled diagnostics). */
+    fun emitDiagnostic(schema: String, event: String, fields: Map<String, Any?>) {
+        runCatching { diagnostics.emit(schema, event, fields) }
+    }
+
     fun schedulerTick(subscriptionId: String) {
         if (refreshQueued.get()) return
         if (!schedulerQueued.compareAndSet(false, true)) return
@@ -806,6 +811,17 @@ object DesktopController {
                 if (profileId != activeProfileId) {
                     // Drop the old profile's pool before switching: its nodes must never be used
                     // for failover or demotion under the new profile.
+                    val previousProfileId = activeProfileId
+                    emitDiagnostic(
+                        "network-events/1", "network_event",
+                        mapOf(
+                            "source" to "desktop_poll",
+                            "resolutionStatus" to "RESOLVED",
+                            "profileIdBefore" to (previousProfileId ?: ""),
+                            "profileIdAfter" to profileId,
+                            "callbackKind" to "profile_changed",
+                        ),
+                    )
                     activeProfileId = profileId
                     activePool = null
                     activePoolProfileId = null
@@ -817,21 +833,38 @@ object DesktopController {
                     return@scheduleWithFixedDelay
                 }
                 val prefs = DesktopStore.loadPrefs()
-                if (healthCheck(prefs, 5000)) {
+                val healthStarted = System.currentTimeMillis()
+                val healthy = healthCheck(prefs, 5000)
+                val healthMs = (System.currentTimeMillis() - healthStarted).coerceAtLeast(0L)
+                var healthAction = "none"
+                if (healthy) {
                     healthFailures = 0
                 } else {
                     val failedKey = DesktopRuntime.state().activeNodeKey
                     val fallback = tryOrderedPoolFailover(subscriptionId, profileId, failedKey)
                     if (fallback) {
                         healthFailures = 0
+                        healthAction = "failover_started"
                     } else {
                         healthFailures += 1
                         if (healthFailures >= 2) {
                             healthFailures = 0
+                            healthAction = "refresh_requested"
                             requestProfileRefresh(subscriptionId, profileId)
                         }
                     }
                 }
+                emitDiagnostic(
+                    "health/1", "active_health",
+                    mapOf(
+                        "healthy" to healthy,
+                        "latencyMs" to healthMs,
+                        "timeoutMs" to 5000,
+                        "consecutiveFailures" to healthFailures,
+                        "action" to healthAction,
+                        "duringProbeWindow" to false,
+                    ),
+                )
                 maybeRefreshIfStale(subscriptionId)
             } catch (_: Throwable) {
             }
@@ -1391,7 +1424,19 @@ object DesktopController {
     fun saveSubscription(config: SubscriptionConfig, isNew: Boolean) {
         val old = DesktopStore.loadSubscriptions().firstOrNull { it.id == config.id }
         val urlChanged = old != null && old.url != config.url
+        if (urlChanged) {
+            cancelScheduler("subscription_url_changed")
+            DesktopStore.resetSubscriptionSources(config.id)
+        }
         DesktopStore.upsertSubscription(config)
+        emitDiagnostic(
+            "scheduler-events/1",
+            if (isNew) "subscription_created" else "subscription_updated",
+            mapOf(
+                "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(config.id),
+                "urlChanged" to urlChanged,
+            ),
+        )
         if (DesktopStore.getActiveSubscriptionId() == null) DesktopStore.setActiveSubscriptionId(config.id)
         refreshSubscriptionInfo()
         if (isNew || urlChanged) {
@@ -1403,6 +1448,11 @@ object DesktopController {
     }
 
     fun deleteSubscription(id: String) {
+        cancelScheduler("subscription_deleted")
+        emitDiagnostic(
+            "scheduler-events/1", "subscription_deleted",
+            mapOf("subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(id)),
+        )
         val activeId = DesktopStore.activeSubscription()?.id
         if (activeId == id) {
             if (DesktopRuntime.state().running || pendingConnect) disconnect()
@@ -1417,6 +1467,15 @@ object DesktopController {
     }
 
     fun setActiveSubscription(id: String) {
+        val previousId = DesktopStore.getActiveSubscriptionId()
+        cancelScheduler("subscription_switch")
+        emitDiagnostic(
+            "scheduler-events/1", "subscription_switch",
+            mapOf(
+                "fromSubscriptionIdHash" to (previousId?.let { DiagnosticsPrivacy.stableShortHash(it) } ?: ""),
+                "toSubscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(id),
+            ),
+        )
         val wasRunning = DesktopRuntime.state().running
         pendingConnect = wasRunning || pendingConnect
         if (wasRunning) {
@@ -1469,6 +1528,33 @@ object DesktopController {
     fun savePreferences(newPrefs: DesktopPrefs) {
         val old = DesktopStore.loadPrefs()
         DesktopStore.savePrefs(newPrefs)
+        val changedKeys = ArrayList<String>()
+        if (old.autoConnect != newPrefs.autoConnect) changedKeys.add("autoConnect")
+        if (old.autoSelect != newPrefs.autoSelect) changedKeys.add("autoSelect")
+        if (old.minimizeToTray != newPrefs.minimizeToTray) changedKeys.add("minimizeToTray")
+        if (old.socksPort != newPrefs.socksPort) changedKeys.add("socksPort")
+        if (old.httpPort != newPrefs.httpPort) changedKeys.add("httpPort")
+        if (old.refreshIntervalMinutes != newPrefs.refreshIntervalMinutes) changedKeys.add("refreshIntervalMinutes")
+        if (old.testConcurrency != newPrefs.testConcurrency) changedKeys.add("testConcurrency")
+        if (old.speedTestBytes != newPrefs.speedTestBytes) changedKeys.add("speedTestBytes")
+        if (old.latencyTestUrl != newPrefs.latencyTestUrl) changedKeys.add("latencyTestUrl")
+        if (old.speedTestUrl != newPrefs.speedTestUrl) changedKeys.add("speedTestUrl")
+        if (old.gfwlistUrl != newPrefs.gfwlistUrl) changedKeys.add("gfwlistUrl")
+        if (old.geositeUrl != newPrefs.geositeUrl) changedKeys.add("geositeUrl")
+        if (old.geoipUrl != newPrefs.geoipUrl) changedKeys.add("geoipUrl")
+        if (old.diagnosticsEnabled != newPrefs.diagnosticsEnabled) changedKeys.add("diagnosticsEnabled")
+        if (old.diagnosticsDeepEnabled != newPrefs.diagnosticsDeepEnabled) changedKeys.add("diagnosticsDeepEnabled")
+        if (old.allowActiveCalibration != newPrefs.allowActiveCalibration) changedKeys.add("allowActiveCalibration")
+        emitDiagnostic(
+            "scheduler-events/1", "settings_changed",
+            mapOf(
+                "changedKeys" to changedKeys,
+                "diagnosticsEnabled" to newPrefs.diagnosticsEnabled,
+                "diagnosticsDeepEnabled" to newPrefs.diagnosticsDeepEnabled,
+                "allowActiveCalibration" to newPrefs.allowActiveCalibration,
+            ),
+        )
+        if (!newPrefs.diagnosticsEnabled) stopDeepDiagnostics()
         val wasSystemProxy = DesktopRuntime.state().systemProxyEnabled
         val running = DesktopRuntime.state().running
         if (old.socksPort != newPrefs.socksPort || old.httpPort != newPrefs.httpPort) {

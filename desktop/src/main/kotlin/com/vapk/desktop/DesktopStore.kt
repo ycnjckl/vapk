@@ -281,6 +281,29 @@ object DesktopStore {
         saveSubscriptions(list)
     }
 
+    /** URL/credential changed: drop all derived pools/scores/catalog/scheduler snapshots for this sub. */
+    @Synchronized
+    fun resetSubscriptionSources(id: String) {
+        runCatching { profileDir(id).deleteRecursively() }
+        File(dataDir, "pool_$id.bin").delete()
+        File(dataDir, "scores_$id.bin").delete()
+        val st = loadProps(stateFile)
+        val lastUpdatePrefix = "lastUpdate_${id}_"
+        st.keys().toList().forEach { key ->
+            val k = key.toString()
+            when {
+                k == "manual_$id" -> st.remove(key)
+                k == "lastGood_$id" -> st.remove(key)
+                k == "testDate_$id" -> st.remove(key)
+                k == "testBytes_$id" -> st.remove(key)
+                k == "lastUpdate_$id" -> st.remove(key)
+                k.startsWith(lastUpdatePrefix) &&
+                    NetworkProfile.isValidId(k.removePrefix(lastUpdatePrefix)) -> st.remove(key)
+            }
+        }
+        saveProps(stateFile, st)
+    }
+
     @Synchronized
     fun deleteSubscription(id: String) {
         schedulerStateStore().tombstoneSubscription(id)

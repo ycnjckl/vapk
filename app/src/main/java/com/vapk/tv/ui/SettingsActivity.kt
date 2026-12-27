@@ -117,6 +117,20 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(diagnosticsEnabled)
         advancedContainer.addView(diagnosticsDeepEnabled)
         advancedContainer.addView(helper("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
+        advancedContainer.addView(UiKit.actionButton(this, "导出诊断包（脱敏）") {
+            val dir = java.io.File(filesDir, "diagnostics")
+            val out = java.io.File(getExternalFilesDir(null) ?: filesDir, "vapk-diagnostics-${System.currentTimeMillis()}.zip")
+            val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(dir, out)
+            AlertDialog.Builder(this)
+                .setTitle("导出诊断包")
+                .setMessage(if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败")
+                .setPositiveButton("关闭", null)
+                .show()
+        })
+        advancedContainer.addView(UiKit.actionButton(this, "清除全部诊断数据") {
+            com.vapk.core.scheduler.DiagnosticsExporter.clearAll(java.io.File(filesDir, "diagnostics"))
+            Toast.makeText(this, "诊断数据已清除", Toast.LENGTH_SHORT).show()
+        })
         advancedContainer.addView(UiKit.actionButton(this, "查看诊断日志") { showXrayLogs() })
 
         root.addView(UiKit.dividerSpace(this, 12))

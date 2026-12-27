@@ -32,6 +32,7 @@ import com.vapk.tv.net.NetworkProfileResolver
 import com.vapk.tv.probe.AndroidProbeSession
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.service.VapkVpnService
+import com.vapk.tv.xray.ActivePathChecker
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -134,8 +135,23 @@ object BackgroundUpdateManager {
             nodeKey: String,
         ): Boolean {
             if (currentProfileId() != profileId) return false
-            if (VapkVpnService.switchNode(nodeKey, profileId)) return true
-            return VapkVpnService.reloadWithPool(subscriptionId, profileId, pool, nodeKey)
+            val previousKey = VapkRuntime.state().activeNodeKey
+            val previousPool = AppRepository.loadProfilePool(subscriptionId, profileId)
+            val ok = if (VapkVpnService.switchNode(nodeKey, profileId)) {
+                true
+            } else {
+                VapkVpnService.reloadWithPool(subscriptionId, profileId, pool, nodeKey)
+            }
+            if (!ok) return false
+            if (ActivePathChecker.check(3000)) return true
+            // New path failed health verification: restore the previous node/config and report
+            // failure so the scheduler applies cooldown without overwriting scores/pool.
+            if (previousKey != null) {
+                val restored = VapkVpnService.switchNode(previousKey, profileId) ||
+                    (previousPool != null && VapkVpnService.reloadWithPool(subscriptionId, profileId, previousPool, previousKey))
+                if (restored) VapkRuntime.update { it.copy(activeNodeKey = previousKey) }
+            }
+            false
         }
 
         override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {

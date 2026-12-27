@@ -30,6 +30,7 @@ import javax.swing.JDialog
 import javax.swing.JFrame
 import javax.swing.JLabel
 import javax.swing.JOptionPane
+import java.io.File
 import javax.swing.JPanel
 import javax.swing.JScrollPane
 import javax.swing.JTextArea
@@ -363,6 +364,23 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(setDiagnosticsEnabled)
         advancedPanel.add(setDiagnosticsDeepEnabled)
         advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
+        advancedPanel.add(Ui.spacer(4))
+        advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
+            val dir = File(DesktopStore.dataDir(), "diagnostics")
+            val out = File(DesktopStore.dataDir(), "vapk-diagnostics-${System.currentTimeMillis()}.zip")
+            val ok = com.vapk.core.scheduler.DiagnosticsExporter.exportZip(dir, out)
+            JOptionPane.showMessageDialog(
+                this,
+                if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败",
+                "导出诊断包",
+                JOptionPane.INFORMATION_MESSAGE,
+            )
+        })
+        advancedPanel.add(Ui.spacer(4))
+        advancedPanel.add(Ui.fullButton("清除全部诊断数据") {
+            com.vapk.core.scheduler.DiagnosticsExporter.clearAll(File(DesktopStore.dataDir(), "diagnostics"))
+            JOptionPane.showMessageDialog(this, "诊断数据已清除", "诊断", JOptionPane.INFORMATION_MESSAGE)
+        })
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(ruleUpdatedLabel)
         advancedPanel.add(Ui.spacer(4))

@@ -1116,7 +1116,7 @@ public class SchedulerCoordinator(
                 "result" to "ACCEPTED",
                 "fromNodeId" to previous?.let { DiagnosticsPrivacy.stableShortHash(it) }.orEmpty(),
                 "toNodeId" to DiagnosticsPrivacy.stableShortHash(successKey),
-                "failedCount" to (extraFailed.size + 1),
+                "failedCount" to failedCandidateKeys.size,
             ),
         )
         return true

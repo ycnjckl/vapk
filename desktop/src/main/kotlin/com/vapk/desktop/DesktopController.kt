@@ -1425,19 +1425,22 @@ object DesktopController {
                     recoverAfterProfileChange(subscriptionId, "网络已切换，连接已取消", expectedGeneration)
                     return false
                 }
-                var recordOk = true
+                if (!isLifecycleAlive(expectedGeneration)) return false
+                // Call coordinator outside lifecycleLock: the scheduler thread may hold the
+                // Coordinator lock and call back into switchNodeBlocking (which takes
+                // lifecycleLock), so nesting them in reverse order would deadlock.
+                val recordOk = recordHealthFailover(
+                    subscriptionId = subscriptionId,
+                    profileId = profileId,
+                    failedKey = originalKey,
+                    successKey = key,
+                    failedKeys = failedKeys.toList(),
+                )
                 val committed = synchronized(lifecycleLock) {
                     if (!isLifecycleAlive(expectedGeneration)) {
                         false
                     } else {
                         DesktopStore.demoteNodes(subscriptionId, profileId, failedKeys)
-                        recordOk = recordHealthFailover(
-                            subscriptionId = subscriptionId,
-                            profileId = profileId,
-                            failedKey = originalKey,
-                            successKey = key,
-                            failedKeys = failedKeys.toList(),
-                        )
                         activePool = DesktopStore.loadProfilePool(subscriptionId, profileId) ?: pool
                         activePoolProfileId = profileId
                         true

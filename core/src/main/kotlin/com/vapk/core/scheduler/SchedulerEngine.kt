@@ -502,6 +502,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
                     candidate.confirmSpeedMbps = null
                     candidate.confirmScore = null
                     candidate.confirmEligible = false
+                    candidate.retestAfterMs = 0L
                     candidate.lastDecisionAtMs = nowMs
                     candidate.lastDecisionKind = sample.testKind
                     candidate.lastDecisionSpeedMbps = 0.0

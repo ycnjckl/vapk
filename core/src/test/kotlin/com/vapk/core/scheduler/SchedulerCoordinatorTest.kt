@@ -485,7 +485,7 @@ class SchedulerCoordinatorTest {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()
         val runtime = FakeRuntime().apply { connected = false }
-        val yamlFive = (1..5).joinToString("proxies:\n", separator = "\n") {
+        val yamlFive = (1..5).joinToString(separator = "\n", prefix = "proxies:\n") {
             "  - {name: N$it, type: vless, server: n$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
         }
         val calls = java.util.concurrent.atomic.AtomicInteger(0)
@@ -510,7 +510,7 @@ class SchedulerCoordinatorTest {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()
         val runtime = FakeRuntime().apply { connected = false }
-        val yamlFive = (1..5).joinToString("proxies:\n", separator = "\n") {
+        val yamlFive = (1..5).joinToString(separator = "\n", prefix = "proxies:\n") {
             "  - {name: N$it, type: vless, server: n$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
         }
         val calls = java.util.concurrent.atomic.AtomicInteger(0)
@@ -536,7 +536,7 @@ class SchedulerCoordinatorTest {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()
         val runtime = FakeRuntime().apply { connected = false }
-        val yamlSix = (1..6).joinToString("proxies:\n", separator = "\n") {
+        val yamlSix = (1..6).joinToString(separator = "\n", prefix = "proxies:\n") {
             "  - {name: F$it, type: vless, server: f$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
         }
         val events = ArrayList<Pair<String, Map<String, Any?>>>()
@@ -570,7 +570,7 @@ class SchedulerCoordinatorTest {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()
         val runtime = FakeRuntime().apply { connected = false }
-        val yamlNine = (1..9).joinToString("proxies:\n", separator = "\n") {
+        val yamlNine = (1..9).joinToString(separator = "\n", prefix = "proxies:\n") {
             "  - {name: G$it, type: vless, server: g$it.example.com, port: 443, uuid: u, tls: true, network: ws, ws-opts: {path: /ws}}"
         }
         val events = ArrayList<Pair<String, Map<String, Any?>>>()

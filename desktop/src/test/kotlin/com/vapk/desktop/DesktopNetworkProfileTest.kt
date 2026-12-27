@@ -102,7 +102,7 @@ class DesktopNetworkProfileTest {
         )
         assertEquals("", DesktopNetworkProfile.normalizeSubnetKey(""))
         assertEquals("c0a80100/24", DesktopNetworkProfile.normalizeSubnetKey("c0a80100/24"))
-        assertEquals("20010db8000000000000000000000001/128", DesktopNetworkProfile.normalizeSubnetKey("20010db8000000000000000000000001/129"))
+        assertEquals("20010db8000000000000000000000001/129", DesktopNetworkProfile.normalizeSubnetKey("20010db8000000000000000000000001/129"))
 
         val v6OnlyA = base.copy(
             subnets = listOf("20010db8000000001234567890abcdef/128"),

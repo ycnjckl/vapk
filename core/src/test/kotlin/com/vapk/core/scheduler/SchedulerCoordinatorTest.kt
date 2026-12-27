@@ -689,11 +689,11 @@ class SchedulerCoordinatorTest {
         val stateStore = MemoryStateStore()
         val runtime = FakeRuntime().apply { connected = true; currentKey = nodeB.uniqueKey() }
         store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
-        var routineCalls = 0
+        val routineCalls = java.util.concurrent.atomic.AtomicInteger(0)
         val coord = coordinator(
             store, stateStore, runtime,
             probeRoutine = { node ->
-                routineCalls++
+                routineCalls.incrementAndGet()
                 probeResult(node, if (node.name == "A") 25.0 else 8.0)
             },
         )
@@ -701,7 +701,7 @@ class SchedulerCoordinatorTest {
         val result = coord.manualFullRefresh(input(now, connected = true, manual = true), hasUsablePool = true)
 
         assertEquals("full_refresh_done", result.action)
-        assertEquals(2, routineCalls)
+        assertEquals(2, routineCalls.get())
         assertTrue(result.switched)
         assertTrue(result.message, result.message.contains("测速 2/2 个"))
         assertEquals(nodeA.uniqueKey(), stateStore.snapshots["s1" to "p"]!!.activeNodeKey)
@@ -749,11 +749,11 @@ class SchedulerCoordinatorTest {
         snapshot.admittedKeys.add(nodeE.uniqueKey())
         stateStore.snapshots["s1" to "p"] = snapshot
         val speeds = mapOf("A" to 5.0, "B" to 8.0, "C" to 20.0, "D" to 18.0)
-        var routineCalls = 0
+        val routineCalls = java.util.concurrent.atomic.AtomicInteger(0)
         val coord = coordinator(
             store, stateStore, runtime,
             probeRoutine = { node ->
-                routineCalls++
+                routineCalls.incrementAndGet()
                 probeResult(node, speeds.getValue(node.name))
             },
         )
@@ -761,7 +761,7 @@ class SchedulerCoordinatorTest {
         val result = coord.manualFullRefresh(input(now, connected = false, manual = true), hasUsablePool = true)
 
         assertEquals("full_refresh_done", result.action)
-        assertEquals(4, routineCalls)
+        assertEquals(4, routineCalls.get())
         assertTrue(result.message, result.message.contains("测速 4/4 个"))
         val saved = stateStore.snapshots["s1" to "p"]!!
         val poolKeys = store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() }.toSet()

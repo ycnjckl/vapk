@@ -366,7 +366,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(setDiagnosticsEnabled)
         advancedPanel.add(setDiagnosticsDeepEnabled)
         advancedPanel.add(setAllowActiveCalibration)
-        advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
+        advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
             val dir = File(DesktopStore.dataDir(), "diagnostics")

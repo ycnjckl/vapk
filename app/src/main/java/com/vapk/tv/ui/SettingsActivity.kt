@@ -119,7 +119,7 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(diagnosticsEnabled)
         advancedContainer.addView(diagnosticsDeepEnabled)
         advancedContainer.addView(allowActiveCalibration)
-        advancedContainer.addView(helper("诊断日志仅保存在本机，不记录订阅链接/节点凭据；关闭时不再写入新事件。"))
+        advancedContainer.addView(helper("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
         advancedContainer.addView(UiKit.actionButton(this, "导出诊断包（脱敏）") {
             val dir = java.io.File(filesDir, "diagnostics")
             val out = java.io.File(getExternalFilesDir(null) ?: filesDir, "vapk-diagnostics-${System.currentTimeMillis()}.zip")

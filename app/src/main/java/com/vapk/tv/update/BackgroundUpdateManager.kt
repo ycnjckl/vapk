@@ -151,7 +151,7 @@ object BackgroundUpdateManager {
                     (previousPool != null && VapkVpnService.reloadWithPool(subscriptionId, profileId, previousPool, previousKey))
                 if (restored) VapkRuntime.update { it.copy(activeNodeKey = previousKey) }
             }
-            false
+            return false
         }
 
         override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {

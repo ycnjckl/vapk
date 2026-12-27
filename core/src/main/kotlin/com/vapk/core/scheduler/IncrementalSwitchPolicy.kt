@@ -16,6 +16,7 @@ data class SchedulerPolicy(
     val newQueueMax: Int = AppDefaults.NEW_QUEUE_MAX,
     val newQueueLowWater: Int = AppDefaults.NEW_QUEUE_LOW_WATER,
     val screenedPendingMax: Int = AppDefaults.SCREENED_PENDING_MAX,
+    val screenConcurrency: Int = AppDefaults.SCREEN_CONCURRENCY,
     val screenTimeoutMs: Long = AppDefaults.SCREEN_TIMEOUT_MS,
     val screenWallDeadlineMs: Long = AppDefaults.SCREEN_WALL_DEADLINE_MS,
     val bootstrapWaveSize: Int = AppDefaults.BOOTSTRAP_WAVE_SIZE,

@@ -1137,10 +1137,13 @@ public class SchedulerCoordinator(
                 if (result.switched) {
                     action = "switched"
                     switched = true
+                    if (result.message.isNotBlank()) message = result.message
                 } else if (action == "idle") {
                     action = result.action
+                    if (result.message.isNotBlank()) message = result.message
+                } else if (message.isBlank()) {
+                    message = result.message
                 }
-                message = result.message
             }
         }
         if (!stateAlive(input.subscriptionId)) {
@@ -1367,7 +1370,7 @@ public class SchedulerCoordinator(
                     "durationMs" to ((System.nanoTime() - fetchStartedNs) / 1_000_000L),
                 ),
             )
-            return SchedulerTickResult("fetch_failed", message = "fetch failed: ${t.javaClass.simpleName}")
+            return SchedulerTickResult("fetch_failed", message = "拉取订阅失败：${t.javaClass.simpleName}")
         }
         snapshot.fetchFailureCount = 0
         snapshot.fetchBackoffUntilMs = 0L
@@ -1397,7 +1400,7 @@ public class SchedulerCoordinator(
         )
         if (candidates.isEmpty()) {
             emit("scheduler-events/1", "queue_empty", mapOf("reason" to "no_screening_candidates", "catalogCount" to merged.nodes.size))
-            return SchedulerTickResult("fetch_only", message = "fetched ${result.pool.nodes.size} nodes")
+            return SchedulerTickResult("fetch_only", message = "已更新订阅（${result.pool.nodes.size} 个节点）")
         }
         if (sub.quotaLimited && !engine.canAfford(
                 snapshot,
@@ -1424,7 +1427,7 @@ public class SchedulerCoordinator(
         } catch (t: Throwable) {
             emit("scheduler-events/1", "probe_core_failed", mapOf("phase" to "screen", "error" to t.javaClass.simpleName))
             emitProbeCore("probe_core_closed", "screen", candidates.size, screenCoreMs, t.javaClass.simpleName)
-            return SchedulerTickResult("screen_core_failed", message = "screen core failed: ${t.javaClass.simpleName}")
+            return SchedulerTickResult("screen_core_failed", message = "筛选核心启动失败：${t.javaClass.simpleName}")
         }
         try {
             val pool = Executors.newFixedThreadPool(minOf(policy.screenConcurrency, candidates.size.coerceAtLeast(1))) { r ->
@@ -1477,7 +1480,7 @@ public class SchedulerCoordinator(
                 "newQueueSize" to snapshot.admittedKeys.size,
             ),
         )
-        return SchedulerTickResult("screened", message = "screened ${apply.admittedKeys.size}/${candidates.size}")
+        return SchedulerTickResult("screened", message = "已更新订阅并筛选 ${apply.admittedKeys.size}/${candidates.size} 个节点")
     }
 
     private fun executeSlot(
@@ -1709,7 +1712,11 @@ public class SchedulerCoordinator(
                 "durationMs" to (input.nowWallMs - plan.startedAtMs).coerceAtLeast(0L),
             ),
         )
-        return SchedulerTickResult(if (switched) "switched" else "slot_done", switched)
+        return SchedulerTickResult(
+            if (switched) "switched" else "slot_done",
+            switched,
+            message = if (switched) "已切换到更优节点：${plan.nodeName}" else "",
+        )
     }
 
     private fun emitQuarantineTransition(

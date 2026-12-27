@@ -1212,8 +1212,13 @@ object DesktopController {
                         hasUsablePool = hasPool,
                     )
                 }
-                val cancelled = result.action == "cancelled" || result.action == "profile_mismatch"
-                val failed = !cancelled && (result.action == "failed" || result.action == "no_subscription")
+                val cancelled = result.action == "cancelled" ||
+                    result.action == "profile_mismatch" ||
+                    result.action == "subscription_changed"
+                val failed = !cancelled && result.action in setOf(
+                    "failed", "no_subscription", "fetch_failed", "screen_core_failed",
+                    "subscription_deleted", "hold_network",
+                )
                 val message = result.message.ifBlank {
                     when {
                         cancelled -> "网络已切换，更新已取消"

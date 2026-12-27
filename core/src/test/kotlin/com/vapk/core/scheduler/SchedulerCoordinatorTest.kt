@@ -313,7 +313,27 @@ class SchedulerCoordinatorTest {
 
         assertTrue("unexpected failure: ${result.message}", result.action != "failed")
         assertTrue("expected actual refresh work, got ${result.action}", result.action != "fetch_only")
+        assertTrue("manual refresh message must stay visible, got '${result.message}'", result.message.isNotBlank())
         assertTrue(store.pools["s1" to "p"]!!.nodes.isNotEmpty())
+    }
+
+    @Test
+    fun connectedManualRefreshFetchFailureKeepsFailureActionAndMessage() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, 20.0) },
+            onFetch = { throw IllegalStateException("network down") },
+        )
+
+        val result = coord.manualRefresh(input(now, connected = true, manual = true), hasUsablePool = true)
+
+        assertEquals("fetch_failed", result.action)
+        assertTrue("got '${result.message}'", result.message.contains("拉取订阅失败"))
     }
 
     @Test

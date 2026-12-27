@@ -99,6 +99,9 @@ class SharedProbeSession(
         var totalMs = 0L
         var bodyMs = 0L
         var responseMs = 0L
+        var contentLength = -1L
+        var truncatedByServer = false
+        var attemptsUsed = 1
         var errorClass = ErrorClass.NONE
         var error: String? = null
         val metrics: NodeTestMetrics
@@ -111,6 +114,7 @@ class SharedProbeSession(
             var measuredDurationMs = 0L
             val attempts = if (retryTimeoutMs != null) 2 else 1
             for (attempt in 0 until attempts) {
+                attemptsUsed = attempt + 1
                 try {
                     val attemptTimeout = if (attempt == 0) timeoutMs else minOf(timeoutMs, retryTimeoutMs ?: timeoutMs)
                     val res = request(
@@ -126,7 +130,9 @@ class SharedProbeSession(
                     totalMs = res.totalMs
                     bodyMs = res.bodyDurationMs
                     responseMs = res.responseDurationMs
-                    if (res.status in 200..299 && res.bytesRead > 0L) {
+                    contentLength = res.contentLength
+                    truncatedByServer = res.truncatedByServer
+                    if (res.status in 200..299 && res.bytesRead > 0L && !res.truncatedByServer) {
                         measuredDurationMs = ProbeCalculator.transferDurationMs(
                             bytesRead = res.bytesRead,
                             bodyDurationMs = res.bodyDurationMs,
@@ -137,14 +143,23 @@ class SharedProbeSession(
                         error = null
                         break
                     }
-                    errorClass = if (res.status !in 200..299) ErrorClass.PROXY_HTTP_STATUS else ErrorClass.TRUNCATED_BODY
-                    error = "speed status=$status bytes=$bytesRead bodyMs=$bodyMs responseMs=$responseMs"
+                    errorClass = when {
+                        res.status !in 200..299 -> ErrorClass.PROXY_HTTP_STATUS
+                        res.truncatedByServer -> ErrorClass.TRUNCATED_BODY
+                        else -> ErrorClass.TRUNCATED_BODY
+                    }
+                    error = "speed status=$status bytes=$bytesRead contentLength=$contentLength " +
+                        "truncated=$truncatedByServer bodyMs=$bodyMs responseMs=$responseMs"
+                    // A truncated body is a definitive server response; retrying wastes budget.
+                    if (res.truncatedByServer) break
                 } catch (t: Throwable) {
                     status = -1
                     bytesRead = 0L
                     totalMs = 0L
                     bodyMs = 0L
                     responseMs = 0L
+                    contentLength = -1L
+                    truncatedByServer = false
                     errorClass = when {
                         t is ProbeCancelledException || signal?.isCancelled == true -> ErrorClass.CANCELLED
                         t is SocketTimeoutException -> ErrorClass.TIMEOUT_TRANSFER
@@ -166,7 +181,7 @@ class SharedProbeSession(
             node, latencyMs, status, bytesRead, totalMs, bodyMs, responseMs,
             error, score.label, score.eligible, score.speedMbps,
         )
-        val complete = status in 200..299 && bytesRead > 0L && errorClass == ErrorClass.NONE
+        val complete = status in 200..299 && bytesRead > 0L && errorClass == ErrorClass.NONE && !truncatedByServer
         return ProbeResult(
             node = node,
             metrics = metrics,
@@ -179,6 +194,10 @@ class SharedProbeSession(
             errorClass = errorClass,
             environment = SampleEnvironment.OK,
             complete = complete,
+            expectedBytes = downloadBytes,
+            contentLength = contentLength,
+            truncatedByServer = truncatedByServer,
+            attempts = attemptsUsed,
         )
     }
 

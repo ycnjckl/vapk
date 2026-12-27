@@ -19,4 +19,8 @@ data class ProbeResult(
     val errorClass: ErrorClass = ErrorClass.NONE,
     val environment: SampleEnvironment = SampleEnvironment.OK,
     val complete: Boolean = false,
+    val expectedBytes: Long = 0L,
+    val contentLength: Long = -1L,
+    val truncatedByServer: Boolean = false,
+    val attempts: Int = 1,
 )

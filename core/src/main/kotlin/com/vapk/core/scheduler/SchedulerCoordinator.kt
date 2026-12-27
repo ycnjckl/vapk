@@ -1137,8 +1137,10 @@ public class SchedulerCoordinator(
             outcome = if (aborted) SampleOutcome.DISCARDED_ABORTED else SampleOutcome.COMMITTED,
             errorClass = result.errorClass,
             timestampMs = nowWallMs,
+            retries = (result.attempts - 1).coerceAtLeast(0),
             complete = ok,
             expectedBytes = sampleBytes,
+            truncatedByServer = result.truncatedByServer,
         )
     }
 

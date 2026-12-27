@@ -23,6 +23,10 @@ data class HttpProbeResult(
     val bodyDurationMs: Long = 0L,
     /** Time from sending the HTTP request until response body/headers complete. */
     val responseDurationMs: Long = 0L,
+    /** Declared Content-Length, or -1 when absent/invalid. */
+    val contentLength: Long = -1L,
+    /** True when the server ended the body before its declared Content-Length. */
+    val truncatedByServer: Boolean = false,
 )
 
 /**
@@ -53,10 +57,16 @@ object SocksHttpClient {
             if (r.status in setOf(301, 302, 303, 307, 308) && location != null) {
                 current = current.resolve(location.replace(" ", "%20"))
                 if (hop == 3) {
-                    return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs)
+                    return HttpProbeResult(
+                        r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
+                        r.contentLength, r.truncatedByServer,
+                    )
                 }
             } else {
-                return HttpProbeResult(r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs)
+                return HttpProbeResult(
+                    r.status, r.bytesRead, r.totalMs, r.body, r.bodyDurationMs, r.responseDurationMs,
+                    r.contentLength, r.truncatedByServer,
+                )
             }
         }
         throw IOException("too many redirects")
@@ -70,6 +80,8 @@ object SocksHttpClient {
         val body: String? = null,
         val bodyDurationMs: Long = 0L,
         val responseDurationMs: Long = 0L,
+        val contentLength: Long = -1L,
+        val truncatedByServer: Boolean = false,
     )
 
     private fun requestOnce(
@@ -193,13 +205,13 @@ object SocksHttpClient {
                 val ended = System.nanoTime()
                 val elapsed = (ended - started) / 1_000_000L
                 val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
-                return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs)
+                return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs, contentLength = contentLength)
             }
             if (status !in 200..299) {
                 val ended = System.nanoTime()
                 val elapsed = (ended - started) / 1_000_000L
                 val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
-                return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs)
+                return RawResult(status, 0, elapsed, location, responseDurationMs = responseMs, contentLength = contentLength)
             }
             val limit = when {
                 maxBodyBytes > 0 && contentLength > 0 -> minOf(maxBodyBytes, contentLength)
@@ -223,7 +235,15 @@ object SocksHttpClient {
             val bodyMs = if (total > 0L) ((ended - bodyStarted) / 1_000_000L).coerceAtLeast(1L) else 0L
             val responseMs = ((ended - requestStarted) / 1_000_000L).coerceAtLeast(1L)
             val body = bodyOut?.toByteArray()?.toString(StandardCharsets.UTF_8)
-            return RawResult(status, total, elapsed, location, body, bodyMs, responseMs)
+            // Client cap reached before Content-Length is a valid success (we asked for a sample);
+            // ending short of a declared Content-Length with no cap hit is a server truncation.
+            val hitClientCap = maxBodyBytes > 0 && total >= maxBodyBytes
+            val truncatedByServer = contentLength > 0 && total < contentLength && !hitClientCap
+            return RawResult(
+                status, total, elapsed, location, body, bodyMs, responseMs,
+                contentLength = contentLength,
+                truncatedByServer = truncatedByServer,
+            )
         } catch (e: Throwable) {
             if (signal?.isCancelled == true) throw ProbeCancelledException()
             throw e

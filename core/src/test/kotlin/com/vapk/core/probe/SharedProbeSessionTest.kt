@@ -233,6 +233,64 @@ class SharedProbeSessionTest {
     }
 
     @Test
+    fun serverTruncatedBodyFailsWithoutRetryAndClientCapSucceeds() {
+        var calls = 0
+        val truncated = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39008),
+            preferences = prefs,
+            request = { _, _, readBody, _, _, _ ->
+                if (!readBody) {
+                    HttpProbeResult(status = 204, bytesRead = 0, totalMs = 1000, responseDurationMs = 200)
+                } else {
+                    calls++
+                    HttpProbeResult(
+                        status = 200,
+                        bytesRead = 500_000,
+                        totalMs = 2_000,
+                        bodyDurationMs = 1_500,
+                        responseDurationMs = 1_800,
+                        contentLength = 1_048_576,
+                        truncatedByServer = true,
+                    )
+                }
+            },
+        )
+        val failed = truncated.probeRoutine(node)
+        assertEquals(1, calls)
+        assertFalse(failed.complete)
+        assertTrue(failed.truncatedByServer)
+        assertEquals(com.vapk.core.scheduler.ErrorClass.TRUNCATED_BODY, failed.errorClass)
+        assertFalse(failed.score.eligible)
+        assertEquals(500_000L, failed.bytesRead)
+
+        val capped = SharedProbeSession(
+            portsByKey = mapOf(node.uniqueKey() to 39009),
+            preferences = prefs,
+            request = { _, _, readBody, _, _, _ ->
+                if (!readBody) {
+                    HttpProbeResult(status = 204, bytesRead = 0, totalMs = 1000, responseDurationMs = 200)
+                } else {
+                    HttpProbeResult(
+                        status = 200,
+                        bytesRead = 256_000,
+                        totalMs = 1_500,
+                        bodyDurationMs = 1_000,
+                        responseDurationMs = 1_200,
+                        contentLength = 1_048_576,
+                        truncatedByServer = false,
+                    )
+                }
+            },
+        )
+        val ok = capped.probeRoutine(node)
+        assertTrue(ok.complete)
+        assertFalse(ok.truncatedByServer)
+        assertEquals(1_048_576L, ok.contentLength)
+        assertEquals(256_000L, ok.bytesRead)
+        assertEquals(2.048, ok.score.speedMbps, 0.001)
+    }
+
+    @Test
     fun cancellationSignalRunsListenersOnceAndRejectsAfterCancel() {
         val signal = CancellationSignal()
         var fired = 0

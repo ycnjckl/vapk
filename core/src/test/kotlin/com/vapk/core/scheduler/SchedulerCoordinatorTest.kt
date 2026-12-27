@@ -2038,8 +2038,12 @@ class SchedulerCoordinatorTest {
         stateStore.saveSchedulerSnapshot(snap)
         var routineCalls = 0
         var confirmCalls = 0
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
         val coord = coordinator(
             store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
             probeRoutine = { node -> routineCalls++; probeResult(node, 0.8) },
             probeConfirm = { node -> confirmCalls++; probeResult(node, 0.8) },
             policy = SchedulerPolicy(relativeTop8Enabled = true),
@@ -2050,6 +2054,9 @@ class SchedulerCoordinatorTest {
         val afterFirst = stateStore.snapshots["s1" to "p"]!!
         val failedCandidate = afterFirst.candidates[nodeB.uniqueKey()]!!
         assertEquals(RetestReason.SWITCH_COOLDOWN, failedCandidate.retestReason)
+        val switchDeferred = events.last { it["event"] == "confirm_deferred" }
+        assertEquals("switch_cooldown", switchDeferred["reason"])
+        assertTrue(switchDeferred.containsKey("untilMs"))
         assertTrue(failedCandidate.retestAfterMs > now + 1_000L)
         assertTrue(failedCandidate.confirmSpeedMbps != null)
         assertEquals(1, routineCalls)
@@ -2156,8 +2163,12 @@ class SchedulerCoordinatorTest {
         stateStore.saveSchedulerSnapshot(snap)
         var routineCalls = 0
         var confirmCalls = 0
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
         val coord = coordinator(
             store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
             probeRoutine = { node -> routineCalls++; probeResult(node, 0.8) },
             probeConfirm = { node -> confirmCalls++; probeResult(node, 0.8) },
             policy = SchedulerPolicy(relativeTop8Enabled = true),
@@ -2172,6 +2183,13 @@ class SchedulerCoordinatorTest {
         assertEquals(RetestReason.DWELL, deferred.retestReason)
         assertEquals(1, routineCalls)
         assertEquals(1, confirmCalls)
+        assertTrue(events.any { it["event"] == "confirm_attempt" })
+        val deferredEvent = events.first { it["event"] == "confirm_deferred" }
+        assertEquals("dwell", deferredEvent["reason"])
+        assertTrue(deferredEvent.containsKey("attempts"))
+        assertTrue(deferredEvent.containsKey("budgetBytes"))
+        assertTrue(deferredEvent.containsKey("retestAtMs"))
+        assertTrue(deferredEvent.containsKey("untilMs"))
         assertTrue(deferred.confirmSpeedMbps != null)
         assertFalse("low-speed confirm must not require absolute score eligibility", deferred.confirmEligible)
 
@@ -3614,6 +3632,96 @@ class SchedulerCoordinatorTest {
             assertEquals(10.0, saved.activeRefSpeedMbps!!, 1e-9)
             assertEquals(0L, saved.activeCalibrationBackoffUntilMs)
         }
+    }
+
+    @Test
+    fun relativePoolRefreshDropsExpiredSamplesAndPoolBuiltKeepsPrivacy() {
+        val now = 100_000_000L
+        val policy = SchedulerPolicy(relativeTop8Enabled = true)
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val old = relativeNode("old")
+        val fresh = relativeNode("fresh")
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            latestFetchedKeys = mutableListOf(old.uniqueKey(), fresh.uniqueKey())
+        }
+        snapshot.candidates[old.uniqueKey()] = freshRelativeCandidate(
+            old, 10.0, sampleCount = 2, nowMs = now - 3 * 3_600_000L,
+        )
+        snapshot.candidates[fresh.uniqueKey()] = freshRelativeCandidate(fresh, 1.0, sampleCount = 2, nowMs = now)
+        store.saveProfilePool("s1", "p", CandidatePool(nodes = listOf(old)))
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, FakeRuntime(),
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            policy = policy,
+        )
+
+        val pool = coord.buildPool(snapshot, "s1", "p", now)
+
+        assertEquals(fresh.uniqueKey(), pool.nodes.first().uniqueKey())
+        val oldCand = snapshot.candidates[old.uniqueKey()]!!
+        assertEquals(0.0, oldCand.rankingSpeedMbps, 1e-9)
+        assertEquals(0, oldCand.rankingSampleCount)
+        val poolBuilt = events.first { it["event"] == "pool_built" }
+        assertFalse(poolBuilt.containsKey("poolKeys"))
+        assertTrue(poolBuilt.containsKey("poolNodeIds"))
+        val rawKeys = (poolBuilt["poolNodeIds"] as List<*>).joinToString(" ")
+        assertFalse(rawKeys.contains(old.uniqueKey()))
+        assertFalse(rawKeys.contains("server="))
+        assertFalse(rawKeys.contains("uuid="))
+    }
+
+    @Test
+    fun relativeConfirmFailureEmitsConfirmAttemptAndRejectedDiagnostics() {
+        val now = 100_000_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            activeRefSpeedMbps = 0.5
+            activeRefMeasuredAtMs = now - 1_000L
+            activeRefSource = ActiveRefSource.CONFIRM
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.ACTIVE,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastDecisionAtMs = now - 1_000L, lastTestedAtMs = now - 1_000L,
+            )
+            screenedPending.add(nodeB.uniqueKey())
+            admittedKeys.add(nodeB.uniqueKey())
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        val events = java.util.Collections.synchronizedList(ArrayList<Map<String, Any?>>())
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields ->
+                events.add(fields + ("event" to event))
+            },
+            prefsProvider = { RefreshPreferences(autoSelect = true, refreshIntervalMinutes = 1440) },
+            probeRoutine = { node -> probeResult(node, 0.8) },
+            probeConfirm = { node -> probeResult(node, 0.0, complete = false) },
+            policy = SchedulerPolicy(relativeTop8Enabled = true),
+        )
+
+        coord.tick(input(now + 1_000L, connected = true))
+
+        assertTrue(events.any { it["event"] == "confirm_attempt" })
+        val rejected = events.first { it["event"] == "confirm_rejected" }
+        assertTrue((rejected["attempts"] as Int) >= 1)
+        assertTrue(rejected.containsKey("reason"))
+        assertTrue(rejected.containsKey("budgetBytes"))
+        assertTrue(rejected.containsKey("retestAtMs"))
     }
 
     @Test

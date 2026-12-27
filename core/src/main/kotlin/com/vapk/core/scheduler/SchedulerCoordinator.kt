@@ -2058,6 +2058,9 @@ public class SchedulerCoordinator(
         }
         if (policy.relativeTop8Enabled) {
             resolveCandidateScope(snapshot, input.subscriptionId, input.profileId)
+            for (c in snapshot.candidates.values) {
+                engine.refreshCandidateQuality(c, input.nowWallMs)
+            }
         }
         recoverAbandonedSlot(snapshot, input.nowWallMs, input.bootId, "tick")
         val resolution = store.currentProfileResolution()
@@ -3222,6 +3225,18 @@ public class SchedulerCoordinator(
         } else {
             candidate.retestAfterMs = candidate.switchCooldownUntilMs.coerceAtLeast(now + 1_000L)
             candidate.retestReason = RetestReason.SWITCH_COOLDOWN
+            emit(
+                "scheduler-events/1", "confirm_deferred",
+                mapOf(
+                    "nodeId" to DiagnosticsPrivacy.stableShortHash(candidate.nodeKey),
+                    "nodeName" to planName,
+                    "reason" to "switch_cooldown",
+                    "attempts" to candidate.confirmAttempts,
+                    "budgetBytes" to (policy.confirmSampleBytes + policy.requestOverheadBytes),
+                    "retestAtMs" to candidate.retestAfterMs,
+                    "untilMs" to candidate.switchCooldownUntilMs,
+                ),
+            )
             val restoredPool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
             if (restoredPool.nodes.isNotEmpty()) {
                 savePoolAndScores(snapshot, restoredPool, input.subscriptionId, input.profileId)
@@ -3397,6 +3412,20 @@ public class SchedulerCoordinator(
             confirmRequested = routineResult.awaitingConfirm
             if (routineResult.awaitingConfirm) {
                 confirmAttempted = true
+                if (policy.relativeTop8Enabled) {
+                    emit(
+                        "scheduler-events/1", "confirm_attempt",
+                        mapOf(
+                            "slotId" to plan.slotId,
+                            "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                            "nodeName" to plan.nodeName,
+                            "attempt" to candidate.confirmAttempts + 1,
+                            "budgetBytes" to (policy.confirmSampleBytes + policy.requestOverheadBytes),
+                            "retestAtMs" to candidate.retestAfterMs,
+                            "triggerCode" to confirmTriggerCode?.name.orEmpty(),
+                        ),
+                    )
+                }
                 publishTaskRunning("正在确认 ${plan.nodeName}（CONFIRM）...", snapshot)
                 val confirmHadMarker = candidate.quarantineUntilMs != 0L
                 val confirmWasActive = candidate.isQuarantined(input.nowWallMs)
@@ -3433,6 +3462,25 @@ public class SchedulerCoordinator(
                     plan.nodeKey, plan.nodeName, confirmWasActive, confirmHadMarker, candidate, input.nowWallMs,
                 )
                 if (signal.isCancelled || confirmSample.outcome != SampleOutcome.COMMITTED || confirmResult.discarded) {
+                    val rejectReason = if (signal.isCancelled || confirmSample.outcome != SampleOutcome.COMMITTED) {
+                        "cancelled"
+                    } else {
+                        "confirm_invalid"
+                    }
+                    if (policy.relativeTop8Enabled) {
+                        emit(
+                            "scheduler-events/1", "confirm_rejected",
+                            mapOf(
+                                "slotId" to plan.slotId,
+                                "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                                "nodeName" to plan.nodeName,
+                                "reason" to rejectReason,
+                                "attempts" to candidate.confirmAttempts,
+                                "budgetBytes" to (policy.confirmSampleBytes + policy.requestOverheadBytes),
+                                "retestAtMs" to candidate.retestAfterMs,
+                            ),
+                        )
+                    }
                     engine.invalidateConfirm(snapshot, plan.nodeKey)
                     if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, jitter)
                     publishTaskCompleted("槽位已取消 ${plan.nodeName}", snapshot)
@@ -3451,6 +3499,7 @@ public class SchedulerCoordinator(
                                 else -> "confirm_failed"
                             },
                             "attempts" to candidate.confirmAttempts,
+                            "budgetBytes" to (policy.confirmSampleBytes + policy.requestOverheadBytes),
                             "retestAtMs" to candidate.retestAfterMs,
                             "bytesRead" to confirm.bytesRead,
                         ),
@@ -3625,6 +3674,8 @@ public class SchedulerCoordinator(
                         },
                         "retestAtMs" to deferUntil,
                         "attempts" to candidate.confirmAttempts,
+                        "budgetBytes" to (policy.confirmSampleBytes + policy.requestOverheadBytes),
+                        "untilMs" to deferUntil,
                     ),
                 )
             }
@@ -3666,6 +3717,19 @@ public class SchedulerCoordinator(
                     candidate.retestAfterMs = candidate.switchCooldownUntilMs
                     candidate.retestReason = RetestReason.SWITCH_COOLDOWN
                 }
+                emit(
+                    "scheduler-events/1", "confirm_deferred",
+                    mapOf(
+                        "slotId" to plan.slotId,
+                        "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey),
+                        "nodeName" to plan.nodeName,
+                        "reason" to "switch_cooldown",
+                        "attempts" to candidate.confirmAttempts,
+                        "budgetBytes" to (policy.confirmSampleBytes + policy.requestOverheadBytes),
+                        "retestAtMs" to candidate.retestAfterMs,
+                        "untilMs" to candidate.switchCooldownUntilMs,
+                    ),
+                )
                 // Keep the persisted pool/scores aligned with the unchanged active node after a
                 // failed switch, including the candidate's updated cooldown bookkeeping.
                 val restoredPool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
@@ -3981,6 +4045,7 @@ public class SchedulerCoordinator(
         val scopeKeys = scope.keys
         val degraded = engine.degradedMode(snapshot, nowMs, scopeKeys)
         val scopeCandidates = scopeKeys.mapNotNull { snapshot.candidates[it] }
+        for (c in scopeCandidates) engine.refreshCandidateQuality(c, nowMs)
         val existingKeys = existingPool?.nodes?.map { it.uniqueKey() }.orEmpty()
         val existingKeySet = existingKeys.toSet()
         val activeKey = snapshot.activeNodeKey
@@ -4138,7 +4203,7 @@ public class SchedulerCoordinator(
             "scheduler-events/1", "pool_built",
             mapOf(
                 "poolCount" to ordered.size,
-                "poolKeys" to ordered.map { it.uniqueKey() },
+                "poolNodeIds" to ordered.map { DiagnosticsPrivacy.stableShortHash(it.uniqueKey()) },
                 "poolRanks" to ordered.mapIndexed { idx, n -> mapOf("nodeId" to DiagnosticsPrivacy.stableShortHash(n.uniqueKey()), "rank" to idx + 1) },
                 "degradedMode" to degraded,
                 "scopeCount" to scopeKeys.size,

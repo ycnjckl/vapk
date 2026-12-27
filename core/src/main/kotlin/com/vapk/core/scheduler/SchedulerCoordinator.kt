@@ -442,7 +442,7 @@ public class SchedulerCoordinator(
         snapshot.nextSlotDueAtMs = input.nowWallMs + policy.slotIntervalMs
         snapshot.lastFetchStartedAtMs = input.nowWallMs
         bestCand?.source = NodeSource.ACTIVE
-        val pool = buildPool(snapshot, input.subscriptionId, input.profileId)
+        val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs, allowRoutineEntries = true)
         savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
         store.setProfileLastUpdate(input.subscriptionId, input.profileId, input.nowWallMs)
         var switched = false
@@ -690,13 +690,18 @@ public class SchedulerCoordinator(
         val scores = store.loadProfileScores(subscriptionId, profileId)
             .ifEmpty { seed?.scores.orEmpty() }
             .associateBy { it.nodeKey }
+        val sourcePool = ownPool != null
         for (node in pool.nodes) {
             val key = node.uniqueKey()
             val score = scores[key]
             val state = NodeCandidateState(
                 node = node,
                 nodeKey = key,
-                source = if (score != null) NodeSource.LEGACY else NodeSource.HISTORICAL,
+                source = when {
+                    !sourcePool -> NodeSource.SEED
+                    score != null -> NodeSource.LEGACY
+                    else -> NodeSource.HISTORICAL
+                },
                 lastScore = score?.score ?: 0.0,
                 lastDecisionScore = score?.score ?: 0.0,
                 lastDecisionSpeedMbps = score?.speedMbps ?: 0.0,
@@ -897,7 +902,7 @@ public class SchedulerCoordinator(
             ),
         )
         if (decision.accepted) {
-            val pool = buildPool(snapshot, input.subscriptionId, input.profileId)
+            val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
             val ok = runCatching { runtime.switchToNode(input.subscriptionId, input.profileId, pool, plan.nodeKey) }.getOrDefault(false)
             engine.recordSwitchResult(snapshot, plan.nodeKey, ok, input.nowWallMs, reason = "auto")
             if (ok) {
@@ -906,6 +911,14 @@ public class SchedulerCoordinator(
                 switched = true
             } else {
                 emit("decisions/1", "switch_result", mapOf("result" to "FAILED", "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey)))
+            }
+        } else {
+            // Pool maintenance on every committed slot: existing members are reordered by their
+            // updated scores, and newly confirmed eligible nodes may enter the non-active tail.
+            val pool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
+            if (pool.nodes.isNotEmpty()) {
+                savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
+                runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
             }
         }
         return SchedulerTickResult(if (switched) "switched" else "slot_done", switched)
@@ -954,18 +967,38 @@ public class SchedulerCoordinator(
         )
     }
 
-    private fun buildPool(snapshot: SchedulerSnapshot, subscriptionId: String, profileId: String): CandidatePool {
+    private fun buildPool(
+        snapshot: SchedulerSnapshot,
+        subscriptionId: String,
+        profileId: String,
+        nowMs: Long,
+        allowRoutineEntries: Boolean = false,
+    ): CandidatePool {
         val existing = store.loadProfilePool(subscriptionId, profileId)
+        val existingKeys = existing?.nodes?.map { it.uniqueKey() }?.toSet().orEmpty()
         val catalog = store.loadNodeCatalog(subscriptionId)
         val activeKey = snapshot.activeNodeKey
         val ranked = snapshot.candidates.values
             .filter { it.node.port > 0 && it.node.server.isNotBlank() }
+            .filter { c ->
+                val isActive = c.nodeKey == activeKey && c.source != NodeSource.SEED
+                val isSeed = c.source == NodeSource.SEED
+                val ownSampled = !isSeed && c.lastDecisionAtMs > 0L
+                val notQuarantined = !c.isQuarantined(nowMs)
+                val existingMember = c.nodeKey in existingKeys && !isSeed
+                val routableNew = ownSampled && notQuarantined && (
+                    (allowRoutineEntries && (c.lastEligible || c.provisional)) ||
+                        (c.lastDecisionKind == SampleKind.CONFIRM && (c.lastEligible || c.provisional))
+                    )
+                isActive || (existingMember && notQuarantined) || routableNew
+            }
             .sortedWith(
                 compareByDescending<NodeCandidateState> { it.nodeKey == activeKey }
                     .thenByDescending { it.lastEligible }
                     .thenByDescending { it.lastDecisionScore }
+                    .thenByDescending { it.lastStable }
                     .thenByDescending { it.routineMedianSpeedMbps }
-                    .thenBy { it.lastDecisionAtMs }
+                    .thenByDescending { it.lastDecisionAtMs }
             )
             .take(policy.poolMax)
             .map { it.node }
@@ -975,9 +1008,11 @@ public class SchedulerCoordinator(
     }
 
     private fun savePoolAndScores(snapshot: SchedulerSnapshot, pool: CandidatePool, subscriptionId: String, profileId: String) {
+        if (pool.nodes.isEmpty()) return
         store.saveProfilePool(subscriptionId, profileId, pool)
+        val poolKeys = pool.nodes.map { it.uniqueKey() }.toSet()
         val scores = snapshot.candidates.values.mapNotNull { c ->
-            if (c.nodeKey !in pool.nodes.map { it.uniqueKey() }) return@mapNotNull null
+            if (c.nodeKey !in poolKeys) return@mapNotNull null
             NodeScoreRecord(
                 nodeKey = c.nodeKey,
                 nodeName = c.node.name,

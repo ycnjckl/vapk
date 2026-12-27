@@ -320,7 +320,7 @@ public class SchedulerCoordinator(
         if (previous != null && previous != snapshot.activeNodeKey) {
             snapshot.activeNodeKey = previous
         }
-        if (snapshot.manualNodeKey == null) snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
+        snapshot.manualNodeKey = store.getManualNodeKey(subscriptionId)
         engine.recordFailoverResult(snapshot, successKey, true, nowMs)
         snapshot.state = SchedulerState.PROBING
         snapshot.holdReason = null
@@ -876,7 +876,13 @@ public class SchedulerCoordinator(
         input: SchedulerTickInput,
     ): SchedulerTickResult {
         snapshot.lastFetchStartedAtMs = input.nowWallMs
-        emit("scheduler-events/1", "fetch_started", mapOf("subscriptionId" to input.subscriptionId, "profileId" to input.profileId))
+        emit(
+            "scheduler-events/1", "fetch_started",
+            mapOf(
+                "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
+                "profileId" to input.profileId,
+            ),
+        )
         val result = try {
             subscriptionServiceFactory().refresh(sub, 1)
         } catch (t: Throwable) {
@@ -1073,8 +1079,10 @@ public class SchedulerCoordinator(
             val ok = runCatching { runtime.switchToNode(input.subscriptionId, input.profileId, pool, plan.nodeKey) }.getOrDefault(false)
             engine.recordSwitchResult(snapshot, plan.nodeKey, ok, input.nowWallMs, reason = "auto")
             if (ok) {
-                savePoolAndScores(snapshot, pool, input.subscriptionId, input.profileId)
-                runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
+                // Rebuild after activeNodeKey moved so the persisted pool lists the new active first.
+                val committedPool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
+                savePoolAndScores(snapshot, committedPool, input.subscriptionId, input.profileId)
+                runtime.syncActivePool(input.subscriptionId, input.profileId, committedPool)
                 switched = true
             } else {
                 emit("decisions/1", "switch_result", mapOf("result" to "FAILED", "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey)))

@@ -349,6 +349,65 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun periodicSlotProbesConfirmsAndHotSwitchesToFasterCandidate() {
+        val now = 100_000_000L
+        val threeHours = 3 * 3_600_000L
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 8.0, latencyMs = 80,
+                successRate = 1.0, score = 30.0, label = "CB", speedGrade = "C", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = now - threeHours, stable = true,
+            ),
+            NodeScoreRecord(
+                nodeKey = nodeB.uniqueKey(), nodeName = "B", speedMbps = 3.0, latencyMs = 90,
+                successRate = 1.0, score = 10.0, label = "DB", speedGrade = "D", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = now - threeHours, stable = true,
+            ),
+        )
+        val snap = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            lastFetchStartedAtMs = now
+            nextSlotDueAtMs = 0L
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.LEGACY,
+                lastScore = 30.0, lastDecisionScore = 30.0, lastDecisionSpeedMbps = 8.0,
+                lastDecisionAtMs = now - threeHours, lastDecisionKind = SampleKind.ROUTINE,
+                lastEligible = true, lastStable = true, lastTestedAtMs = now - threeHours,
+            )
+            candidates[nodeB.uniqueKey()] = NodeCandidateState(
+                node = nodeB, nodeKey = nodeB.uniqueKey(), source = NodeSource.LEGACY,
+                lastScore = 10.0, lastDecisionScore = 10.0, lastDecisionSpeedMbps = 3.0,
+                lastDecisionAtMs = now - threeHours, lastDecisionKind = SampleKind.ROUTINE,
+                lastEligible = true, lastStable = true, lastTestedAtMs = now - threeHours,
+            )
+        }
+        stateStore.saveSchedulerSnapshot(snap)
+        var confirmCalls = 0
+        val coord = coordinator(
+            store, stateStore, runtime,
+            probeRoutine = { node -> probeResult(node, if (node.name == "B") 40.0 else 1.0) },
+            probeConfirm = { node -> confirmCalls += 1; probeResult(node, 45.0) },
+        )
+
+        val result = coord.tick(input(now + 1_000L, connected = true))
+
+        assertEquals(result.message, "switched", result.action)
+        assertTrue(result.switched)
+        assertEquals(listOf(nodeB.uniqueKey()), runtime.switches)
+        assertEquals(nodeB.uniqueKey(), runtime.currentKey)
+        assertTrue("expected same-slot CONFIRM", confirmCalls >= 1)
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        assertEquals(nodeB.uniqueKey(), saved.activeNodeKey)
+        assertEquals(nodeB.uniqueKey(), store.pools["s1" to "p"]!!.nodes.first().uniqueKey())
+        assertTrue(saved.candidates[nodeB.uniqueKey()]!!.lastSwitchSuccessAtMs > 0L)
+    }
+
+    @Test
     fun changedProbeConfigInvalidatesSamplesAndVersions() {
         val store = FakeStore(config())
         val stateStore = MemoryStateStore()

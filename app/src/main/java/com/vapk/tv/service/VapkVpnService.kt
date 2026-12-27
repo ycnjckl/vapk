@@ -7,6 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -37,6 +40,7 @@ import libv2ray.Libv2ray
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class VapkVpnService : VpnService() {
     @Volatile private var vpnInterface: ParcelFileDescriptor? = null
@@ -54,6 +58,51 @@ class VapkVpnService : VpnService() {
     @Volatile private var activePool: CandidatePool? = null
     private var activeBuildResult: XrayBuildResult? = null
     @Volatile private var stopping = false
+    private val networkCallbackRegistered = AtomicBoolean(false)
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            notifyNetworkChanged()
+        }
+
+        override fun onLost(network: Network) {
+            notifyNetworkLost()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            // Only react to metered/validated changes; capability spam from our own VPN should
+            // not repeatedly schedule probes.
+            notifyNetworkChanged()
+        }
+    }
+
+    private fun notifyNetworkChanged() {
+        val subId = activeSubscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return
+        if (stopping || !isConnected()) return
+        BackgroundUpdateManager.schedulerTick(applicationContext, subId)
+    }
+
+    private fun notifyNetworkLost() {
+        val subId = activeSubscriptionId ?: AppRepository.getActiveSubscriptionId() ?: return
+        if (stopping || !isConnected()) return
+        BackgroundUpdateManager.cancelScheduler("network_lost")
+        BackgroundUpdateManager.schedulerTick(applicationContext, subId)
+    }
+
+    private fun registerNetworkCallback() {
+        if (!networkCallbackRegistered.compareAndSet(false, true)) return
+        runCatching {
+            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerDefaultNetworkCallback(networkCallback)
+        }.onFailure { networkCallbackRegistered.set(false) }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered.compareAndSet(true, false)) return
+        runCatching {
+            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(networkCallback)
+        }
+    }
 
     private val callback = object : CoreCallbackHandler {
         override fun startup(): Long = 0L
@@ -91,6 +140,7 @@ class VapkVpnService : VpnService() {
 
     override fun onDestroy() {
         instance = null
+        unregisterNetworkCallback()
         stopPeriodicTasks()
         stopping = true
         releaseCore()
@@ -217,6 +267,7 @@ class VapkVpnService : VpnService() {
             updateNotification("已连接 · ${activeNode?.name ?: ""}")
             startStartupHealthTask(sub.id, profileId, pool, selectedKey, startupPlan, activeNode?.name ?: "")
             startPeriodicTasks(sub.id)
+            registerNetworkCallback()
         } catch (e: Throwable) {
             Log.e(TAG, "startVpnInternal failed: ${e.message}", e)
             releaseCore()
@@ -678,6 +729,7 @@ class VapkVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        unregisterNetworkCallback()
         BackgroundUpdateManager.cancelScheduler("vpn_stop")
         stopPeriodicTasks()
         stopping = true

@@ -7,6 +7,8 @@ import com.vapk.core.net.HttpProbeResult
 import com.vapk.core.net.SocksHttpClient
 import com.vapk.core.refresh.ProbeSession
 import com.vapk.core.refresh.RefreshPreferences
+import com.vapk.core.scheduler.ErrorClass
+import com.vapk.core.scheduler.SampleEnvironment
 import com.vapk.core.scoring.ScoringEngine
 import java.net.SocketTimeoutException
 

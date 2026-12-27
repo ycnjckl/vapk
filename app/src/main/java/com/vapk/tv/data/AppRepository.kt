@@ -42,6 +42,8 @@ data class AppPreferences(
     // GitHub Releases redirect and raw.githubusercontent.com both timed out on phone tests;
     // jsDelivr serves the same release-branch dlc.dat quickly.
     val geositeUrl: String = AppDefaults.GEOSITE_URL,
+    val diagnosticsEnabled: Boolean = false,
+    val diagnosticsDeepEnabled: Boolean = false,
 )
 
 typealias StoredScore = NodeScoreRecord
@@ -122,6 +124,8 @@ object AppRepository {
                 speedTestUrl = speedUrl,
                 gfwlistUrl = gfwlistUrl,
                 geositeUrl = geositeUrl,
+                diagnosticsEnabled = o.optBoolean("diagnosticsEnabled", defaults.diagnosticsEnabled),
+                diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
             )
             if (prefsMigrated) {
                 // Persist migrated values immediately, otherwise the markers would make the next
@@ -147,6 +151,8 @@ object AppRepository {
             .put("speedTestUrl", p.speedTestUrl)
             .put("gfwlistUrl", p.gfwlistUrl)
             .put("geositeUrl", p.geositeUrl)
+            .put("diagnosticsEnabled", p.diagnosticsEnabled)
+            .put("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled)
         prefs.edit()
             .putString(KEY_PREFS, o.toString())
             .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)

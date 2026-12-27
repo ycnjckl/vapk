@@ -44,6 +44,8 @@ data class DesktopPrefs(
     val gfwlistUrl: String = AppDefaults.GFWLIST_URL,
     val geositeUrl: String = AppDefaults.GEOSITE_URL,
     val geoipUrl: String = AppDefaults.GEOIP_URL,
+    val diagnosticsEnabled: Boolean = false,
+    val diagnosticsDeepEnabled: Boolean = false,
 )
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
@@ -174,6 +176,8 @@ object DesktopStore {
             gfwlistUrl = PreferenceMigrations.normalizeGfwlistUrl(p.getProperty("gfwlistUrl")),
             geositeUrl = PreferenceMigrations.normalizeGeositeUrl(p.getProperty("geositeUrl")),
             geoipUrl = p.getProperty("geoipUrl")?.takeIf { it.isNotBlank() } ?: d.geoipUrl,
+            diagnosticsEnabled = p.getProperty("diagnosticsEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsEnabled,
+            diagnosticsDeepEnabled = p.getProperty("diagnosticsDeepEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsDeepEnabled,
         )
     }
 
@@ -194,6 +198,8 @@ object DesktopStore {
         o.setProperty("gfwlistUrl", p.gfwlistUrl)
         o.setProperty("geositeUrl", p.geositeUrl)
         o.setProperty("geoipUrl", p.geoipUrl)
+        o.setProperty("diagnosticsEnabled", p.diagnosticsEnabled.toString())
+        o.setProperty("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled.toString())
         saveProps(prefsFile, o)
     }
 

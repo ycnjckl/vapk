@@ -18,6 +18,8 @@ import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.rules.GfwListParser
 import com.vapk.core.rules.RuleAssetUpdater
+import com.vapk.core.scheduler.DiagnosticsFileWriter
+import com.vapk.core.scheduler.DiagnosticsSink
 import com.vapk.core.scheduler.SchedulerCoordinator
 import com.vapk.core.scheduler.SchedulerTickInput
 import com.vapk.core.startup.CachedNodeEntry
@@ -255,6 +257,14 @@ object DesktopController {
     private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-scheduler").apply { isDaemon = true }
     }
+    private val diagnosticsWriter by lazy {
+        DiagnosticsFileWriter(File(DesktopStore.dataDir(), "diagnostics"))
+    }
+    private val diagnostics = DiagnosticsSink { schema, event, fields ->
+        if (DesktopStore.loadPrefs().diagnosticsEnabled) {
+            diagnosticsWriter.emit(schema, event, fields)
+        }
+    }
     private val schedulerCoordinator: SchedulerCoordinator by lazy {
         SchedulerCoordinator(
             store = refreshStore,
@@ -263,7 +273,7 @@ object DesktopController {
             probeFactory = ProbeSessionFactory { nodes, preferences -> DesktopProbeSession(nodes, preferences) },
             preferencesProvider = ::refreshPreferences,
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
-            diagnostics = null,
+            diagnostics = diagnostics,
         )
     }
 

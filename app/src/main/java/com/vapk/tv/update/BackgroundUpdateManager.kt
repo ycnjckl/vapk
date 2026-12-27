@@ -19,9 +19,11 @@ import com.vapk.core.refresh.RefreshPreferences
 import com.vapk.core.refresh.RefreshRuntime
 import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.scheduler.DiagnosticsFileWriter
+import com.vapk.core.scheduler.DiagnosticsSink
 import com.vapk.core.scheduler.SchedulerCoordinator
 import com.vapk.core.scheduler.SchedulerTickInput
-import com.vapk.core.scheduler.SchedulerTickResult
+import java.io.File
 import com.vapk.core.subscription.HttpSubscriptionFetcher
 import com.vapk.core.subscription.NodeCatalogSnapshot
 import com.vapk.core.subscription.SubscriptionRefreshService
@@ -166,6 +168,14 @@ object BackgroundUpdateManager {
     private val schedulerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vapk-scheduler").apply { isDaemon = true }
     }
+    private val diagnosticsWriter by lazy {
+        DiagnosticsFileWriter(File(VapkRuntime.context().filesDir, "diagnostics"))
+    }
+    private val diagnostics = DiagnosticsSink { schema, event, fields ->
+        if (AppRepository.loadPreferences().diagnosticsEnabled) {
+            diagnosticsWriter.emit(schema, event, fields)
+        }
+    }
     private val schedulerCoordinator: SchedulerCoordinator by lazy {
         SchedulerCoordinator(
             store = store,
@@ -174,7 +184,7 @@ object BackgroundUpdateManager {
             probeFactory = probeFactory,
             preferencesProvider = ::refreshPreferences,
             subscriptionServiceFactory = { SubscriptionRefreshService(HttpSubscriptionFetcher()) },
-            diagnostics = null,
+            diagnostics = diagnostics,
         )
     }
 

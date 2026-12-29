@@ -43,6 +43,19 @@ data class NodeDisplayItem(
     val qualityUsable: Boolean = false,
     val degradedUsable: Boolean = false,
     val validSample: Boolean = false,
+    val rankingUpdatedAtMs: Long = 0L,
+    val routineMedianLatencyMs: Long = -1L,
+    val lastDecisionSpeedMbps: Double = 0.0,
+    val lastDecisionLatencyMs: Long = -1L,
+    val lastDecisionLabel: String = "",
+    val lastDecisionScore: Double = 0.0,
+    val lastDecisionKind: SampleKind? = null,
+    val lastDecisionAtMs: Long = 0L,
+    val lastDecisionSampleBytes: Long = 0L,
+    val lastDecisionStale: Boolean = false,
+    val activeRefSpeedMbps: Double? = null,
+    val activeRefMeasuredAtMs: Long = 0L,
+    val activeRefSource: ActiveRefSource? = null,
 )
 
 data class NodeDisplaySection(
@@ -118,10 +131,37 @@ object NodeDisplayClassifier {
             val inFlightKind = if (inFlight) snapshot?.inFlight?.kind else null
             val label = candidate?.lastLabel?.takeIf { it.isNotBlank() } ?: record?.label.orEmpty()
             val speed = candidate?.lastDecisionSpeedMbps ?: record?.speedMbps ?: 0.0
-            val latency = candidate?.routineMedianLatencyMs?.takeIf { it > 0L }
+            val scoreValue = candidate?.lastDecisionScore ?: record?.score ?: 0.0
+            // Locate the concrete sample behind the latest decision so dependent fields stay
+            // same-source. Legacy record fallback / hydrated candidates (kind == null) have no
+            // matching sample and fall back to routine median / record latency.
+            val decisionSample: NodeSample? = candidate?.let { c ->
+                val kind = c.lastDecisionKind
+                val at = c.lastDecisionAtMs
+                if (kind != null) {
+                    val ofKind = c.validSamples.filter { it.testKind == kind }
+                    ofKind.firstOrNull { at > 0L && it.timestampMs == at }
+                        ?: ofKind.maxByOrNull { it.timestampMs }
+                } else if (at > 0L) {
+                    c.validSamples.firstOrNull { it.timestampMs == at }
+                } else {
+                    null
+                }
+            }
+            val routineMedianLatency = candidate?.routineMedianLatencyMs?.takeIf { it > 0L } ?: -1L
+            val lastDecisionLatency = decisionSample?.latencyMs?.takeIf { it > 0L }
+                ?: routineMedianLatency.takeIf { it > 0L }
                 ?: record?.latencyMs
                 ?: -1L
-            val scoreValue = candidate?.lastDecisionScore ?: record?.score ?: 0.0
+            val lastDecisionSampleBytes = decisionSample?.sampleBytes ?: 0L
+            val lastDecisionKind = candidate?.lastDecisionKind
+            val lastDecisionAt = candidate?.lastDecisionAtMs?.takeIf { it > 0L }
+                ?: record?.timestamp?.takeIf { it > 0L }
+                ?: 0L
+            val lastDecisionStale = lastDecisionAt > 0L &&
+                nowMs - lastDecisionAt > AppDefaults.NODE_SAMPLE_TTL_MS
+            // Displayed title/speed/score/latency all come from the latest decision sample.
+            val latency = lastDecisionLatency
             val eligible = candidate?.lastEligible ?: record?.eligible ?: false
             val provisional = candidate?.provisional ?: false
             val stable = candidate?.lastStable ?: record?.stable ?: false
@@ -155,9 +195,21 @@ object NodeDisplayClassifier {
             val screenedLatency = candidate?.screenedLatencyMs
             val source = candidate?.source ?: if (group == NodeDisplayGroup.POOL) NodeSource.LEGACY else null
             val quarantined = quarantineUntil > nowMs
+            val rankingUpdatedAt = freshRoutine?.timestampMs ?: 0L
             val rankText = rankingSpeed.takeIf { it > 0.0 }?.let {
-                "排名速度 ${fmtSpeed(it)} Mbps（${rankingSamples.coerceAtLeast(1)} 样本）"
+                if (rankingSamples > 0) {
+                    "排名速度 ${fmtSpeed(it)} Mbps（$rankingSamples 样本）"
+                } else {
+                    "历史速度 ${fmtSpeed(it)} Mbps（无有效排名样本）"
+                }
             }.orEmpty()
+            val snapshotForRef = snapshot?.takeIf { active }
+            val activeRefSpeed = snapshotForRef?.activeRefSpeedMbps
+            val activeRefMeasuredAt = snapshotForRef?.activeRefMeasuredAtMs ?: 0L
+            val activeRefSource = snapshotForRef?.activeRefSource
+            val activeRefText = activeRefSpeed?.let {
+                "当前基准 ${fmtSpeed(it)} Mbps（${(activeRefSource ?: ActiveRefSource.UNKNOWN).name}）"
+            }
             val absText = if (label.isNotBlank() || scoreValue > 0.0) {
                 "绝对评分参考 ${if (label.isBlank()) "-" else label} ${fmtScore(scoreValue)}"
             } else ""
@@ -180,6 +232,7 @@ object NodeDisplayClassifier {
                     detail = listOfNotNull(
                         poolRank?.let { "优选池排名 #$it" },
                         rankText.ifBlank { null },
+                        activeRefText,
                         when {
                             qualityUsable -> "质量可用"
                             degradedUsable -> "高延迟兜底可用"
@@ -293,6 +346,19 @@ object NodeDisplayClassifier {
                 qualityUsable = qualityUsable,
                 degradedUsable = degradedUsable,
                 validSample = validSample,
+                rankingUpdatedAtMs = rankingUpdatedAt,
+                routineMedianLatencyMs = routineMedianLatency,
+                lastDecisionSpeedMbps = speed,
+                lastDecisionLatencyMs = lastDecisionLatency,
+                lastDecisionLabel = label,
+                lastDecisionScore = scoreValue,
+                lastDecisionKind = lastDecisionKind,
+                lastDecisionAtMs = lastDecisionAt,
+                lastDecisionSampleBytes = lastDecisionSampleBytes,
+                lastDecisionStale = lastDecisionStale,
+                activeRefSpeedMbps = activeRefSpeed,
+                activeRefMeasuredAtMs = activeRefMeasuredAt,
+                activeRefSource = activeRefSource,
             )
         }
 

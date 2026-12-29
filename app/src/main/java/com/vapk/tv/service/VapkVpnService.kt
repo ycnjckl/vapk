@@ -23,6 +23,8 @@ import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.RuleMode
 import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.rules.GfwListParser
+import com.vapk.core.scheduler.ActiveRefSource
+import com.vapk.core.scheduler.SchedulerSnapshot
 import com.vapk.core.startup.CachedNodeEntry
 import com.vapk.core.startup.StartupPlan
 import com.vapk.core.startup.StartupPlanner
@@ -45,6 +47,29 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+private data class ActiveMetricsSnapshot(
+    val rankingSpeedMbps: Double = 0.0,
+    val rankingSampleCount: Int = 0,
+    val activeRefSpeedMbps: Double? = null,
+    val activeRefMeasuredAtMs: Long = 0L,
+    val activeRefSource: ActiveRefSource? = null,
+)
+
+private fun activeMetricsFromSnapshot(snapshot: SchedulerSnapshot?, nodeKey: String): ActiveMetricsSnapshot {
+    val candidate = snapshot?.candidates?.get(nodeKey)
+    val refSpeed = snapshot?.activeRefSpeedMbps
+    // activeRef belongs to the snapshot's active node; never attach the previous active node's
+    // baseline to a different node being switched in.
+    val refApplies = refSpeed != null && snapshot?.activeNodeKey == nodeKey
+    return ActiveMetricsSnapshot(
+        rankingSpeedMbps = candidate?.rankingSpeedMbps ?: 0.0,
+        rankingSampleCount = candidate?.rankingSampleCount ?: 0,
+        activeRefSpeedMbps = if (refApplies) refSpeed else null,
+        activeRefMeasuredAtMs = if (refApplies) snapshot?.activeRefMeasuredAtMs ?: 0L else 0L,
+        activeRefSource = if (refApplies) snapshot?.activeRefSource else null,
+    )
+}
 
 class VapkVpnService : VpnService() {
     @Volatile private var vpnInterface: ParcelFileDescriptor? = null
@@ -223,12 +248,13 @@ class VapkVpnService : VpnService() {
                 seed?.scores.orEmpty()
             }
             val scoreByKey = scores.associateBy { it.nodeKey }
-            val snapshotCandidates = AppRepository.schedulerStateStore()
-                .loadSchedulerSnapshot(sub.id, profileId)?.candidates
+            val activeSnapshot = AppRepository.schedulerStateStore()
+                .loadSchedulerSnapshot(sub.id, profileId)
                 ?: seed?.sourceProfileId?.let { seedProfileId ->
                     AppRepository.schedulerStateStore()
-                        .loadSchedulerSnapshot(sub.id, seedProfileId)?.candidates
-                }.orEmpty()
+                        .loadSchedulerSnapshot(sub.id, seedProfileId)
+                }
+            val snapshotCandidates = activeSnapshot?.candidates.orEmpty()
             val cachedHistory = StartupPlanner.cachedEntries(scores, snapshotCandidates)
             val startupPrefs = AppRepository.loadPreferences()
             val topCachedKey = pool.nodes.firstOrNull()?.uniqueKey()
@@ -288,6 +314,7 @@ class VapkVpnService : VpnService() {
             activeBuildResult = build
 
             val activeScore = scoreByKey[selectedKey]
+            val activeMetrics = activeMetricsFromSnapshot(activeSnapshot, selectedKey)
             val activeNode = pool.nodes.firstOrNull { it.uniqueKey() == selectedKey }
             val overrideOk = activeTag?.let { XrayApiClient.overrideBalancerTarget(API_PORT, BALANCER_TAG, it) } ?: false
             val warning = if (!overrideOk) "核心已启动，但初始节点热切换接口未响应" else null
@@ -304,7 +331,12 @@ class VapkVpnService : VpnService() {
                     activeNodeName = activeNode?.name ?: "未知节点",
                     activeLabel = activeScore?.label ?: "--",
                     activeSpeedMbps = activeScore?.speedMbps ?: 0.0,
-                    activeLatencyMs = activeScore?.latencyMs ?: -1,
+                    activeLatencyMs = activeScore?.latencyMs ?: -1L,
+                    activeRankingSpeedMbps = activeMetrics.rankingSpeedMbps,
+                    activeRankingSampleCount = activeMetrics.rankingSampleCount,
+                    activeRefSpeedMbps = activeMetrics.activeRefSpeedMbps,
+                    activeRefMeasuredAtMs = activeMetrics.activeRefMeasuredAtMs,
+                    activeRefSource = activeMetrics.activeRefSource,
                     tagsByNodeKey = activeTagsByKey,
                     nodeKeyByTag = activeTagsByKey.entries.associate { (k, v) -> v to k },
                     activePool = pool,
@@ -445,11 +477,22 @@ class VapkVpnService : VpnService() {
             if (healthy && profileMatches(profileId)) {
                 val node = pool.nodes.firstOrNull { it.uniqueKey() == effectiveKey }
                 VapkRuntime.update {
+                    // Correcting key/name without a matched score publish must not leave the previous
+                    // node's score/ranking/activeRef displayed under the new node name.
+                    val keyChanged = it.activeNodeKey != effectiveKey
                     it.copy(
                         activeNodeKey = effectiveKey,
                         activeNodeName = node?.name ?: selectedName,
                         lastHealthHealthy = true,
                         lastError = null,
+                        activeLabel = if (keyChanged) "--" else it.activeLabel,
+                        activeSpeedMbps = if (keyChanged) 0.0 else it.activeSpeedMbps,
+                        activeLatencyMs = if (keyChanged) -1L else it.activeLatencyMs,
+                        activeRankingSpeedMbps = if (keyChanged) 0.0 else it.activeRankingSpeedMbps,
+                        activeRankingSampleCount = if (keyChanged) 0 else it.activeRankingSampleCount,
+                        activeRefSpeedMbps = if (keyChanged) null else it.activeRefSpeedMbps,
+                        activeRefMeasuredAtMs = if (keyChanged) 0L else it.activeRefMeasuredAtMs,
+                        activeRefSource = if (keyChanged) null else it.activeRefSource,
                     )
                 }
             } else if (!healthy && !stopping && profileMatches(profileId)) {
@@ -506,6 +549,18 @@ class VapkVpnService : VpnService() {
         AppRepository.setLastGoodNodeKey(subscriptionId, key)
     }
 
+    private fun loadActiveMetrics(
+        subscriptionId: String?,
+        profileId: String,
+        nodeKey: String,
+    ): ActiveMetricsSnapshot {
+        if (subscriptionId == null) return ActiveMetricsSnapshot()
+        val snapshot = runCatching {
+            AppRepository.schedulerStateStore().loadSchedulerSnapshot(subscriptionId, profileId)
+        }.getOrNull()
+        return activeMetricsFromSnapshot(snapshot, nodeKey)
+    }
+
     @Synchronized
     fun switchToNodeKey(nodeKey: String, profileId: String? = null): Boolean {
         val expectedProfile = profileId
@@ -533,15 +588,21 @@ class VapkVpnService : VpnService() {
             val score = subId?.let {
                 AppRepository.loadProfileScores(it, expectedProfile).firstOrNull { s -> s.nodeKey == nodeKey }
             }
+            val metrics = loadActiveMetrics(subId, expectedProfile, nodeKey)
             val node = activePool?.nodes?.firstOrNull { it.uniqueKey() == nodeKey }
             VapkRuntime.update {
                 it.copy(
                     activeNodeKey = nodeKey,
                     activeNodeTag = tag,
-                    activeNodeName = node?.name ?: it.activeNodeName,
-                    activeLabel = score?.label ?: it.activeLabel,
-                    activeSpeedMbps = score?.speedMbps ?: it.activeSpeedMbps,
-                    activeLatencyMs = score?.latencyMs ?: it.activeLatencyMs,
+                    activeNodeName = node?.name ?: "未知节点",
+                    activeLabel = score?.label ?: "--",
+                    activeSpeedMbps = score?.speedMbps ?: 0.0,
+                    activeLatencyMs = score?.latencyMs ?: -1L,
+                    activeRankingSpeedMbps = metrics.rankingSpeedMbps,
+                    activeRankingSampleCount = metrics.rankingSampleCount,
+                    activeRefSpeedMbps = metrics.activeRefSpeedMbps,
+                    activeRefMeasuredAtMs = metrics.activeRefMeasuredAtMs,
+                    activeRefSource = metrics.activeRefSource,
                     lastError = null,
                 )
             }
@@ -559,6 +620,33 @@ class VapkVpnService : VpnService() {
                 activeLabel = record.label,
                 activeSpeedMbps = record.speedMbps,
                 activeLatencyMs = record.latencyMs,
+            )
+        }
+        return true
+    }
+
+    @Synchronized
+    fun updateActiveMetricsForProfile(
+        profileId: String,
+        record: NodeScoreRecord,
+        rankingSpeedMbps: Double,
+        rankingSampleCount: Int,
+        activeRefSpeedMbps: Double?,
+        activeRefMeasuredAtMs: Long,
+        activeRefSource: ActiveRefSource?,
+    ): Boolean {
+        if (!profileMatches(profileId)) return false
+        if (activeNodeKey != record.nodeKey) return false
+        VapkRuntime.update {
+            it.copy(
+                activeLabel = record.label,
+                activeSpeedMbps = record.speedMbps,
+                activeLatencyMs = record.latencyMs,
+                activeRankingSpeedMbps = rankingSpeedMbps,
+                activeRankingSampleCount = rankingSampleCount,
+                activeRefSpeedMbps = activeRefSpeedMbps,
+                activeRefMeasuredAtMs = activeRefMeasuredAtMs,
+                activeRefSource = activeRefSource,
             )
         }
         return true
@@ -604,6 +692,7 @@ class VapkVpnService : VpnService() {
             activePool = pool
             val score = AppRepository.loadProfileScores(subscriptionId, profileId)
                 .firstOrNull { it.nodeKey == selectedKey }
+            val metrics = loadActiveMetrics(subscriptionId, profileId, selectedKey)
             val node = pool.nodes.firstOrNull { it.uniqueKey() == selectedKey }
             activeTag?.let { XrayApiClient.overrideBalancerTarget(API_PORT, BALANCER_TAG, it) }
             VapkRuntime.update {
@@ -617,7 +706,12 @@ class VapkVpnService : VpnService() {
                     activeNodeName = node?.name ?: "未知节点",
                     activeLabel = score?.label ?: "--",
                     activeSpeedMbps = score?.speedMbps ?: 0.0,
-                    activeLatencyMs = score?.latencyMs ?: -1,
+                    activeLatencyMs = score?.latencyMs ?: -1L,
+                    activeRankingSpeedMbps = metrics.rankingSpeedMbps,
+                    activeRankingSampleCount = metrics.rankingSampleCount,
+                    activeRefSpeedMbps = metrics.activeRefSpeedMbps,
+                    activeRefMeasuredAtMs = metrics.activeRefMeasuredAtMs,
+                    activeRefSource = metrics.activeRefSource,
                     tagsByNodeKey = activeTagsByKey,
                     nodeKeyByTag = activeTagsByKey.entries.associate { (k, v) -> v to k },
                     activePool = pool,
@@ -807,7 +901,20 @@ class VapkVpnService : VpnService() {
         if (effective == null) {
             activePool = null
             activePoolProfileId = null
-            VapkRuntime.update { it.copy(activePool = null, statusText = "网络已切换，等待节点池...") }
+            VapkRuntime.update {
+                it.copy(
+                    activePool = null,
+                    statusText = "网络已切换，等待节点池...",
+                    activeLabel = "--",
+                    activeSpeedMbps = 0.0,
+                    activeLatencyMs = -1L,
+                    activeRankingSpeedMbps = 0.0,
+                    activeRankingSampleCount = 0,
+                    activeRefSpeedMbps = null,
+                    activeRefMeasuredAtMs = 0L,
+                    activeRefSource = null,
+                )
+            }
             requestProfileRefresh(subscriptionId, profileId)
             return
         }
@@ -943,7 +1050,12 @@ class VapkVpnService : VpnService() {
                 activeNodeName = "",
                 activeLabel = "--",
                 activeSpeedMbps = 0.0,
-                activeLatencyMs = -1,
+                activeLatencyMs = -1L,
+                activeRankingSpeedMbps = 0.0,
+                activeRankingSampleCount = 0,
+                activeRefSpeedMbps = null,
+                activeRefMeasuredAtMs = 0L,
+                activeRefSource = null,
                 tagsByNodeKey = emptyMap(),
                 nodeKeyByTag = emptyMap(),
                 lastHealthHealthy = false,
@@ -1039,6 +1151,23 @@ class VapkVpnService : VpnService() {
         }
         fun updateActiveScore(profileId: String, record: NodeScoreRecord): Boolean =
             instance?.updateActiveScoreForProfile(profileId, record) ?: false
+        fun updateActiveMetrics(
+            profileId: String,
+            record: NodeScoreRecord,
+            rankingSpeedMbps: Double,
+            rankingSampleCount: Int,
+            activeRefSpeedMbps: Double?,
+            activeRefMeasuredAtMs: Long,
+            activeRefSource: ActiveRefSource?,
+        ): Boolean = instance?.updateActiveMetricsForProfile(
+            profileId = profileId,
+            record = record,
+            rankingSpeedMbps = rankingSpeedMbps,
+            rankingSampleCount = rankingSampleCount,
+            activeRefSpeedMbps = activeRefSpeedMbps,
+            activeRefMeasuredAtMs = activeRefMeasuredAtMs,
+            activeRefSource = activeRefSource,
+        ) ?: false
         fun isRunningInstance(): Boolean = instance?.isConnected() == true
     }
 }

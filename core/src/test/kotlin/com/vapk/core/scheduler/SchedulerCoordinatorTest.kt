@@ -20,6 +20,7 @@ import com.vapk.core.subscription.SubscriptionRefreshService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -184,6 +185,16 @@ class SchedulerCoordinatorTest {
         }
     }
 
+    private data class ActiveMetricsUpdate(
+        val nodeKey: String,
+        val rankingSpeedMbps: Double,
+        val rankingSampleCount: Int,
+        val activeRefSpeedMbps: Double?,
+        val activeRefMeasuredAtMs: Long,
+        val activeRefSource: ActiveRefSource?,
+        val record: NodeScoreRecord,
+    )
+
     private class FakeRuntime : RefreshRuntime {
         var currentKey: String? = null
         var connected = false
@@ -192,6 +203,7 @@ class SchedulerCoordinatorTest {
         val taskUpdates = ArrayList<String>()
         val syncedPools = ArrayList<CandidatePool>()
         val scoreUpdates = ArrayList<NodeScoreRecord>()
+        val metricUpdates = ArrayList<ActiveMetricsUpdate>()
         var onSwitch: ((String) -> Unit)? = null
         var switchSucceeds: Boolean = true
 
@@ -220,6 +232,28 @@ class SchedulerCoordinatorTest {
         }
         override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {
             scoreUpdates.add(record)
+        }
+        override fun updateActiveMetrics(
+            profileId: String,
+            record: NodeScoreRecord,
+            rankingSpeedMbps: Double,
+            rankingSampleCount: Int,
+            activeRefSpeedMbps: Double?,
+            activeRefMeasuredAtMs: Long,
+            activeRefSource: ActiveRefSource?,
+        ) {
+            metricUpdates.add(
+                ActiveMetricsUpdate(
+                    nodeKey = record.nodeKey,
+                    rankingSpeedMbps = rankingSpeedMbps,
+                    rankingSampleCount = rankingSampleCount,
+                    activeRefSpeedMbps = activeRefSpeedMbps,
+                    activeRefMeasuredAtMs = activeRefMeasuredAtMs,
+                    activeRefSource = activeRefSource,
+                    record = record,
+                ),
+            )
+            updateActiveScore(profileId, record)
         }
         override fun syncActivePool(subscriptionId: String, profileId: String, pool: CandidatePool) {
             syncedPools.add(pool)
@@ -1656,6 +1690,38 @@ class SchedulerCoordinatorTest {
         assertEquals(listOf(nodeB.uniqueKey()), store.pools["s1" to "p"]!!.nodes.map { it.uniqueKey() })
         assertTrue(saved.candidates[nodeB.uniqueKey()]!!.lastSwitchSuccessAtMs > 0L)
         assertTrue(runtime.syncedPools.isNotEmpty())
+        val metrics = runtime.metricUpdates.last()
+        assertEquals(nodeB.uniqueKey(), metrics.nodeKey)
+    }
+
+    @Test
+    fun hydratedLegacyScoresUseUnknownDecisionKindAndPublishActiveMetrics() {
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime().apply { connected = true; currentKey = nodeA.uniqueKey() }
+        store.pools["s1" to "p"] = CandidatePool(nodes = listOf(nodeA, nodeB))
+        store.scores["s1" to "p"] = listOf(
+            NodeScoreRecord(
+                nodeKey = nodeA.uniqueKey(), nodeName = "A", speedMbps = 8.0, latencyMs = 80,
+                successRate = 1.0, score = 40.0, label = "CB", speedGrade = "C", latencyGrade = "B",
+                eligible = true, reason = "ok", timestamp = 1_000L, stable = true,
+            ),
+        )
+        val coord = coordinator(store, stateStore, runtime)
+
+        assertTrue(coord.recordManualSwitch("s1", "p", nodeA.uniqueKey(), 2_000L))
+
+        val saved = stateStore.snapshots["s1" to "p"]!!
+        val hydrated = saved.candidates[nodeA.uniqueKey()]!!
+        assertNull(hydrated.lastDecisionKind)
+        assertEquals(1_000L, hydrated.lastDecisionAtMs)
+        val metrics = runtime.metricUpdates.last()
+        assertEquals(nodeA.uniqueKey(), metrics.nodeKey)
+        assertEquals(8.0, metrics.record.speedMbps, 1e-9)
+        assertEquals(0, metrics.rankingSampleCount)
+        assertEquals(8.0, metrics.activeRefSpeedMbps!!, 1e-9)
+        assertEquals(1_000L, metrics.activeRefMeasuredAtMs)
+        assertEquals(ActiveRefSource.LEGACY_STALE, metrics.activeRefSource)
     }
 
     @Test
@@ -2963,6 +3029,11 @@ class SchedulerCoordinatorTest {
         assertTrue(events.any { it["event"] == "active_calibration_started" })
         assertEquals(1.0, saved.activeRefSpeedMbps!!, 1e-9)
         assertEquals(ActiveRefSource.CONFIRM, saved.activeRefSource)
+        val calibrationMetric = runtime.metricUpdates.firstOrNull {
+            it.nodeKey == nodeA.uniqueKey() && it.activeRefSource == ActiveRefSource.CALIBRATION
+        }
+        assertNotNull(calibrationMetric)
+        assertTrue(calibrationMetric!!.activeRefSpeedMbps!! in 0.49..0.51)
     }
 
     @Test

@@ -9,6 +9,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.vapk.core.scheduler.ActiveRefSource
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.ExitRegionResolver
 import com.vapk.tv.service.RuntimeListener
@@ -16,7 +17,18 @@ import com.vapk.tv.service.RuntimeState
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.service.VapkVpnService
 import com.vapk.tv.update.BackgroundUpdateManager
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+
+internal fun activeRefSourceLabel(source: ActiveRefSource?): String = when (source) {
+    ActiveRefSource.CALIBRATION -> "自动校准"
+    ActiveRefSource.ROUTINE -> "ROUTINE 测速"
+    ActiveRefSource.CONFIRM -> "CONFIRM 确认"
+    ActiveRefSource.LEGACY_STALE -> "历史旧值"
+    ActiveRefSource.UNKNOWN -> "来源未知"
+    null -> "未知"
+}
 
 class MainActivity : Activity(), RuntimeListener {
     private lateinit var statusView: TextView
@@ -29,6 +41,7 @@ class MainActivity : Activity(), RuntimeListener {
     private lateinit var connectButton: Button
     private var autoConnectChecked = false
     private var connectWhenReady = false
+    private val timeOnly = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -222,7 +235,35 @@ class MainActivity : Activity(), RuntimeListener {
         nodeView.text = if (prefs.autoSelect) "当前节点：$nodeName（自动）" else "当前节点：$nodeName（手动锁定）"
         val speed = if (state.activeSpeedMbps > 0) String.format(Locale.US, "%.1f Mbps", state.activeSpeedMbps) else "--"
         val latency = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
-        scoreView.text = "综合等级：${state.activeLabel}   下载：$speed   延迟：$latency"
+        val rankText = if (state.activeRankingSpeedMbps > 0.0) {
+            String.format(
+                Locale.US,
+                "%.1f Mbps（%d 样本）",
+                state.activeRankingSpeedMbps,
+                state.activeRankingSampleCount.coerceAtLeast(0),
+            )
+        } else {
+            "--"
+        }
+        val refSpeed = state.activeRefSpeedMbps
+        val refSource = state.activeRefSource
+        val refText = if (refSpeed != null && refSpeed > 0.0 && refSource != null) {
+            val measuredAt = if (state.activeRefMeasuredAtMs > 0L) {
+                timeOnly.format(Date(state.activeRefMeasuredAtMs))
+            } else {
+                "--"
+            }
+            String.format(Locale.US, "%.2f Mbps（%s，%s）", refSpeed, activeRefSourceLabel(refSource), measuredAt)
+        } else {
+            "--"
+        }
+        scoreView.text = buildString {
+            append("综合等级：${state.activeLabel}   下载：$speed   延迟：$latency")
+            appendLine()
+            append("调度排名：$rankText")
+            appendLine()
+            append("当前基准：$refText")
+        }
         val activeNode = state.activePool?.nodes?.firstOrNull { it.uniqueKey() == state.activeNodeKey }
         val exitCached = activeNode?.let { ExitRegionResolver.cached(it) }
         exitView.text = when {

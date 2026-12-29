@@ -3,9 +3,11 @@ package com.vapk.desktop
 import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.RuleMode
 import com.vapk.core.net.SocksHttpClient
+import com.vapk.core.scheduler.ActiveRefSource
 import com.vapk.core.scheduler.NodeDisplayClassifier
 import com.vapk.core.scheduler.NodeDisplayGroup
 import com.vapk.core.scheduler.NodeSource
+import com.vapk.core.scheduler.SampleKind
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.awt.BorderLayout
@@ -113,6 +115,14 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private var lastRunning = false
     private var lastSubId: String? = null
     private var lastStatusText = ""
+    private var lastActiveLabel = "--"
+    private var lastActiveSpeedMbps = 0.0
+    private var lastActiveLatencyMs = -1L
+    private var lastActiveRankingSpeedMbps = 0.0
+    private var lastActiveRankingSampleCount = 0
+    private var lastActiveRefSpeedMbps: Double? = null
+    private var lastActiveRefMeasuredAtMs = 0L
+    private var lastActiveRefSource: ActiveRefSource? = null
 
     fun start() {
         title = "Vapk"
@@ -310,6 +320,11 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         row.add(detectExit)
         root.add(row)
         root.add(Ui.label("点击任意节点会切换为手动锁定并立即生效。", 12, Ui.MUTED))
+        root.add(Ui.hint("分组：进池=优选池；待测=待测队列；待筛选=延迟筛选；已测=已测候选（未进池）；未测=未测候选。"))
+        root.add(Ui.hint("口径：调度排名速度=TTL 内有效 ROUTINE 样本中位数（用于调度）；测速时间=最近决策样本时间；绝对评分仅供参考，不参与调度。"))
+        root.add(Ui.hint("最近决策：按样本类型/字节/时间单独展示，过期标记[历史样本]；无类型历史记录显示“历史记录”。"))
+        root.add(Ui.hint("当前基准（activeRef）：当前节点最近校准/决策速度基准，展示来源与时间（仅 active 节点）。"))
+        root.add(Ui.hint("跨端提示：Android / Windows 各自拉取订阅端点可能轮换，候选集合与端点可能不同；跨端对比请核对 server:port 与测速时间。"))
         root.add(Ui.spacer(8))
         nodesListPanel = Ui.panel()
         root.add(nodesListPanel)
@@ -803,20 +818,59 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                         if (item.active) append("● ")
                         else if (isPool) append("#${item.poolRank ?: 0} ")
                         else append("· ")
+                        if (item.active) append("[当前] ")
+                        else if (isPool) append("[优选池] ")
                         append("[$grade]  ")
-                        append(if (item.speedMbps > 0.0) String.format(Locale.US, "%.1f Mbps", item.speedMbps) else "--")
-                        append(" · ${if (item.latencyMs > 0L) "${item.latencyMs} ms" else "--"}")
-                        append(" · ${item.node.name}")
+                        append(item.node.name)
                         if (item.stable) append(" [稳定]")
                         if (item.manualLocked) append(" [手动]")
                     }
+                    val decisionAt = item.lastDecisionAtMs.takeIf { it > 0L } ?: item.sampledAtMs
                     val statusLine = buildString {
                         append("状态：${item.status}")
                         if (item.detail.isNotBlank()) append("（${item.detail}）")
-                        append(" · 测速时间：${formatNodeTime(item.sampledAtMs)}")
+                        append(" · 测速时间：${formatNodeTime(decisionAt)}")
                         if (quarantined) append(" · 隔离至 ${formatNodeTime(item.quarantineUntilMs)}")
                         if (item.retestAfterMs > nowMs) append(" · 复测等待至 ${formatNodeTime(item.retestAfterMs)}")
                     }
+                    val rankingLine = when {
+                        item.rankingSampleCount > 0 -> {
+                            val rankSpeed = if (item.rankingSpeedMbps > 0.0) {
+                                "${formatSpeedMbps(item.rankingSpeedMbps)} Mbps"
+                            } else {
+                                "--"
+                            }
+                            "调度排名：$rankSpeed（${item.rankingSampleCount} 样本，更新 ${formatNodeTime(item.rankingUpdatedAtMs)}）"
+                        }
+                        item.rankingSpeedMbps > 0.0 ->
+                            "历史速度 ${formatSpeedMbps(item.rankingSpeedMbps)} Mbps（无有效排名样本）"
+                        else -> "调度排名：--（无有效排名样本）"
+                    }
+                    val decisionSpeed = item.lastDecisionSpeedMbps.takeIf { it > 0.0 } ?: item.speedMbps
+                    val decisionLatency = item.lastDecisionLatencyMs.takeIf { it > 0L } ?: item.latencyMs
+                    val decisionLabel = item.lastDecisionLabel.ifBlank { item.label }.ifBlank { "--" }
+                    val decisionLine = buildString {
+                        append("最近决策：[$decisionLabel] ")
+                        append(if (decisionSpeed > 0.0) "${formatSpeedMbps(decisionSpeed)} Mbps" else "--")
+                        append(" · ${if (decisionLatency > 0L) "${decisionLatency} ms" else "--"}")
+                        append("（${sampleKindLabel(item.lastDecisionKind)} · ${formatSampleBytes(item.lastDecisionSampleBytes)}")
+                        append(" · ${formatNodeTime(decisionAt)}）")
+                        if (item.lastDecisionStale) append(" [历史样本]")
+                    }
+                    val sourceLabel = nodeSourceLabel(item.source)
+                    val metricLines = ArrayList<String>()
+                    metricLines.add(statusLine)
+                    metricLines.add(rankingLine)
+                    metricLines.add(decisionLine)
+                    if (item.active && item.activeRefSpeedMbps != null) {
+                        metricLines.add(
+                            "当前基准：${formatSpeedMbps(item.activeRefSpeedMbps ?: 0.0)} Mbps" +
+                                "（${activeRefSourceLabel(item.activeRefSource)} · ${formatNodeTime(item.activeRefMeasuredAtMs)}）",
+                        )
+                    }
+                    metricLines.add(
+                        "绝对评分参考：${item.label.ifBlank { "-" }} ${formatScore(item.scoreValue)}（仅展示，不参与调度）",
+                    )
                     val endpoint = "${item.node.server}:${item.node.port}"
                     val detailLine = if (isPool) {
                         val cachedRegion = DesktopLocationServices.ipLocation.cached(item.node.server)
@@ -825,33 +879,28 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                         val exitCached = DesktopLocationServices.exitRegion.cached(item.node)
                         val regionExit = exitCached?.label
                             ?: if (DesktopLocationServices.exitRegion.isRunning()) "检测中..." else "未检测"
-                        "出口：$regionExit | 节点IP：$region · $endpoint"
+                        "出口：$regionExit | 节点IP：$region · $endpoint · 来源：$sourceLabel"
                     } else {
-                        val sourceLabel = when (item.source) {
-                            NodeSource.FRESH -> "新订阅"
-                            NodeSource.ACTIVE -> "历史活跃"
-                            NodeSource.LEGACY -> "历史"
-                            NodeSource.SCREENED_PENDING -> "延迟筛选"
-                            NodeSource.HISTORICAL -> "历史候选"
-                            NodeSource.CATALOG -> "节点目录"
-                            NodeSource.SEED -> "种子"
-                            null -> "未知"
-                        }
                         "节点：$endpoint · 来源：$sourceLabel"
                     }
+                    metricLines.add(detailLine)
                     val titleColor = when {
                         item.active -> "#7ADFA0"
                         quarantined -> "#E06C75"
                         else -> "#F2F5F8"
                     }
+                    val detailHtml = metricLines.joinToString("<br>") { escapeHtml(it) }
                     val html = "<html><b><span style='font-size:15px;color:$titleColor;'>${escapeHtml(title)}</span></b><br>" +
-                        "<span style='font-size:11px;color:#AAB6C3;'>${escapeHtml(statusLine)}<br>${escapeHtml(detailLine)}</span></html>"
+                        "<span style='font-size:11px;color:#AAB6C3;'>$detailHtml</span></html>"
                     val card = Ui.nodeCard(html, onClick = if (isPool) {
                         {
                             DesktopController.selectNode(item.nodeKey)
                             reloadNodes()
                         }
                     } else null)
+                    val cardHeight = (50 + metricLines.size * 16).coerceAtLeast(92)
+                    card.maximumSize = Dimension(Int.MAX_VALUE, cardHeight)
+                    card.preferredSize = Dimension(0, cardHeight)
                     nodesListPanel.add(card)
                     nodesListPanel.add(Ui.spacer(6))
                 }
@@ -882,17 +931,69 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms))
     }
 
+    private fun formatSpeedMbps(value: Double): String = String.format(Locale.US, "%.1f", value)
+
+    private fun formatScore(value: Double): String = String.format(Locale.US, "%.1f", value)
+
+    private fun formatSampleBytes(bytes: Long): String = when {
+        bytes <= 0L -> "--"
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MiB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> "${bytes / 1024L} KB"
+        else -> "$bytes B"
+    }
+
+    private fun sampleKindLabel(kind: SampleKind?): String = when (kind) {
+        null -> "历史记录"
+        SampleKind.ROUTINE -> "ROUTINE 256KB"
+        SampleKind.CONFIRM -> "CONFIRM 1MiB"
+        SampleKind.ACTIVE_CALIBRATION -> "CALIBRATION"
+        SampleKind.DEEP_DIAGNOSTIC -> "DEEP_DIAGNOSTIC"
+        SampleKind.LATENCY_SCREEN -> "LATENCY_SCREEN"
+        SampleKind.LATENCY_SLOT -> "LATENCY_SLOT"
+    }
+
+    private fun activeRefSourceLabel(source: ActiveRefSource?): String = source?.name ?: "--"
+
+    private fun nodeSourceLabel(source: NodeSource?): String = when (source) {
+        NodeSource.FRESH -> "新订阅"
+        NodeSource.ACTIVE -> "历史活跃"
+        NodeSource.LEGACY -> "历史"
+        NodeSource.SCREENED_PENDING -> "延迟筛选"
+        NodeSource.HISTORICAL -> "历史候选"
+        NodeSource.CATALOG -> "节点目录"
+        NodeSource.SEED -> "种子"
+        null -> "未知"
+    }
+
     override fun onStateChanged(state: DesktopState) {
         SwingUtilities.invokeLater {
             renderState(state)
-            val shouldReload = (lastUpdateRunning && !state.updateRunning) ||
+            val structureChanged = (lastUpdateRunning && !state.updateRunning) ||
                 lastNodeKey != state.activeNodeKey || lastRunning != state.running || lastSubId != state.subscriptionId
+            val activeMetricsChanged = lastActiveLabel != state.activeLabel ||
+                lastActiveSpeedMbps != state.activeSpeedMbps ||
+                lastActiveLatencyMs != state.activeLatencyMs ||
+                lastActiveRankingSpeedMbps != state.activeRankingSpeedMbps ||
+                lastActiveRankingSampleCount != state.activeRankingSampleCount ||
+                lastActiveRefSpeedMbps != state.activeRefSpeedMbps ||
+                lastActiveRefMeasuredAtMs != state.activeRefMeasuredAtMs ||
+                lastActiveRefSource != state.activeRefSource
             lastUpdateRunning = state.updateRunning
             lastNodeKey = state.activeNodeKey
             lastRunning = state.running
             lastSubId = state.subscriptionId
-            if (shouldReload) {
+            lastActiveLabel = state.activeLabel
+            lastActiveSpeedMbps = state.activeSpeedMbps
+            lastActiveLatencyMs = state.activeLatencyMs
+            lastActiveRankingSpeedMbps = state.activeRankingSpeedMbps
+            lastActiveRankingSampleCount = state.activeRankingSampleCount
+            lastActiveRefSpeedMbps = state.activeRefSpeedMbps
+            lastActiveRefMeasuredAtMs = state.activeRefMeasuredAtMs
+            lastActiveRefSource = state.activeRefSource
+            if (structureChanged) {
                 reloadSubscriptions()
+                reloadNodes()
+            } else if (activeMetricsChanged) {
                 reloadNodes()
             }
         }
@@ -910,7 +1011,22 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         nodeLabel.text = if (state.activeNodeName.isBlank()) "当前节点：未选择" else "当前节点：${state.activeNodeName}$endpoint"
         val speed = if (state.activeSpeedMbps > 0) String.format(Locale.US, "%.1f Mbps", state.activeSpeedMbps) else "--"
         val latency = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
-        scoreLabel.text = "综合等级：${state.activeLabel}   下载：$speed   延迟：$latency"
+        val rankingText = when {
+            state.activeRankingSpeedMbps <= 0.0 && state.activeRankingSampleCount <= 0 -> "--"
+            state.activeRankingSampleCount > 0 -> {
+                val rankSpeed = if (state.activeRankingSpeedMbps > 0.0) {
+                    "${formatSpeedMbps(state.activeRankingSpeedMbps)} Mbps"
+                } else "--"
+                "$rankSpeed（${state.activeRankingSampleCount} 样本）"
+            }
+            else -> "${formatSpeedMbps(state.activeRankingSpeedMbps)} Mbps（无有效排名样本）"
+        }
+        val refText = state.activeRefSpeedMbps?.let { refSpeed ->
+            "${formatSpeedMbps(refSpeed)} Mbps（${activeRefSourceLabel(state.activeRefSource)} · ${formatNodeTime(state.activeRefMeasuredAtMs)}）"
+        } ?: "--"
+        scoreLabel.text = "<html>综合等级：${escapeHtml(state.activeLabel)}   下载：$speed   延迟：$latency<br>" +
+            "调度排名：$rankingText<br>" +
+            "当前基准：$refText</html>"
         val activeSub = DesktopStore.activeSubscription()
         val activePool = activeSub?.let { DesktopStore.loadPool(it.id) }
         val activeNode = activePool?.nodes?.firstOrNull { it.uniqueKey() == state.activeNodeKey }

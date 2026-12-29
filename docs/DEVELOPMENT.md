@@ -84,7 +84,7 @@ bash scripts/fetch-xray-windows.sh
 java -jar desktop/build/libs/vapk-desktop.jar --selftest --sub=https://example.com/sub
 ```
 
-当前版本：Android `versionName 2.0.1 / versionCode 49`，Windows `DesktopStore.APP_VERSION 2.0.1`；两者需同步递增，tag `v*` 工作流会校验一致。
+当前版本：Android `versionName 2.0.2 / versionCode 50`，Windows `DesktopStore.APP_VERSION 2.0.2`；两者需同步递增，tag `v*` 工作流会校验一致。
 
 ## 5. 代码检索：CodeGraph MCP（可选）
 

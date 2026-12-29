@@ -1111,7 +1111,7 @@ public class SchedulerCoordinator(
                 applyRoutineActiveRef(chosenKey)
             }
             snapshot.activeNodeKey?.let { activeKey ->
-                candidateScoreRecord(snapshot, activeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
+                publishActiveMetrics(snapshot, input.profileId, activeKey)
             }
         }
         stateStore.saveSchedulerSnapshot(snapshot)
@@ -1236,6 +1236,7 @@ public class SchedulerCoordinator(
             runtime.syncActivePool(subscriptionId, profileId, pool)
         }
         stateStore.saveSchedulerSnapshot(snapshot)
+        publishActiveMetrics(snapshot, profileId, successKey)
         emit(
             "scheduler-events/1", "failover_result",
             mapOf(
@@ -1361,6 +1362,7 @@ public class SchedulerCoordinator(
             runtime.syncActivePool(subscriptionId, profileId, pool)
         }
         stateStore.saveSchedulerSnapshot(snapshot)
+        publishActiveMetrics(snapshot, profileId, nodeKey)
         emit(
             "scheduler-events/1", "manual_switch",
             mapOf("nodeId" to DiagnosticsPrivacy.stableShortHash(nodeKey), "nodeName" to candidate.node.name),
@@ -1894,9 +1896,7 @@ public class SchedulerCoordinator(
                 runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
             }
         }
-        candidateScoreRecord(snapshot, snapshot.activeNodeKey ?: chosen.first)?.let {
-            runtime.updateActiveScore(input.profileId, it)
-        }
+        publishActiveMetrics(snapshot, input.profileId, snapshot.activeNodeKey ?: chosen.first)
         stateStore.saveSchedulerSnapshot(snapshot)
         emit(
             "scheduler-events/1", "bootstrap_connected",
@@ -2532,6 +2532,7 @@ public class SchedulerCoordinator(
             val measuredSpeed = sample.speedMbps
             val oldRef = snapshot.preCalibrationRefSpeedMbps
             engine.updateActiveRef(snapshot, measuredSpeed, now, ActiveRefSource.CALIBRATION)
+            publishActiveMetrics(snapshot, input.profileId, activeKey)
             snapshot.activeCalibrationBackoffUntilMs = 0L
             if (triggerReason == "severe_degradation" && oldRef != null && oldRef > 0.0 &&
                 measuredSpeed >= oldRef * 0.80
@@ -2822,7 +2823,9 @@ public class SchedulerCoordinator(
                 lastDecisionScore = score?.score ?: 0.0,
                 lastDecisionSpeedMbps = score?.speedMbps ?: 0.0,
                 lastDecisionAtMs = score?.timestamp ?: 0L,
-                lastDecisionKind = if (score != null) SampleKind.ROUTINE else null,
+                // Legacy persisted scores are historical records with unknown sample kind;
+                // do not pretend they were ROUTINE samples.
+                lastDecisionKind = null,
                 lastLabel = score?.label.orEmpty(),
                 lastEligible = score?.eligible ?: false,
                 lastStable = score?.stable ?: false,
@@ -3251,9 +3254,7 @@ public class SchedulerCoordinator(
             val committedPool = buildPool(snapshot, input.subscriptionId, input.profileId, now)
             savePoolAndScores(snapshot, committedPool, input.subscriptionId, input.profileId)
             runtime.syncActivePool(input.subscriptionId, input.profileId, committedPool)
-            candidateScoreRecord(snapshot, candidate.nodeKey)?.let {
-                runtime.updateActiveScore(input.profileId, it)
-            }
+            publishActiveMetrics(snapshot, input.profileId, candidate.nodeKey)
         } else {
             candidate.retestAfterMs = candidate.switchCooldownUntilMs.coerceAtLeast(now + 1_000L)
             candidate.retestReason = RetestReason.SWITCH_COOLDOWN
@@ -3275,7 +3276,7 @@ public class SchedulerCoordinator(
                 runtime.syncActivePool(input.subscriptionId, input.profileId, restoredPool)
             }
             snapshot.activeNodeKey?.let { key ->
-                candidateScoreRecord(snapshot, key)?.let { runtime.updateActiveScore(input.profileId, it) }
+                publishActiveMetrics(snapshot, input.profileId, key)
             }
         }
         emit(
@@ -3741,7 +3742,7 @@ public class SchedulerCoordinator(
                 val committedPool = buildPool(snapshot, input.subscriptionId, input.profileId, input.nowWallMs)
                 savePoolAndScores(snapshot, committedPool, input.subscriptionId, input.profileId)
                 runtime.syncActivePool(input.subscriptionId, input.profileId, committedPool)
-                candidateScoreRecord(snapshot, plan.nodeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
+                publishActiveMetrics(snapshot, input.profileId, plan.nodeKey)
                 switched = true
             } else {
                 // Keep cached confirm evidence reusable after the switch-failure cooldown.
@@ -3770,7 +3771,7 @@ public class SchedulerCoordinator(
                     runtime.syncActivePool(input.subscriptionId, input.profileId, restoredPool)
                 }
                 snapshot.activeNodeKey?.let { activeKey ->
-                    candidateScoreRecord(snapshot, activeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
+                    publishActiveMetrics(snapshot, input.profileId, activeKey)
                 }
                 emit("decisions/1", "switch_result", mapOf("result" to "FAILED", "nodeId" to DiagnosticsPrivacy.stableShortHash(plan.nodeKey)))
             }
@@ -3783,7 +3784,7 @@ public class SchedulerCoordinator(
                 runtime.syncActivePool(input.subscriptionId, input.profileId, pool)
             }
             snapshot.activeNodeKey?.let { activeKey ->
-                candidateScoreRecord(snapshot, activeKey)?.let { runtime.updateActiveScore(input.profileId, it) }
+                publishActiveMetrics(snapshot, input.profileId, activeKey)
             }
         }
         emit(
@@ -4298,6 +4299,24 @@ public class SchedulerCoordinator(
         val groups = existing?.groups?.takeIf { it.isNotEmpty() } ?: catalog.groups
         val rules = existing?.rules?.takeIf { it.isNotEmpty() } ?: catalog.rules
         return CandidatePool(nodes = ranked, groups = groups, rules = rules)
+    }
+
+    private fun publishActiveMetrics(
+        snapshot: SchedulerSnapshot,
+        profileId: String,
+        nodeKey: String,
+    ) {
+        val record = candidateScoreRecord(snapshot, nodeKey) ?: return
+        val candidate = snapshot.candidates[nodeKey]
+        runtime.updateActiveMetrics(
+            profileId = profileId,
+            record = record,
+            rankingSpeedMbps = candidate?.rankingSpeedMbps ?: 0.0,
+            rankingSampleCount = candidate?.rankingSampleCount ?: 0,
+            activeRefSpeedMbps = snapshot.activeRefSpeedMbps,
+            activeRefMeasuredAtMs = snapshot.activeRefMeasuredAtMs,
+            activeRefSource = snapshot.activeRefSource,
+        )
     }
 
     private fun candidateScoreRecord(snapshot: SchedulerSnapshot, nodeKey: String): NodeScoreRecord? {

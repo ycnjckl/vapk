@@ -1,6 +1,6 @@
 # Vapk 架构说明
 
-版本：1.0（2026-12-29，对齐当前 1.0.47 代码）
+版本：1.0（2026-12-29，对齐当前 2.0.2 代码）
 
 ## 1. 模块划分
 
@@ -46,6 +46,7 @@ desktop (Windows)
 - 两端共用的业务逻辑必须放在 `core/`，平台层只做存储、计时/网络状态、探针核心宿主、运行时切换与 UI。
 - 当前运行时刷新/采样/切换由 `core/scheduler/SchedulerCoordinator.kt` 统一驱动；`RefreshEngine` 仅供旧测试/兼容调用，不再是平台主路径。
 - 节点测速统一由 `SharedProbeSession` + `ProbeCalculator` 完成；Android/Windows 只负责启动临时 Xray/Libv2ray 核心并提供每节点本地 SOCKS 端口。
+- 节点页/首页指标分类统一由 `core/scheduler/NodeDisplayClassifier`（`NodeDisplayItem` / `NodeDisplayCatalog`）生成；Android 与 Windows 共享同一分类器与 UI 指标口径（排名速度/样本数/时间、最近决策样本、当前基准 `activeRef`、绝对评分参考、样本类型/字节/时间），平台层不自行拼接字段。
 - 默认值、迁移规则、调度参数集中在 `core/config/AppDefaults.kt` 与 `PreferenceMigrations.kt`。
 - 规则下载校验由 `core/rules/RuleAssetUpdater.kt` 统一处理；节点池失败降级由 `NodePoolMaintenance` 处理；订阅长期目录由 `NodeCatalog` 处理。
 - 诊断 schema、脱敏、文件写入与导出均在 `core/scheduler/`；平台只提供目录、版本与设备元数据。
@@ -92,6 +93,13 @@ desktop (Windows)
 - 订阅级日测速预算只对 `quotaLimited=true` 的订阅强制生效；预算按请求逐次记账（实际字节 + 每请求 4096B 开销，含重定向/重试/204），跨日使用单调时钟 + 墙钟 + 本地日键防时钟跳变。
 - 计量网络默认 `METERED_MODE=REDUCE`（槽间隔 15 分钟），漫游默认 `ROAMING_MODE=PAUSE_PROBES`（暂停常规探测）；Bootstrap 在计量/漫游下默认允许（受预算约束），DEEP 默认拒绝。
 - 配置指纹（延迟/测速 URL、样本大小等）变化递增 `configVersion/profileGeneration`，清空旧速度样本并重测；订阅 URL 变更通过 `subscriptionEpoch` 丢弃旧拉取结果；删除订阅写 tombstone，阻止迟到写回重建数据。
+
+### 2.6 UI 指标口径与 active 状态发布
+
+- **共享分类器**：`NodeDisplayClassifier` 是 Android/Windows 唯一的节点展示分类逻辑；`NodeDisplayItem` 显式区分 `rankingSpeedMbps/rankingSampleCount/rankingUpdatedAtMs`（TTL 内有效 ROUTINE 中位数/数量/最新时间）、`lastDecision*`（最近决策样本 label/speed/latency/score/kind/bytes/time/stale）与 `activeRef*`（当前基准速度/测量时间/来源）。完整口径见 `docs/RELATIVE_TOP8_SCHEDULING_DESIGN.md` §8.1。
+- **同源延迟**：标题行的 label/speed/score 与延迟同源于最近决策样本；动态 `latencyMs` 不得取 `routineMedianLatencyMs` 跨样本拼接。`routineMedianLatencyMs` 仅作为独立参考字段暴露。旧 `NodeScoreRecord` 无样本类型，hydrate 时 `lastDecisionKind=null` 并显示为“历史记录”，不伪标 `ROUTINE`。
+- **active 指标原子发布**：调度器通过 `RefreshRuntime.updateActiveMetrics(profileId, record, rankingSpeedMbps, rankingSampleCount, activeRefSpeedMbps, activeRefMeasuredAtMs, activeRefSource)` 将 active 节点的评分记录、调度排名与 `activeRef` 一次发布到平台运行时（Android `RuntimeState`/`VapkRuntime`、Windows `DesktopState`/`DesktopController`）；切换、回退、手动选点、bootstrap、全量刷新与 active 校准后均走该路径，避免首页沿用上一节点的速度/分数。默认实现回退 `updateActiveScore` 兼容测试 fake。`activeRef` 由校准、手动全量刷新对 active 的 ROUTINE、CONFIRM 命中 active、切换/bootstrap 等路径更新，不等同于 `lastDecision*`。
+- **跨端数据差异**：Android 与 Windows 各自在各自计划/手动时机拉取订阅，订阅返回的端点可能轮换，因此两端候选集合与端点可能不同（即便使用同一订阅）；跨端对比需核对节点 `server:port` 与测速时间，而不是仅比较节点名称。两端 UI 均提示该差异。
 
 ## 3. 存储与数据布局
 

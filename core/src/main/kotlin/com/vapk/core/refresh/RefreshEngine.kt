@@ -8,6 +8,7 @@ import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.probe.ProbeResult
 import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileResolution
+import com.vapk.core.scheduler.ActiveRefSource
 import com.vapk.core.scoring.ProbeRound
 import com.vapk.core.scoring.StabilityEvaluator
 import com.vapk.core.scoring.StabilityPlanner
@@ -134,6 +135,23 @@ interface RefreshRuntime {
 
     fun switchToNode(subscriptionId: String, profileId: String, pool: CandidatePool, nodeKey: String): Boolean
     fun updateActiveScore(profileId: String, record: NodeScoreRecord)
+
+    /**
+     * Atomically publish the active node's score together with scheduler ranking metrics and the
+     * current active reference. Defaults to [updateActiveScore] so existing test/legacy runtimes
+     * that only implement the score callback keep working unchanged.
+     */
+    fun updateActiveMetrics(
+        profileId: String,
+        record: NodeScoreRecord,
+        rankingSpeedMbps: Double,
+        rankingSampleCount: Int,
+        activeRefSpeedMbps: Double?,
+        activeRefMeasuredAtMs: Long,
+        activeRefSource: ActiveRefSource?,
+    ) {
+        updateActiveScore(profileId, record)
+    }
 
     /** Called after the early first-usable publish; Desktop uses it to start a pending connect. */
     fun onEarlyUsable(subscriptionId: String, profileId: String, nodeKey: String) {}

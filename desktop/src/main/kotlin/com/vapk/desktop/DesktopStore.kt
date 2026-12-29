@@ -54,7 +54,7 @@ data class DesktopPrefs(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "2.0.1"
+    const val APP_VERSION = "2.0.2"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File

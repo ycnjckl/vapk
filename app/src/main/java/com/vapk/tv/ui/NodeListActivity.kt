@@ -11,6 +11,7 @@ import com.vapk.core.scheduler.NodeDisplayClassifier
 import com.vapk.core.scheduler.NodeDisplayGroup
 import com.vapk.core.scheduler.NodeDisplayItem
 import com.vapk.core.scheduler.NodeSource
+import com.vapk.core.scheduler.SampleKind
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.ExitRegionResolver
 import com.vapk.tv.net.IpLocationResolver
@@ -182,47 +183,112 @@ class NodeListActivity : Activity() {
                     quarantined -> UiKit.DANGER
                     else -> UiKit.TEXT
                 }
-                val grade = item.label.ifBlank { if (item.lastTestedAtMs > 0L) "--" else "未测" }
                 val title = buildString {
-                    if (item.active) append("● ")
-                    else if (isPool) append("#${item.poolRank ?: 0} ")
-                    else append("· ")
-                    append("[$grade]  ")
-                    append(if (item.speedMbps > 0.0) String.format(Locale.US, "%.1f Mbps", item.speedMbps) else "--")
-                    append(" · ${if (item.latencyMs > 0L) "${item.latencyMs} ms" else "--"}")
-                    append(" · ${item.node.name}")
+                    if (item.active) {
+                        append("● ")
+                        if (isPool && item.poolRank != null) append("#${item.poolRank} ")
+                    } else if (isPool) {
+                        append("#${item.poolRank ?: 0} ")
+                    } else {
+                        append("· ")
+                    }
+                    append(item.node.name)
+                    if (item.active) append(" [当前]")
                     if (item.stable) append(" [稳定]")
                     if (item.manualLocked) append(" [手动]")
                 }
+                // Metric lines below are rendered explicitly from the dedicated fields; drop the
+                // duplicated legacy detail segments so the card does not repeat or mix sources.
+                val detailExtra = item.detail.split(" · ").filter { seg ->
+                    val s = seg.trim()
+                    s.isNotEmpty() &&
+                        !s.startsWith("排名速度") &&
+                        !s.startsWith("历史速度") &&
+                        !s.startsWith("当前基准") &&
+                        !s.startsWith("绝对评分参考") &&
+                        !s.startsWith("优选池排名")
+                }.joinToString(" · ")
                 val statusLine = buildString {
                     append("状态：${item.status}")
-                    if (item.detail.isNotBlank()) append("（${item.detail}）")
+                    if (detailExtra.isNotBlank()) append("（$detailExtra）")
                     append(" · 测速时间：${if (item.sampledAtMs > 0L) formatTime(item.sampledAtMs) else "未测速"}")
                     if (quarantined) append(" · 隔离至 ${formatTime(item.quarantineUntilMs)}")
                     if (item.retestAfterMs > nowMs) append(" · 复测等待至 ${formatTime(item.retestAfterMs)}")
                 }
+                val rankingLine = when {
+                    item.rankingSpeedMbps > 0.0 && item.rankingSampleCount > 0 ->
+                        "调度排名：${String.format(Locale.US, "%.1f Mbps", item.rankingSpeedMbps)}" +
+                            "（${item.rankingSampleCount} 样本，更新 ${formatTime(item.rankingUpdatedAtMs)}）"
+                    item.rankingSpeedMbps > 0.0 ->
+                        "调度排名：历史速度 ${String.format(Locale.US, "%.1f Mbps", item.rankingSpeedMbps)}（无有效排名样本）"
+                    else -> "调度排名：无有效排名样本"
+                }
+                val decisionLabel = item.lastDecisionLabel.ifBlank { item.label }.ifBlank { "--" }
+                val decisionSpeed = item.lastDecisionSpeedMbps.takeIf { it > 0.0 } ?: item.speedMbps
+                val decisionLatency = item.lastDecisionLatencyMs.takeIf { it > 0L } ?: item.latencyMs
+                val decisionAt = item.lastDecisionAtMs.takeIf { it > 0L } ?: item.sampledAtMs
+                val hasDecision = decisionAt > 0L || decisionSpeed > 0.0 ||
+                    item.lastDecisionLabel.isNotBlank() || item.label.isNotBlank() ||
+                    item.lastDecisionKind != null
+                val decisionLine = if (!hasDecision) {
+                    "最近决策：--"
+                } else {
+                    buildString {
+                        append("最近决策：[$decisionLabel] ")
+                        append(if (decisionSpeed > 0.0) String.format(Locale.US, "%.1f Mbps", decisionSpeed) else "--")
+                        append(" · ")
+                        append(if (decisionLatency > 0L) "${decisionLatency} ms" else "--")
+                        append("（")
+                        append(sampleKindLabel(item.lastDecisionKind))
+                        append(" · ")
+                        append(formatSampleBytes(item.lastDecisionSampleBytes))
+                        append(" · ")
+                        append(formatTime(decisionAt))
+                        append("）")
+                        if (item.lastDecisionStale) append(" [历史样本]")
+                    }
+                }
+                val activeRefLine = if (item.active) {
+                    val refSpeed = item.activeRefSpeedMbps
+                    val refSource = item.activeRefSource
+                    if (refSpeed != null && refSpeed > 0.0 && refSource != null) {
+                        "当前基准：" + String.format(
+                            Locale.US,
+                            "%.2f Mbps（%s · %s）",
+                            refSpeed,
+                            activeRefSourceLabel(refSource),
+                            formatTime(item.activeRefMeasuredAtMs),
+                        )
+                    } else {
+                        "当前基准：--"
+                    }
+                } else {
+                    null
+                }
+                val absoluteScoreLine = if (item.label.isNotBlank() || item.scoreValue > 0.0) {
+                    "绝对评分参考：${item.label.ifBlank { "-" }} ${String.format(Locale.US, "%.1f", item.scoreValue)}"
+                } else {
+                    null
+                }
+                val metricLines = listOfNotNull(
+                    rankingLine,
+                    decisionLine,
+                    activeRefLine,
+                    absoluteScoreLine,
+                ).joinToString("\n")
                 val endpoint = "${item.node.server}:${item.node.port}"
+                val sourceLabel = nodeSourceLabel(item.source)
                 val regionLine = if (isPool) {
                     val cachedRegion = IpLocationResolver.cached(item.node.server)
                     if (cachedRegion == null) pendingGeoIps.add(item.node.server)
                     val region = cachedRegion ?: "查询中..."
                     val exitCached = ExitRegionResolver.cached(item.node)
                     val regionExit = exitCached?.label ?: if (ExitRegionResolver.isRunning()) "检测中..." else "未检测"
-                    "出口：$regionExit · 节点IP：$region · $endpoint"
+                    "出口：$regionExit · 节点IP：$region · $endpoint · 来源：$sourceLabel"
                 } else {
-                    val sourceLabel = when (item.source) {
-                        NodeSource.FRESH -> "新订阅"
-                        NodeSource.ACTIVE -> "历史活跃"
-                        NodeSource.LEGACY -> "历史"
-                        NodeSource.SCREENED_PENDING -> "延迟筛选"
-                        NodeSource.HISTORICAL -> "历史候选"
-                        NodeSource.CATALOG -> "节点目录"
-                        NodeSource.SEED -> "种子"
-                        null -> "未知"
-                    }
                     "节点：$endpoint · 来源：$sourceLabel"
                 }
-                val subtitle = "$statusLine\n$regionLine"
+                val subtitle = "$statusLine\n$metricLines\n$regionLine"
                 val card = UiKit.nodeCard(
                     context = this,
                     title = title,
@@ -256,7 +322,13 @@ class NodeListActivity : Activity() {
         }
         listContainer.addView(UiKit.textView(
             this,
-            "说明：进池=当前/优选池，可点击手动切换；待测/待筛选=调度队列状态；已测=历史测速未进池；未测=新候选。测速时间为最近一次决策样本时间；出口IP/地区约 30 分钟缓存，节点IP为 Anycast 注册地仅供参考。",
+            "说明：进池=当前/优选池，可点击手动切换；待测/待筛选=调度队列状态；已测=历史测速未进池；未测=新候选。\n" +
+                "指标口径：测速时间=最近一次决策样本时间；调度排名速度=TTL 内有效 ROUTINE 样本中位数（用于调度排名与切换）；" +
+                "最近决策=最近一次决策样本（含样本类型/字节数/时间，超期为历史样本）；当前基准=active 校准/切换参考速度（仅当前节点）；" +
+                "绝对评分仅参考，不代表调度排名。\n" +
+                "跨端提示：Android/Windows 各自拉取订阅，端点可能轮换，候选集合与节点端点可能不同；" +
+                "跨端对比请核对 server:port 与测速/检测时间。\n" +
+                "出口IP/地区约 30 分钟缓存，节点IP为 Anycast 注册地仅供参考。",
             13f,
             UiKit.MUTED,
         ).apply { setPadding(0, UiKit.dp(this@NodeListActivity, 10), 0, 0) })
@@ -272,6 +344,38 @@ class NodeListActivity : Activity() {
                 runOnUiThread { if (!isFinishing) reload() }
             }
         }
+    }
+
+    private fun sampleKindLabel(kind: SampleKind?): String = when (kind) {
+        SampleKind.ROUTINE -> "ROUTINE 256KB"
+        SampleKind.CONFIRM -> "CONFIRM 1MiB"
+        SampleKind.ACTIVE_CALIBRATION -> "CALIBRATION"
+        null -> "历史记录"
+        else -> kind.name
+    }
+
+    private fun formatSampleBytes(bytes: Long): String = when {
+        bytes <= 0L -> "字节未知"
+        bytes >= 1024L * 1024L -> {
+            val mib = bytes / (1024.0 * 1024.0)
+            if (mib == mib.toLong().toDouble()) "${mib.toLong()}MiB" else String.format(Locale.US, "%.1fMiB", mib)
+        }
+        bytes >= 1024L -> {
+            val kb = bytes / 1024.0
+            if (kb == kb.toLong().toDouble()) "${kb.toLong()}KB" else String.format(Locale.US, "%.1fKB", kb)
+        }
+        else -> "${bytes}B"
+    }
+
+    private fun nodeSourceLabel(source: NodeSource?): String = when (source) {
+        NodeSource.FRESH -> "新订阅"
+        NodeSource.ACTIVE -> "历史活跃"
+        NodeSource.LEGACY -> "历史"
+        NodeSource.SCREENED_PENDING -> "延迟筛选"
+        NodeSource.HISTORICAL -> "历史候选"
+        NodeSource.CATALOG -> "节点目录"
+        NodeSource.SEED -> "种子"
+        null -> "未知"
     }
 
     private fun formatTime(ms: Long): String {

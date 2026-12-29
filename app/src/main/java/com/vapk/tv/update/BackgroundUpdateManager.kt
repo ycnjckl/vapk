@@ -19,6 +19,7 @@ import com.vapk.core.refresh.RefreshPreferences
 import com.vapk.core.refresh.RefreshRuntime
 import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.scheduler.ActiveRefSource
 import com.vapk.core.scheduler.DiagnosticsFileWriter
 import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.core.scheduler.DiagnosticsSink
@@ -184,6 +185,27 @@ object BackgroundUpdateManager {
         override fun updateActiveScore(profileId: String, record: NodeScoreRecord) {
             if (currentProfileId() != profileId) return
             VapkVpnService.updateActiveScore(profileId, record)
+        }
+
+        override fun updateActiveMetrics(
+            profileId: String,
+            record: NodeScoreRecord,
+            rankingSpeedMbps: Double,
+            rankingSampleCount: Int,
+            activeRefSpeedMbps: Double?,
+            activeRefMeasuredAtMs: Long,
+            activeRefSource: ActiveRefSource?,
+        ) {
+            if (currentProfileId() != profileId) return
+            VapkVpnService.updateActiveMetrics(
+                profileId = profileId,
+                record = record,
+                rankingSpeedMbps = rankingSpeedMbps,
+                rankingSampleCount = rankingSampleCount,
+                activeRefSpeedMbps = activeRefSpeedMbps,
+                activeRefMeasuredAtMs = activeRefMeasuredAtMs,
+                activeRefSource = activeRefSource,
+            )
         }
 
         override fun syncActivePool(

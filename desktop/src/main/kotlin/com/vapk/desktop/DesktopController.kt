@@ -21,6 +21,7 @@ import com.vapk.core.refresh.RefreshStore
 import com.vapk.core.refresh.SeedSnapshot
 import com.vapk.core.rules.GfwListParser
 import com.vapk.core.rules.RuleAssetUpdater
+import com.vapk.core.scheduler.ActiveRefSource
 import com.vapk.core.scheduler.DiagnosticsFileWriter
 import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.core.scheduler.DiagnosticsSink
@@ -57,6 +58,11 @@ data class DesktopState(
     val activeLabel: String = "--",
     val activeSpeedMbps: Double = 0.0,
     val activeLatencyMs: Long = -1,
+    val activeRankingSpeedMbps: Double = 0.0,
+    val activeRankingSampleCount: Int = 0,
+    val activeRefSpeedMbps: Double? = null,
+    val activeRefMeasuredAtMs: Long = 0L,
+    val activeRefSource: ActiveRefSource? = null,
     val updateRunning: Boolean = false,
     val updateStatus: String = "空闲",
     val updateCurrent: String = "空闲",
@@ -279,6 +285,33 @@ object DesktopController {
                     activeLabel = record.label,
                     activeSpeedMbps = record.speedMbps,
                     activeLatencyMs = record.latencyMs,
+                )
+            }
+        }
+
+        override fun updateActiveMetrics(
+            profileId: String,
+            record: NodeScoreRecord,
+            rankingSpeedMbps: Double,
+            rankingSampleCount: Int,
+            activeRefSpeedMbps: Double?,
+            activeRefMeasuredAtMs: Long,
+            activeRefSource: ActiveRefSource?,
+        ) {
+            if (!profileMatches(profileId)) return
+            val current = activeProfileId
+            if (current != null && current != profileId) return
+            if (DesktopRuntime.state().activeNodeKey != record.nodeKey) return
+            DesktopRuntime.update {
+                it.copy(
+                    activeLabel = record.label,
+                    activeSpeedMbps = record.speedMbps,
+                    activeLatencyMs = record.latencyMs,
+                    activeRankingSpeedMbps = rankingSpeedMbps,
+                    activeRankingSampleCount = rankingSampleCount,
+                    activeRefSpeedMbps = activeRefSpeedMbps,
+                    activeRefMeasuredAtMs = activeRefMeasuredAtMs,
+                    activeRefSource = activeRefSource,
                 )
             }
         }
@@ -764,7 +797,19 @@ object DesktopController {
                     false
                 } else {
                     DesktopRuntime.update {
-                        it.copy(activeNodeName = node.name, activeServer = node.server, activePort = node.port)
+                        it.copy(
+                            activeNodeName = node.name,
+                            activeServer = node.server,
+                            activePort = node.port,
+                            activeLabel = "--",
+                            activeSpeedMbps = 0.0,
+                            activeLatencyMs = -1,
+                            activeRankingSpeedMbps = 0.0,
+                            activeRankingSampleCount = 0,
+                            activeRefSpeedMbps = null,
+                            activeRefMeasuredAtMs = 0L,
+                            activeRefSource = null,
+                        )
                     }
                     true
                 }
@@ -820,6 +865,11 @@ object DesktopController {
                                     activeLabel = score?.label ?: "--",
                                     activeSpeedMbps = score?.speedMbps ?: 0.0,
                                     activeLatencyMs = score?.latencyMs ?: -1,
+                                    activeRankingSpeedMbps = 0.0,
+                                    activeRankingSampleCount = 0,
+                                    activeRefSpeedMbps = null,
+                                    activeRefMeasuredAtMs = 0L,
+                                    activeRefSource = null,
                                     lastHealthHealthy = true,
                                     lastError = null,
                                     connecting = false,
@@ -919,6 +969,11 @@ object DesktopController {
                     activeLabel = "--",
                     activeSpeedMbps = 0.0,
                     activeLatencyMs = -1,
+                    activeRankingSpeedMbps = 0.0,
+                    activeRankingSampleCount = 0,
+                    activeRefSpeedMbps = null,
+                    activeRefMeasuredAtMs = 0L,
+                    activeRefSource = null,
                     systemProxyEnabled = false,
                     lastHealthHealthy = false,
                     lastError = null,
@@ -1773,6 +1828,11 @@ object DesktopController {
                 activeLabel = "--",
                 activeSpeedMbps = 0.0,
                 activeLatencyMs = -1,
+                activeRankingSpeedMbps = 0.0,
+                activeRankingSampleCount = 0,
+                activeRefSpeedMbps = null,
+                activeRefMeasuredAtMs = 0L,
+                activeRefSource = null,
                 systemProxyEnabled = false,
                 lastError = message,
             )
@@ -1807,7 +1867,20 @@ object DesktopController {
             } else {
                 activePoolProfileId = oldPoolProfileId
                 DesktopRuntime.update {
-                    it.copy(activeNodeKey = oldKey, activeNodeName = oldNode.name)
+                    it.copy(
+                        activeNodeKey = oldKey,
+                        activeNodeName = oldNode.name,
+                        activeServer = oldNode.server,
+                        activePort = oldNode.port,
+                        activeLabel = "--",
+                        activeSpeedMbps = 0.0,
+                        activeLatencyMs = -1,
+                        activeRankingSpeedMbps = 0.0,
+                        activeRankingSampleCount = 0,
+                        activeRefSpeedMbps = null,
+                        activeRefMeasuredAtMs = 0L,
+                        activeRefSource = null,
+                    )
                 }
                 true
             }
@@ -1905,6 +1978,11 @@ object DesktopController {
                                 activeLabel = score?.label ?: "--",
                                 activeSpeedMbps = score?.speedMbps ?: 0.0,
                                 activeLatencyMs = score?.latencyMs ?: -1,
+                                activeRankingSpeedMbps = 0.0,
+                                activeRankingSampleCount = 0,
+                                activeRefSpeedMbps = null,
+                                activeRefMeasuredAtMs = 0L,
+                                activeRefSource = null,
                                 lastHealthHealthy = true,
                                 lastError = null,
                             )
@@ -1958,7 +2036,20 @@ object DesktopController {
             }
         } else {
             DesktopRuntime.update {
-                it.copy(activeNodeKey = nodeKey, activeNodeName = node.name, activeServer = node.server, activePort = node.port)
+                it.copy(
+                    activeNodeKey = nodeKey,
+                    activeNodeName = node.name,
+                    activeServer = node.server,
+                    activePort = node.port,
+                    activeLabel = "--",
+                    activeSpeedMbps = 0.0,
+                    activeLatencyMs = -1,
+                    activeRankingSpeedMbps = 0.0,
+                    activeRankingSampleCount = 0,
+                    activeRefSpeedMbps = null,
+                    activeRefMeasuredAtMs = 0L,
+                    activeRefSource = null,
+                )
             }
             recordManualSwitch(sub.id, profileId, nodeKey)
         }
@@ -2063,6 +2154,11 @@ object DesktopController {
                     activeLabel = "--",
                     activeSpeedMbps = 0.0,
                     activeLatencyMs = -1,
+                    activeRankingSpeedMbps = 0.0,
+                    activeRankingSampleCount = 0,
+                    activeRefSpeedMbps = null,
+                    activeRefMeasuredAtMs = 0L,
+                    activeRefSource = null,
                 )
             }
         }

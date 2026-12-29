@@ -1,7 +1,7 @@
 # 相对 Top 8 调度实现说明
 
 日期：2026-12-29  
-状态：已实现的默认调度策略，对齐 1.0.47 代码；平台设置不再暴露 Top 8/自动校准开关，参数以 `core/config/AppDefaults.kt` 为准。
+状态：已实现的默认调度策略，对齐当前 2.0.2 代码；平台设置不再暴露 Top 8/自动校准开关，参数以 `core/config/AppDefaults.kt` 为准。
 
 ## 1. 默认策略与兼容
 
@@ -83,8 +83,30 @@ v1 fallback：缺失新字段时从 `validSamples/routineMedianSpeedMbps/recentO
 ## 8. UI / 启动 / 评分
 
 - `ScoringEngine` 绝对评分/等级公式不变，仅作为 UI 绝对参考与历史兼容。
-- `NodeDisplayClassifier` 展示原始速度、`rankingSpeedMbps/rankingSampleCount`、Top8 排名、质量/高延迟兜底/隔离/复测状态与绝对评分参考；按 TTL 重算新鲜度，不回显过期质量标志。
+- `NodeDisplayClassifier` 展示 `rankingSpeedMbps/rankingSampleCount`、Top8 排名、质量/高延迟兜底/隔离/复测状态与绝对评分参考；按 TTL 重算新鲜度，不回显过期质量标志。
 - `StartupPlanner.cachedEntries` 从 persisted score + scheduler candidate 回填 ranking/quality（校验 TTL 与 quarantine），冷启动排序 manual → lastGood → quality(rankingSpeed) → degraded/eligible。
+- Android 与 Windows 节点页/首页共用同一个 `core/scheduler/NodeDisplayClassifier.kt`（`NodeDisplayCatalog` / `NodeDisplayItem` / `NodeDisplayGroup` / `NodeDisplaySummary`），不得在平台层各自计算或重新组合指标。
+
+### 8.1 UI 指标口径与显示来源
+
+所有 UI（Android 首页/节点与评分页、Windows 首页/节点页）必须按以下口径展示，字段由 `NodeDisplayClassifier` 统一给出，平台层只做格式化：
+
+| 指标 | 字段 | 口径与显示要求 |
+|---|---|---|
+| 调度排名 | `rankingSpeedMbps` / `rankingSampleCount` / `rankingUpdatedAtMs` | TTL 内有效 ROUTINE 样本（最多最近 3 条）速度中位数、样本数、最新样本时间。**无有效排名样本时 `rankingSampleCount=0`，不得伪造为“1 样本”**；仅有历史速度但无有效排名样本时显示“历史速度 X Mbps（无有效排名样本）”。 |
+| 最近决策样本 | `lastDecisionSpeedMbps` / `lastDecisionLatencyMs` / `lastDecisionLabel` / `lastDecisionScore` / `lastDecisionKind` / `lastDecisionAtMs` / `lastDecisionSampleBytes` / `lastDecisionStale` | 最近一次决策样本（`ROUTINE` / `CONFIRM` / `ACTIVE_CALIBRATION`，或历史未知 `null`）的标签、速度、延迟、绝对评分、样本类型、字节数与时间。展示标题（`label/speedMbps/scoreValue`）与该样本延迟必须同源，**禁止拼接 `routineMedianLatencyMs`**。`lastDecisionStale=true`（超过 TTL）时标记“历史样本”，不作为当前成绩。 |
+| 当前基准 | `activeRefSpeedMbps` / `activeRefMeasuredAtMs` / `activeRefSource` | active 节点当前速度基准。由 active 自动校准、手动全量刷新对 active 的 ROUTINE 测速、CONFIRM 命中 active、切换/bootstrap 等路径更新，**不等同于 `lastDecision*`**，也不是“只有自动校准才更新”。UI 单独展示来源与测量时间，不冒充节点历史分数。 |
+| 绝对评分 | `scoreValue` / `label` + `eligible` | `ScoringEngine` 兼容的绝对评分/资格，**仅作参考展示**（`eligible=false` 时可为 0）；与相对 Top 8 资格/排名不是同一概念。 |
+| 健康延迟 | 健康检查 `latencyMs`（204 响应） | 健康检查延迟，不是下载测速延迟；UI 必须与下载测速延迟分开标注。 |
+| 样本元信息 | `sampleKind` / `sampleBytes` / 样本时间 | 每个展示的下载速度必须能对应明确的样本类型（ROUTINE 256KB / CONFIRM 1MiB / ACTIVE_CALIBRATION）、字节数与时间；无法确定时显示“历史记录”，不得猜测类型。 |
+
+补充规则：
+
+- `routineMedianLatencyMs` 单独暴露为参考字段，只用于排名/诊断展示，不参与最近决策标题行拼接。
+- `legacy NodeScoreRecord` 不含样本类型；`hydrateFromLegacySnapshot` 恢复时 `lastDecisionKind=null`，UI 标记为“历史记录”，**不得伪标为 `ROUTINE`**。
+- `NodeDisplayItem` 新增显式字段（带默认值保持兼容）：`rankingUpdatedAtMs`、`routineMedianLatencyMs`、`lastDecisionSpeedMbps`、`lastDecisionLatencyMs`、`lastDecisionLabel`、`lastDecisionScore`、`lastDecisionKind`、`lastDecisionAtMs`、`lastDecisionSampleBytes`、`lastDecisionStale`、`activeRefSpeedMbps`、`activeRefMeasuredAtMs`、`activeRefSource`。
+- 决策样本的 `lastDecisionLatencyMs` 优先取同时间/同 `kind` 的有效样本延迟，缺失时才回退 `routineMedianLatencyMs` 或旧 record，并在 UI 中以字段含义为准。
+- Android/Windows 两端各自拉取订阅，订阅返回的端点可能轮换，因此两端候选集合/端点可能不同；跨端对比需核对 `server:port` 与测速时间，不能仅凭节点名称或同一订阅判断为同一指标不一致。
 
 ## 9. 诊断兼容
 

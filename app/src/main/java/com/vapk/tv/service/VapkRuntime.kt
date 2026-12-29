@@ -2,6 +2,7 @@ package com.vapk.tv.service
 
 import android.content.Context
 import com.vapk.core.model.CandidatePool
+import com.vapk.core.scheduler.ActiveRefSource
 import com.vapk.tv.data.AppRepository
 
 data class RuntimeState(
@@ -27,6 +28,13 @@ data class RuntimeState(
     val activePool: CandidatePool? = null,
     /** Result of the latest active-path health check; used to gate scheduler switching. */
     val lastHealthHealthy: Boolean = true,
+    /** TTL-valid ROUTINE median used by scheduler ranking. */
+    val activeRankingSpeedMbps: Double = 0.0,
+    val activeRankingSampleCount: Int = 0,
+    /** Current active reference speed used for switching thresholds. */
+    val activeRefSpeedMbps: Double? = null,
+    val activeRefMeasuredAtMs: Long = 0L,
+    val activeRefSource: ActiveRefSource? = null,
 )
 
 interface RuntimeListener {

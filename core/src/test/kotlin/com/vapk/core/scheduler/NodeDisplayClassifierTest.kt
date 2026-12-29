@@ -5,6 +5,7 @@ import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -21,6 +22,34 @@ class NodeDisplayClassifierTest {
     )
 
     private fun poolSnapshot() = SchedulerSnapshot.create("s1", "p", 1_000L)
+
+    private fun sample(
+        node: ProxyNode,
+        kind: SampleKind,
+        speedMbps: Double,
+        latencyMs: Long,
+        sampleBytes: Long,
+        timestampMs: Long,
+        valid: Boolean = true,
+    ) = NodeSample(
+        sampleId = "s-$kind-$timestampMs",
+        slotId = "slot-$kind",
+        subscriptionId = "s1",
+        profileId = "p",
+        nodeKey = node.uniqueKey(),
+        generation = 1L,
+        slotToken = 1L,
+        configVersion = 1,
+        testKind = kind,
+        sampleBytes = sampleBytes,
+        latencyMs = latencyMs,
+        status = if (valid) 200 else -1,
+        bytesRead = if (valid) sampleBytes else sampleBytes / 2,
+        speedMbps = speedMbps,
+        downloadDurationMs = 100L,
+        timestampMs = timestampMs,
+        complete = valid,
+    )
 
     @Test
     fun classifiesPoolAdmittedPendingTestedAndUntestedWithoutDuplicates() {
@@ -453,5 +482,273 @@ class NodeDisplayClassifierTest {
         assertTrue(items.first().active)
         assertTrue(items[1].detail.contains("#2"))
         assertTrue(items[2].detail.contains("#3"))
+    }
+
+    @Test
+    fun separatesRoutineRankingMetricsFromLatestConfirmDecisionSample() {
+        val verified = node("CF电信优选9", "104.17.148.153")
+        val now = 100_000_000L
+        val routineAt = now - 60_000L
+        val confirmAt = now - 5_000L
+        val snapshot = poolSnapshot().apply {
+            activeNodeKey = verified.uniqueKey()
+            candidates[verified.uniqueKey()] = NodeCandidateState(
+                node = verified,
+                nodeKey = verified.uniqueKey(),
+                source = NodeSource.ACTIVE,
+                lastLabel = "BC",
+                lastDecisionSpeedMbps = 10.6,
+                lastDecisionScore = 53.3,
+                lastDecisionAtMs = confirmAt,
+                lastDecisionKind = SampleKind.CONFIRM,
+                lastEligible = true,
+                lastStable = true,
+                lastTestedAtMs = confirmAt,
+                routineMedianLatencyMs = 400L,
+                routineMedianSpeedMbps = 1.59,
+                rankingSpeedMbps = 1.59,
+                rankingSampleCount = 1,
+                validSamples = mutableListOf(
+                    sample(verified, SampleKind.ROUTINE, 1.59, 400L, 256_000L, routineAt),
+                    sample(verified, SampleKind.CONFIRM, 10.6, 1044L, 1_048_576L, confirmAt),
+                ),
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = listOf(verified)),
+            emptyList(),
+            activeKey = verified.uniqueKey(),
+            manualKey = null,
+            autoSelect = true,
+            nowMs = now,
+        )
+        val item = catalog.items(NodeDisplayGroup.POOL).single()
+
+        // Ranking metric stays on the fresh ROUTINE median.
+        assertEquals(1.59, item.rankingSpeedMbps, 1e-6)
+        assertEquals(1, item.rankingSampleCount)
+        assertEquals(routineAt, item.rankingUpdatedAtMs)
+        assertTrue(item.detail.contains("排名速度 1.59 Mbps（1 样本）"))
+
+        // Displayed title fields are the latest decision (CONFIRM) sample, all same-source.
+        assertEquals("BC", item.label)
+        assertEquals(10.6, item.speedMbps, 1e-6)
+        assertEquals(53.3, item.scoreValue, 1e-6)
+        assertEquals(1044L, item.latencyMs)
+        assertEquals(10.6, item.lastDecisionSpeedMbps, 1e-6)
+        assertEquals("BC", item.lastDecisionLabel)
+        assertEquals(53.3, item.lastDecisionScore, 1e-6)
+        assertEquals(1044L, item.lastDecisionLatencyMs)
+        assertEquals(SampleKind.CONFIRM, item.lastDecisionKind)
+        assertEquals(confirmAt, item.lastDecisionAtMs)
+        assertEquals(1_048_576L, item.lastDecisionSampleBytes)
+        assertEquals(400L, item.routineMedianLatencyMs)
+        assertFalse(item.lastDecisionStale)
+    }
+
+    @Test
+    fun decisionLatencyIsSameSourceAsDecisionSpeedInsteadOfRoutineMedian() {
+        val failed = node("CD-failed", "104.17.149.2")
+        val now = 100_000_000L
+        val routineAt = now - 60_000L
+        val decisionAt = now - 10_000L
+        val snapshot = poolSnapshot().apply {
+            candidates[failed.uniqueKey()] = NodeCandidateState(
+                node = failed,
+                nodeKey = failed.uniqueKey(),
+                lastLabel = "CD",
+                lastDecisionSpeedMbps = 7.8,
+                lastDecisionScore = 0.0,
+                lastEligible = false,
+                lastDecisionAtMs = decisionAt,
+                lastDecisionKind = SampleKind.CONFIRM,
+                lastTestedAtMs = decisionAt,
+                routineMedianLatencyMs = 888L,
+                routineMedianSpeedMbps = 4.14,
+                rankingSpeedMbps = 4.14,
+                rankingSampleCount = 1,
+                validSamples = mutableListOf(
+                    sample(failed, SampleKind.ROUTINE, 4.14, 888L, 256_000L, routineAt),
+                    sample(failed, SampleKind.CONFIRM, 7.8, 2500L, 1_048_576L, decisionAt),
+                ),
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = emptyList()),
+            emptyList(),
+            activeKey = null,
+            manualKey = null,
+            autoSelect = true,
+            nowMs = now,
+        )
+        val item = catalog.items(NodeDisplayGroup.TESTED).single()
+
+        assertEquals("CD", item.label)
+        assertEquals(7.8, item.speedMbps, 1e-6)
+        assertEquals(0.0, item.scoreValue, 1e-6)
+        // Latency follows the CD decision sample (2500 ms), not the routine median (888 ms).
+        assertEquals(2500L, item.latencyMs)
+        assertEquals(2500L, item.lastDecisionLatencyMs)
+        assertEquals(888L, item.routineMedianLatencyMs)
+        assertEquals(SampleKind.CONFIRM, item.lastDecisionKind)
+        assertEquals(1_048_576L, item.lastDecisionSampleBytes)
+    }
+
+    @Test
+    fun legacyRecordFallbackDoesNotForgeRankingSampleCountOrDecisionKind() {
+        val poolNode = node("legacy-node", "172.64.9.1")
+        val now = 100_000_000L
+        val recordedAt = now - 60_000L
+        val score = NodeScoreRecord(
+            nodeKey = poolNode.uniqueKey(),
+            nodeName = poolNode.name,
+            speedMbps = 3.5,
+            latencyMs = 700L,
+            successRate = 1.0,
+            score = 31.5,
+            label = "CC",
+            speedGrade = "C",
+            latencyGrade = "C",
+            eligible = true,
+            reason = "ok",
+            timestamp = recordedAt,
+            stable = true,
+        )
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot = poolSnapshot(),
+            pool = CandidatePool(nodes = listOf(poolNode)),
+            scores = listOf(score),
+            activeKey = poolNode.uniqueKey(),
+            manualKey = null,
+            autoSelect = true,
+            nowMs = now,
+        )
+        val item = catalog.items(NodeDisplayGroup.POOL).single()
+
+        assertEquals(3.5, item.rankingSpeedMbps, 1e-6)
+        assertEquals(0, item.rankingSampleCount)
+        assertEquals(0L, item.rankingUpdatedAtMs)
+        assertFalse(item.detail.contains("1 样本"))
+        assertTrue(item.detail.contains("历史速度 3.50 Mbps（无有效排名样本）"))
+        assertNull(item.lastDecisionKind)
+        assertEquals(recordedAt, item.lastDecisionAtMs)
+        assertEquals(700L, item.lastDecisionLatencyMs)
+        assertEquals(700L, item.latencyMs)
+        assertEquals(0L, item.lastDecisionSampleBytes)
+        assertEquals(-1L, item.routineMedianLatencyMs)
+        assertFalse(item.lastDecisionStale)
+    }
+
+    @Test
+    fun marksLastDecisionStaleOnlyAfterSampleTtl() {
+        val fresh = node("fresh", "172.64.8.1")
+        val stale = node("stale", "172.64.8.2")
+        val now = 100_000_000L
+        val freshAt = now - 1_000L
+        val staleAt = now - com.vapk.core.config.AppDefaults.NODE_SAMPLE_TTL_MS - 1L
+        val snapshot = poolSnapshot().apply {
+            candidates[fresh.uniqueKey()] = NodeCandidateState(
+                node = fresh,
+                nodeKey = fresh.uniqueKey(),
+                lastLabel = "CC",
+                lastDecisionSpeedMbps = 2.0,
+                lastDecisionScore = 20.0,
+                lastDecisionAtMs = freshAt,
+                lastDecisionKind = SampleKind.ROUTINE,
+                lastTestedAtMs = freshAt,
+                validSamples = mutableListOf(
+                    sample(fresh, SampleKind.ROUTINE, 2.0, 500L, 256_000L, freshAt),
+                ),
+            )
+            candidates[stale.uniqueKey()] = NodeCandidateState(
+                node = stale,
+                nodeKey = stale.uniqueKey(),
+                lastLabel = "CC",
+                lastDecisionSpeedMbps = 2.0,
+                lastDecisionScore = 20.0,
+                lastDecisionAtMs = staleAt,
+                lastDecisionKind = SampleKind.ROUTINE,
+                lastTestedAtMs = staleAt,
+                validSamples = mutableListOf(
+                    sample(stale, SampleKind.ROUTINE, 2.0, 500L, 256_000L, staleAt),
+                ),
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = listOf(fresh, stale)),
+            emptyList(),
+            activeKey = null,
+            manualKey = null,
+            autoSelect = true,
+            nowMs = now,
+        )
+        val items = catalog.items(NodeDisplayGroup.POOL).associateBy { it.nodeKey }
+        assertFalse(items.getValue(fresh.uniqueKey()).lastDecisionStale)
+        assertTrue(items.getValue(stale.uniqueKey()).lastDecisionStale)
+    }
+
+    @Test
+    fun activeItemCarriesActiveRefWhileNonActiveItemsKeepDefaults() {
+        val active = node("active-ref", "172.64.7.1")
+        val backup = node("backup-ref", "172.64.7.2")
+        val snapshot = poolSnapshot().apply {
+            activeNodeKey = active.uniqueKey()
+            activeRefSpeedMbps = 1.98
+            activeRefMeasuredAtMs = 5_000L
+            activeRefSource = ActiveRefSource.CALIBRATION
+            candidates[active.uniqueKey()] = NodeCandidateState(
+                node = active,
+                nodeKey = active.uniqueKey(),
+                source = NodeSource.ACTIVE,
+                lastLabel = "BC",
+                lastDecisionSpeedMbps = 2.2,
+                lastDecisionScore = 30.0,
+                lastDecisionAtMs = 4_000L,
+                lastDecisionKind = SampleKind.ROUTINE,
+                lastTestedAtMs = 4_000L,
+                rankingSpeedMbps = 1.98,
+                rankingSampleCount = 2,
+                validSamples = mutableListOf(
+                    sample(active, SampleKind.ROUTINE, 1.98, 500L, 256_000L, 4_000L),
+                ),
+            )
+            candidates[backup.uniqueKey()] = NodeCandidateState(
+                node = backup,
+                nodeKey = backup.uniqueKey(),
+                lastLabel = "CC",
+                lastDecisionSpeedMbps = 2.5,
+                lastDecisionScore = 25.0,
+                lastDecisionAtMs = 4_000L,
+                lastDecisionKind = SampleKind.ROUTINE,
+                lastTestedAtMs = 4_000L,
+                rankingSpeedMbps = 2.5,
+                rankingSampleCount = 1,
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = listOf(backup, active)),
+            emptyList(),
+            activeKey = active.uniqueKey(),
+            manualKey = null,
+            autoSelect = true,
+            nowMs = 10_000L,
+        )
+        val items = catalog.items(NodeDisplayGroup.POOL).associateBy { it.nodeKey }
+        val activeItem = items.getValue(active.uniqueKey())
+        val backupItem = items.getValue(backup.uniqueKey())
+
+        assertEquals(1.98, activeItem.activeRefSpeedMbps!!, 1e-6)
+        assertEquals(5_000L, activeItem.activeRefMeasuredAtMs)
+        assertEquals(ActiveRefSource.CALIBRATION, activeItem.activeRefSource)
+        assertTrue(activeItem.detail.contains("当前基准 1.98 Mbps（CALIBRATION）"))
+
+        assertNull(backupItem.activeRefSpeedMbps)
+        assertEquals(0L, backupItem.activeRefMeasuredAtMs)
+        assertNull(backupItem.activeRefSource)
+        assertFalse(backupItem.detail.contains("当前基准"))
     }
 }

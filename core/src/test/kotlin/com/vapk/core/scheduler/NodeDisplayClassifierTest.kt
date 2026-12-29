@@ -360,4 +360,98 @@ class NodeDisplayClassifierTest {
         assertEquals(1, item.rankingSampleCount)
         assertFalse(item.validSample)
     }
+
+    @Test
+    fun sortsPoolMembersByCurrentRankingSpeedWithActivePinnedFirst() {
+        val active = node("active", "172.64.2.1")
+        val slow = node("slow", "172.64.2.2")
+        val fast = node("fast", "172.64.2.3")
+        val snapshot = poolSnapshot().apply {
+            activeNodeKey = active.uniqueKey()
+            candidates[active.uniqueKey()] = NodeCandidateState(
+                node = active,
+                nodeKey = active.uniqueKey(),
+                rankingSpeedMbps = 1.2,
+                rankingSampleCount = 2,
+            )
+            candidates[slow.uniqueKey()] = NodeCandidateState(
+                node = slow,
+                nodeKey = slow.uniqueKey(),
+                rankingSpeedMbps = 0.7,
+                rankingSampleCount = 2,
+            )
+            candidates[fast.uniqueKey()] = NodeCandidateState(
+                node = fast,
+                nodeKey = fast.uniqueKey(),
+                rankingSpeedMbps = 2.9,
+                rankingSampleCount = 2,
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = listOf(active, slow, fast)),
+            emptyList(),
+            activeKey = active.uniqueKey(),
+            manualKey = null,
+            autoSelect = true,
+            nowMs = 10_000L,
+        )
+        val items = catalog.items(NodeDisplayGroup.POOL)
+        assertEquals(
+            listOf(active.uniqueKey(), fast.uniqueKey(), slow.uniqueKey()),
+            items.map { it.nodeKey },
+        )
+        assertEquals(listOf(1, 2, 3), items.map { it.poolRank })
+        assertTrue(items.first().active)
+        assertEquals(2.9, items[1].rankingSpeedMbps, 1e-6)
+        assertEquals(0.7, items[2].rankingSpeedMbps, 1e-6)
+        assertTrue(items[1].detail.contains("#2"))
+        assertTrue(items[2].detail.contains("#3"))
+    }
+
+    @Test
+    fun sortsPoolMembersByRankingSpeedWhenActiveIsOutsidePool() {
+        val active = node("active-outside", "172.64.3.1")
+        val slow = node("slow", "172.64.3.2")
+        val fast = node("fast", "172.64.3.3")
+        val snapshot = poolSnapshot().apply {
+            activeNodeKey = active.uniqueKey()
+            candidates[active.uniqueKey()] = NodeCandidateState(
+                node = active,
+                nodeKey = active.uniqueKey(),
+                rankingSpeedMbps = 0.5,
+                rankingSampleCount = 2,
+            )
+            candidates[slow.uniqueKey()] = NodeCandidateState(
+                node = slow,
+                nodeKey = slow.uniqueKey(),
+                rankingSpeedMbps = 0.4,
+                rankingSampleCount = 2,
+            )
+            candidates[fast.uniqueKey()] = NodeCandidateState(
+                node = fast,
+                nodeKey = fast.uniqueKey(),
+                rankingSpeedMbps = 3.1,
+                rankingSampleCount = 2,
+            )
+        }
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = listOf(slow, fast)),
+            emptyList(),
+            activeKey = active.uniqueKey(),
+            manualKey = null,
+            autoSelect = true,
+            nowMs = 10_000L,
+        )
+        val items = catalog.items(NodeDisplayGroup.POOL)
+        assertEquals(
+            listOf(active.uniqueKey(), fast.uniqueKey(), slow.uniqueKey()),
+            items.map { it.nodeKey },
+        )
+        assertEquals(listOf(1, 2, 3), items.map { it.poolRank })
+        assertTrue(items.first().active)
+        assertTrue(items[1].detail.contains("#2"))
+        assertTrue(items[2].detail.contains("#3"))
+    }
 }

@@ -718,6 +718,8 @@ public class SchedulerCoordinator(
         val scanNodes = scanMap.values.toList()
         val freshKeySet = freshNodes.map { it.uniqueKey() }.toSet()
         val fullRefreshScopeKeys = scanNodes.map { it.uniqueKey() }.toSet()
+        val fullRefreshScope = if (policy.relativeTop8Enabled) fullRefreshScopeKeys else null
+        val fullRefreshPrune = fullRefreshScope?.let { engine.pruneOutOfScopeQueues(snapshot, it) }
         for (node in scanNodes) {
             val key = node.uniqueKey()
             if (snapshot.candidates[key] == null) {
@@ -749,6 +751,9 @@ public class SchedulerCoordinator(
                 "concurrency" to waveSize,
                 "fetchGeneration" to fetchGeneration,
                 "subscriptionIdHash" to DiagnosticsPrivacy.stableShortHash(input.subscriptionId),
+                "candidateScopeSize" to fullRefreshScopeKeys.size,
+                "droppedOutOfScopePending" to (fullRefreshPrune?.droppedPending ?: 0),
+                "droppedOutOfScopeAdmitted" to (fullRefreshPrune?.droppedAdmitted ?: 0),
             ),
         )
         publishTaskRunning("正在全量刷新 0/${scanNodes.size}（逐节点测速）...", snapshot)
@@ -878,7 +883,7 @@ public class SchedulerCoordinator(
                 engine.recordSample(
                     snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
                     canAffordConfirm = false, currentHealthy = true, autoSelect = autoSelect,
-                    scopeKeys = fullRefreshScopeKeys,
+                    scopeKeys = fullRefreshScope,
                 )
                 if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
                 testedCount++
@@ -936,6 +941,7 @@ public class SchedulerCoordinator(
         if (requeueKeys.isNotEmpty()) {
             var admitted = 0
             for (key in requeueKeys) {
+                if (fullRefreshScope != null && key !in fullRefreshScope) continue
                 val c = snapshot.candidates[key] ?: continue
                 if (c.isQuarantined(input.nowWallMs)) continue
                 if (key !in snapshot.screenedPending && snapshot.screenedPending.size < policy.screenedPendingMax) {
@@ -1437,7 +1443,6 @@ public class SchedulerCoordinator(
         store.saveNodeCatalog(input.subscriptionId, merged)
         if (policy.relativeTop8Enabled) {
             snapshot.latestFetchedKeys = fetched.pool.nodes.map { it.uniqueKey() }.distinct().toMutableList()
-            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, fetched.pool.nodes)
         }
         // Keep the scheduler snapshot's manual lock aligned with persisted preferences if the
         // user cleared or changed the manual key outside the node-switch path.
@@ -1446,9 +1451,11 @@ public class SchedulerCoordinator(
         store.getAutoSelectedNodeKey(input.subscriptionId)?.let { snapshot.autoSelectedNodeKey = it }
         val autoSelect = store.loadAutoSelect()
         engine.ensureBudgetDay(snapshot, input.nowWallMs, input.nowElapsedMs, input.localDayKey, input.bootId)
-        val bootstrapUniverse = if (policy.relativeTop8Enabled) {
-            val scope = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, fetched.pool.nodes)
-            (fetched.pool.nodes + scope.nodes).distinctBy { it.uniqueKey() }
+        val bootstrapScope = if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, fetched.pool.nodes)
+        } else null
+        val bootstrapUniverse = if (bootstrapScope != null) {
+            (fetched.pool.nodes + bootstrapScope.nodes).distinctBy { it.uniqueKey() }
         } else {
             merged.nodes
         }
@@ -1499,8 +1506,14 @@ public class SchedulerCoordinator(
                 localDayKey = input.localDayKey, bootId = input.bootId,
             )
         }
-        engine.applyScreening(snapshot, candidates, latencies, input.nowWallMs)
-        engine.promoteNewQueue(snapshot, snapshot.activeNodeKey, input.nowWallMs)
+        engine.applyScreening(
+            snapshot, candidates, latencies, input.nowWallMs,
+            scopeKeys = bootstrapScope?.keys,
+        )
+        engine.promoteNewQueue(
+            snapshot, snapshot.activeNodeKey, input.nowWallMs,
+            scopeKeys = bootstrapScope?.keys,
+        )
         val waveLimit = (if (input.isRoaming) 1 else policy.bootstrapWaveSize).coerceAtLeast(1)
         var probeNodes = snapshot.admittedKeys.mapNotNull { snapshot.candidates[it]?.node }
         if (probeNodes.isEmpty() && input.manualRefresh) {
@@ -1767,7 +1780,7 @@ public class SchedulerCoordinator(
             engine.recordSample(
                 snapshot, sample, input.nowWallMs, input.nowElapsedMs, 0L,
                 canAffordConfirm = false, currentHealthy = true, autoSelect = autoSelect,
-                scopeKeys = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId).keys,
+                scopeKeys = bootstrapScope?.keys,
             )
             if (snapshot.inFlight != null) engine.completeSlot(snapshot, input.nowWallMs, 0L)
             if (!policy.relativeTop8Enabled && res.complete && res.score.speedMbps >= policy.bootstrapMinSpeedMbps) {
@@ -2925,18 +2938,30 @@ public class SchedulerCoordinator(
             ),
         )
 
-        val screeningUniverse = if (policy.relativeTop8Enabled) {
-            val scope = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, result.pool.nodes)
-            (result.pool.nodes + scope.nodes).distinctBy { it.uniqueKey() }
+        val candidateScope = if (policy.relativeTop8Enabled) {
+            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, result.pool.nodes)
+        } else null
+        val screeningUniverse = if (candidateScope != null) {
+            (result.pool.nodes + candidateScope.nodes).distinctBy { it.uniqueKey() }
         } else {
             merged.nodes
         }
+        val scopeKeys = candidateScope?.keys
         val candidates = engine.selectCandidatesForScreening(
             snapshot, screeningUniverse, input.nowWallMs, policy.batchFetchMaxNodes,
             forceRefresh = input.manualRefresh,
         )
         if (candidates.isEmpty()) {
-            emit("scheduler-events/1", "queue_empty", mapOf("reason" to "no_screening_candidates", "catalogCount" to merged.nodes.size))
+            val pruned = scopeKeys?.let { engine.pruneOutOfScopeQueues(snapshot, it) }
+            emit(
+                "scheduler-events/1", "queue_empty",
+                mapOf(
+                    "reason" to "no_screening_candidates",
+                    "catalogCount" to merged.nodes.size,
+                    "droppedOutOfScopePending" to (pruned?.droppedPending ?: 0),
+                    "droppedOutOfScopeAdmitted" to (pruned?.droppedAdmitted ?: 0),
+                ),
+            )
             val message = "已更新订阅（${result.pool.nodes.size} 个节点）"
             publishTaskCompleted(message, snapshot)
             return SchedulerTickResult("fetch_only", message = message)
@@ -2979,6 +3004,7 @@ public class SchedulerCoordinator(
             latencies,
             input.nowWallMs,
             prioritizeFreshKeys = prioritizeFreshKeys,
+            scopeKeys = scopeKeys,
         )
         // Only screen tasks that actually started are charged; queued-but-cancelled tasks never
         // sent a request and must not consume budget.
@@ -3003,6 +3029,12 @@ public class SchedulerCoordinator(
                 "medianLatencyMs" to apply.medianLatencyMs,
                 "screenedPendingSize" to snapshot.screenedPending.size,
                 "newQueueSize" to snapshot.admittedKeys.size,
+                "candidateScopeSize" to apply.candidateScopeSize,
+                "inScopePending" to apply.inScopePending,
+                "inScopeAdmitted" to apply.inScopeAdmitted,
+                "admittedInScope" to apply.admittedInScope,
+                "droppedOutOfScopePending" to apply.droppedOutOfScopePending,
+                "droppedOutOfScopeAdmitted" to apply.droppedOutOfScopeAdmitted,
             ),
         )
         val overflow = apply.overflowKeys.size

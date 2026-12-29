@@ -36,7 +36,8 @@ v1 fallback：缺失新字段时从 `validSamples/routineMedianSpeedMbps/recentO
 
 ## 3. 样本、质量与排名
 
-- `NodeSample.validSample`：`COMMITTED + environment OK + status 2xx + bytesRead>0 + complete + !truncatedByServer`（`truncatedByLimit` 允许，延迟不参与）。
+- `NodeSample.validSample`：`downloadSuccess && testKind ∈ {ROUTINE, CONFIRM}`，其中 `downloadSuccess` 为 `COMMITTED + environment OK + status 2xx + bytesRead>0 + complete + !truncatedByServer`（`truncatedByLimit` 允许，延迟不参与）。
+- `ACTIVE_CALIBRATION` 样本不属于候选排行样本：其有效性按 `downloadSuccess`/校准状态判定，`validSample=false`，不进入候选有效排行样本，也不作为 `validSamples` 排行输入参与排行。
 - `rankingSpeedMbps`：最近最多 3 条 TTL 内有效 ROUTINE 样本速度中位数；不足 2 条取最近 1 条；CONFIRM 不混入；过期样本不参与。
 - `qualityUsable`：fresh 有效 ROUTINE、延迟 1..2000ms、`successRateRecent>=0.60` 或单次成功恢复（最近非 DEGRADED=COMMITTED 且 failStreak=0）、未隔离（隔离标记 `quarantineUntilMs!=0` 必须复测成功清零）。
 - `degradedUsable`：同上但延迟 1..8000ms。
@@ -50,7 +51,9 @@ v1 fallback：缺失新字段时从 `validSamples/routineMedianSpeedMbps/recentO
 - `buildRelativeTop8Pool`：active 占 1 席置顶；其他席位优先 quality，不足补 degraded 展示，再保留旧 pool/seed 作为 fallback 展示；隔离/隔离标记非零成员排除。
 - 满池 fresh 时：stale 成员不参与滞回、可被 fresh 合格候选直接替换；stale 替换后剩余 challenger 继续与最弱 fresh 成员比较：多样本 `1.10×`、单样本 `1.15×`；平局 `stable desc -> latency asc -> lastDecisionAtMs desc -> nodeKey asc`。
 - 全量刷新与普通筛选/调度覆盖 CandidateScope（含 seed 池）；历史 catalog 不在 CandidateScope 不参与筛选/复测/切换。
+- 队列不变量（相对模式）：`screenedPending ⊆ CandidateScope`、`admittedKeys ⊆ screenedPending ∩ CandidateScope`；scope 收缩（`latestFetchedKeys` 覆盖、pool 重建、seed → 自有 pool 切换）时裁剪 scope 外的 pending/admitted；`promoteNewQueue`、`applyScreening`、`planNextSlot` 全链路受 CandidateScope 约束。
 - 相对模式 `planNextSlot` 按 CandidateScope 过滤并消费 `retestAfterMs/retestReason/recheckPriority`。
+- pool 文件顺序是构建时快照（只在离散构建事件写入，不随 ranking 刷新重建）；UI 展示按当前有效 `rankingSpeedMbps` 重排且 active 置顶（同速时按原 pool 顺序稳定排序），`poolRank` 按最终展示顺序从 1 递增分配；`StartupPlanner` 仍以 curated pool 顺序作为冷启动回退顺序（该契约保持不变）。
 
 ## 5. 切换与 CONFIRM
 
@@ -90,3 +93,5 @@ v1 fallback：缺失新字段时从 `validSamples/routineMedianSpeedMbps/recentO
 `validSample/qualityUsable/degradedUsable/rankingSpeedMbps/rankingSampleCount/poolRank/poolReplaceDecision/activeRefSpeedMbps/activeRefMeasuredAtMs/activeRefStale/activeCalibrationAction`，并保留旧 `eligibleAfter/provisionalAfter/usable/currentEffectiveScore/...`。
 
 事件：`pool_replace_decision`、`pool_built`（含 poolRanks/degradedMode）、`degraded_mode_changed`、`active_ref_stale`、`relative_recheck_queued/ready/expired`、`confirm_deferred/rejected`、`bootstrap_partial`、`active_calibration_*`。
+
+`queue_admitted` 诊断（相对模式队列作用域）补充字段：`candidateScopeSize`、`inScopePending`、`inScopeAdmitted`、`admittedInScope`、`droppedOutOfScopePending`、`droppedOutOfScopeAdmitted`。

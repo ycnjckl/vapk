@@ -5,6 +5,14 @@ package com.vapk.core.config
  * Both clients persist preferences differently, but old defaults and replacements must agree.
  */
 object PreferenceMigrations {
+    /** Marker persisted after writing back the direct-evolution forced defaults. */
+    const val DIRECT_EVOLUTION_MIGRATED_KEY = "relativeTop8V2Migrated"
+
+    // Direct-evolution forced values shared by all clients. Keep sourced from AppDefaults.
+    const val DIRECT_EVOLUTION_ALLOW_ACTIVE_CALIBRATION = AppDefaults.ALLOW_ACTIVE_CALIBRATION
+    const val DIRECT_EVOLUTION_RELATIVE_TOP8_ENABLED = AppDefaults.RELATIVE_TOP8_ENABLED
+    const val DIRECT_EVOLUTION_ACTIVE_AUTO_CALIBRATION_ENABLED = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED
+
     private const val LEGACY_SPEED_GSTATIC = "https://www.gstatic.com/webp/gallery/4.jpg"
     private const val LEGACY_SPEED_YTIMG = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
     private const val LEGACY_SPEED_BYTES_GSTATIC = 257_056

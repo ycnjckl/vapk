@@ -30,6 +30,17 @@ class PreferenceMigrationsTest {
     }
 
     @Test
+    fun directEvolutionDefaultsStayAlignedWithAppDefaults() {
+        assertEquals("relativeTop8V2Migrated", PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY)
+        assertEquals(AppDefaults.ALLOW_ACTIVE_CALIBRATION, PreferenceMigrations.DIRECT_EVOLUTION_ALLOW_ACTIVE_CALIBRATION)
+        assertEquals(AppDefaults.RELATIVE_TOP8_ENABLED, PreferenceMigrations.DIRECT_EVOLUTION_RELATIVE_TOP8_ENABLED)
+        assertEquals(
+            AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
+            PreferenceMigrations.DIRECT_EVOLUTION_ACTIVE_AUTO_CALIBRATION_ENABLED,
+        )
+    }
+
+    @Test
     fun ruleUrlsMigrateOldDefaultsAndKeepCustomValues() {
         assertEquals(AppDefaults.GFWLIST_URL, PreferenceMigrations.normalizeGfwlistUrl("https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt"))
         assertEquals(AppDefaults.GEOSITE_URL, PreferenceMigrations.normalizeGeositeUrl("https://raw.githubusercontent.com/v2fly/domain-list-community/release/dlc.dat"))

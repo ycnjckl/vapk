@@ -110,6 +110,12 @@ object AppRepository {
             var storedInterval = o.optInt("refreshIntervalMinutes", defaults.refreshIntervalMinutes)
             var storedConcurrency = o.optInt("testConcurrency", defaults.testConcurrency)
             var storedAutoStart = o.optBoolean("autoStart", defaults.autoStart)
+            val storedAllowActiveCalibration =
+                o.optBoolean("allowActiveCalibration", defaults.allowActiveCalibration)
+            val storedRelativeTop8Enabled =
+                o.optBoolean("relativeTop8Enabled", defaults.relativeTop8Enabled)
+            val storedActiveAutoCalibrationEnabled =
+                o.optBoolean("activeAutoCalibrationEnabled", defaults.activeAutoCalibrationEnabled)
             var prefsMigrated = false
             if (!prefs.getBoolean(KEY_REFRESH_INTERVAL_MIGRATED, false)) {
                 // Old default was 120 minutes; migrate it once to the new 60-minute schedule.
@@ -128,6 +134,16 @@ object AppRepository {
                 storedAutoStart = defaults.autoStart
                 prefsMigrated = true
             }
+            if (
+                !prefs.getBoolean(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY, false) ||
+                storedAllowActiveCalibration != PreferenceMigrations.DIRECT_EVOLUTION_ALLOW_ACTIVE_CALIBRATION ||
+                storedRelativeTop8Enabled != PreferenceMigrations.DIRECT_EVOLUTION_RELATIVE_TOP8_ENABLED ||
+                storedActiveAutoCalibrationEnabled != PreferenceMigrations.DIRECT_EVOLUTION_ACTIVE_AUTO_CALIBRATION_ENABLED
+            ) {
+                // Direct evolution forces these values; persist the writeback once so the stored
+                // JSON matches runtime instead of keeping old grey-release false values.
+                prefsMigrated = true
+            }
             val result = AppPreferences(
                 autoStart = storedAutoStart,
                 autoConnect = o.optBoolean("autoConnect", true),
@@ -143,9 +159,9 @@ object AppRepository {
                 diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
                 // Direct evolution: relative Top 8 and active auto-calibration are the only
                 // scheduler behavior, so stored false values from older grey-release builds are ignored.
-                allowActiveCalibration = false,
-                relativeTop8Enabled = true,
-                activeAutoCalibrationEnabled = true,
+                allowActiveCalibration = PreferenceMigrations.DIRECT_EVOLUTION_ALLOW_ACTIVE_CALIBRATION,
+                relativeTop8Enabled = PreferenceMigrations.DIRECT_EVOLUTION_RELATIVE_TOP8_ENABLED,
+                activeAutoCalibrationEnabled = PreferenceMigrations.DIRECT_EVOLUTION_ACTIVE_AUTO_CALIBRATION_ENABLED,
             )
             if (prefsMigrated) {
                 // Persist migrated values immediately, otherwise the markers would make the next
@@ -181,6 +197,7 @@ object AppRepository {
             .putBoolean(KEY_REFRESH_INTERVAL_MIGRATED, true)
             .putBoolean(KEY_TEST_CONCURRENCY_MIGRATED, true)
             .putBoolean(KEY_AUTO_START_MIGRATED, true)
+            .putBoolean(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY, true)
             .apply()
     }
 

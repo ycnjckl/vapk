@@ -54,7 +54,7 @@ data class DesktopPrefs(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.47"
+    const val APP_VERSION = "2.0.1"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -171,13 +171,30 @@ object DesktopStore {
         var storedInterval = PreferenceMigrations.clampRefreshInterval(
             p.getProperty("refreshIntervalMinutes")?.toIntOrNull() ?: d.refreshIntervalMinutes,
         )
+        var prefsDirty = false
         if (p.getProperty("refreshIntervalV2Migrated") != "true") {
             // Old default was 120 minutes; migrate once to the hourly schedule.
             if (storedInterval == 120) storedInterval = d.refreshIntervalMinutes
             p.setProperty("refreshIntervalMinutes", storedInterval.toString())
             p.setProperty("refreshIntervalV2Migrated", "true")
-            saveProps(prefsFile, p)
+            prefsDirty = true
         }
+        val directEvolutionForced = listOf(
+            "allowActiveCalibration" to PreferenceMigrations.DIRECT_EVOLUTION_ALLOW_ACTIVE_CALIBRATION,
+            "relativeTop8Enabled" to PreferenceMigrations.DIRECT_EVOLUTION_RELATIVE_TOP8_ENABLED,
+            "activeAutoCalibrationEnabled" to PreferenceMigrations.DIRECT_EVOLUTION_ACTIVE_AUTO_CALIBRATION_ENABLED,
+        )
+        val directEvolutionNeedsWrite =
+            p.getProperty(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY) != "true" ||
+                directEvolutionForced.any { (key, value) -> p.getProperty(key) != value.toString() }
+        if (directEvolutionNeedsWrite) {
+            // Direct evolution: persist the forced defaults so settings.properties matches runtime
+            // and older false values are not re-read on next launch.
+            for ((key, value) in directEvolutionForced) p.setProperty(key, value.toString())
+            p.setProperty(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY, "true")
+            prefsDirty = true
+        }
+        if (prefsDirty) saveProps(prefsFile, p)
         return DesktopPrefs(
             socksPort = p.getProperty("socksPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.socksPort,
             httpPort = p.getProperty("httpPort")?.toIntOrNull()?.coerceIn(1024, 65535) ?: d.httpPort,
@@ -198,9 +215,9 @@ object DesktopStore {
             diagnosticsDeepEnabled = p.getProperty("diagnosticsDeepEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsDeepEnabled,
             // Direct evolution: relative Top 8 and active auto-calibration are always on, even
             // for existing installs that stored the old grey-release false values.
-            allowActiveCalibration = false,
-            relativeTop8Enabled = true,
-            activeAutoCalibrationEnabled = true,
+            allowActiveCalibration = PreferenceMigrations.DIRECT_EVOLUTION_ALLOW_ACTIVE_CALIBRATION,
+            relativeTop8Enabled = PreferenceMigrations.DIRECT_EVOLUTION_RELATIVE_TOP8_ENABLED,
+            activeAutoCalibrationEnabled = PreferenceMigrations.DIRECT_EVOLUTION_ACTIVE_AUTO_CALIBRATION_ENABLED,
         )
     }
 
@@ -226,6 +243,7 @@ object DesktopStore {
         o.setProperty("allowActiveCalibration", p.allowActiveCalibration.toString())
         o.setProperty("relativeTop8Enabled", p.relativeTop8Enabled.toString())
         o.setProperty("activeAutoCalibrationEnabled", p.activeAutoCalibrationEnabled.toString())
+        o.setProperty(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY, "true")
         saveProps(prefsFile, o)
     }
 

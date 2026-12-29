@@ -3,6 +3,7 @@ package com.vapk.tv.data
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyGroup
@@ -32,6 +33,7 @@ class AppRepositoryTest {
 
     private class FakeSharedPreferences : SharedPreferences {
         val data = LinkedHashMap<String, Any?>()
+        var applyCount = 0
 
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
         override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
@@ -58,8 +60,8 @@ class AppRepositoryTest {
                 apply { if (key != null) data[key] = value }
             override fun remove(key: String?): SharedPreferences.Editor = apply { if (key != null) data.remove(key) }
             override fun clear(): SharedPreferences.Editor = apply { data.clear() }
-            override fun commit(): Boolean = true
-            override fun apply() {}
+            override fun commit(): Boolean = true.also { applyCount++ }
+            override fun apply() { applyCount++ }
         }
         override fun registerOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) {}
         override fun unregisterOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) {}
@@ -410,5 +412,46 @@ class AppRepositoryTest {
         assertFalse(loaded.allowActiveCalibration)
         assertTrue(loaded.relativeTop8Enabled)
         assertTrue(loaded.activeAutoCalibrationEnabled)
+    }
+
+    @Test
+    fun legacyDirectEvolutionPreferencesAreWrittenBackOnce() {
+        val legacy = JSONObject()
+            .put("autoStart", false)
+            .put("refreshIntervalMinutes", 120)
+            .put("testConcurrency", 1)
+            .put("diagnosticsEnabled", true)
+            .put("allowActiveCalibration", false)
+            .put("relativeTop8Enabled", false)
+            .put("activeAutoCalibrationEnabled", false)
+        prefs.edit().putString("app_preferences", legacy.toString()).apply()
+        assertFalse(prefs.getBoolean(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY, false))
+
+        val loaded = AppRepository.loadPreferences()
+        assertFalse(loaded.allowActiveCalibration)
+        assertTrue(loaded.relativeTop8Enabled)
+        assertTrue(loaded.activeAutoCalibrationEnabled)
+        assertTrue(loaded.diagnosticsEnabled)
+        assertTrue(loaded.autoStart)
+        assertEquals(60, loaded.refreshIntervalMinutes)
+        assertEquals(3, loaded.testConcurrency)
+
+        assertTrue(prefs.getBoolean(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY, false))
+        val persisted = JSONObject(prefs.getString("app_preferences", null)!!)
+        assertFalse(persisted.getBoolean("allowActiveCalibration"))
+        assertTrue(persisted.getBoolean("relativeTop8Enabled"))
+        assertTrue(persisted.getBoolean("activeAutoCalibrationEnabled"))
+        assertTrue(persisted.getBoolean("diagnosticsEnabled"))
+        assertEquals(60, persisted.getInt("refreshIntervalMinutes"))
+        assertEquals(3, persisted.getInt("testConcurrency"))
+
+        val rawAfterMigration = prefs.getString("app_preferences", null)
+        val editsAfterMigration = prefs.applyCount
+        val again = AppRepository.loadPreferences()
+        assertFalse(again.allowActiveCalibration)
+        assertTrue(again.relativeTop8Enabled)
+        assertTrue(again.activeAutoCalibrationEnabled)
+        assertEquals(rawAfterMigration, prefs.getString("app_preferences", null))
+        assertEquals(editsAfterMigration, prefs.applyCount)
     }
 }

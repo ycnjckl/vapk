@@ -744,6 +744,203 @@ class RelativeTop8EngineTest {
         assertTrue(decoded.latestFetchedKeys.isEmpty())
     }
 
+    @Test
+    fun promoteNewQueuePrunesOutOfScopeAndRefillsOnlyInScope() {
+        val engine = SchedulerEngine(
+            SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = false,
+                newQueueMax = 10,
+                newQueueLowWater = 2,
+            )
+        )
+        val s = SchedulerSnapshot.create("sub", "p", 1_000L)
+        s.state = SchedulerState.PROBING
+        val outNodes = (1..10).map { node("scope-out-$it") }
+        outNodes.forEach { n ->
+            val key = n.uniqueKey()
+            s.candidates[key] = NodeCandidateState(
+                node = n,
+                nodeKey = key,
+                admittedInCycle = true,
+                screenedLatencyMs = 500L,
+            )
+            s.screenedPending.add(key)
+            s.admittedKeys.add(key)
+        }
+        val inNodes = listOf(node("scope-in-1"), node("scope-in-2"))
+        val scope = inNodes.map { it.uniqueKey() }.toSet()
+        inNodes.forEach { n ->
+            val key = n.uniqueKey()
+            s.candidates[key] = NodeCandidateState(node = n, nodeKey = key, screenedLatencyMs = 450L)
+            s.screenedPending.add(key)
+        }
+
+        val promoted = engine.promoteNewQueue(s, activeNodeKey = null, nowMs = 2_000L, scopeKeys = scope)
+
+        assertEquals(scope, promoted.toSet())
+        assertEquals(scope, s.admittedKeys.toSet())
+        assertTrue(s.screenedPending.all { it in scope })
+        assertEquals(2, s.screenedPending.size)
+        outNodes.forEach { assertFalse(s.candidates[it.uniqueKey()]!!.admittedInCycle) }
+        inNodes.forEach { assertTrue(s.candidates[it.uniqueKey()]!!.admittedInCycle) }
+    }
+
+    @Test
+    fun applyScreeningPrunesOutOfScopePendingAndFreesCapacity() {
+        val engine = SchedulerEngine(
+            SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = false,
+                screenedPendingMax = 4,
+            )
+        )
+        val s = SchedulerSnapshot.create("sub", "p", 1_000L)
+        val outNodes = (1..4).map { node("screen-out-$it") }
+        outNodes.forEach { n ->
+            val key = n.uniqueKey()
+            s.candidates[key] = NodeCandidateState(
+                node = n,
+                nodeKey = key,
+                admittedInCycle = true,
+                lastScreenedAtMs = 100L,
+            )
+            s.screenedPending.add(key)
+            s.admittedKeys.add(key)
+        }
+        val inNodes = listOf(node("screen-in-1"), node("screen-in-2"))
+        val scope = inNodes.map { it.uniqueKey() }.toSet()
+        val latencies = inNodes.associate { it.uniqueKey() to 500L as Long? }
+
+        val result = engine.applyScreening(
+            s, inNodes, latencies, nowMs = 2_000L, scopeKeys = scope,
+        )
+
+        assertEquals(2, result.keptKeys.size)
+        assertEquals(2, result.admittedKeys.size)
+        assertEquals(2, s.screenedPending.size)
+        assertTrue(s.screenedPending.all { it in scope })
+        assertTrue(s.admittedKeys.isEmpty())
+        assertEquals(4, result.droppedOutOfScopePending)
+        assertEquals(4, result.droppedOutOfScopeAdmitted)
+        assertEquals(2, result.candidateScopeSize)
+        assertEquals(2, result.inScopePending)
+        assertEquals(0, result.inScopeAdmitted)
+        assertTrue(result.admittedInScope)
+        outNodes.forEach { assertFalse(s.candidates[it.uniqueKey()]!!.admittedInCycle) }
+    }
+
+    @Test
+    fun applyScreeningEmptyNodesOrInvalidLatenciesStillPrunesOutOfScopeQueues() {
+        val engine = SchedulerEngine(relativePolicy)
+        val out = node("prune-empty-out")
+        val outKey = out.uniqueKey()
+        val inNode = node("prune-empty-in")
+        val scope = setOf(inNode.uniqueKey())
+
+        fun snapshot(): SchedulerSnapshot = SchedulerSnapshot.create("sub", "p", 1_000L).apply {
+            candidates[outKey] = NodeCandidateState(node = out, nodeKey = outKey, admittedInCycle = true)
+            screenedPending.add(outKey)
+            admittedKeys.add(outKey)
+        }
+
+        val emptySnap = snapshot()
+        val emptyResult = engine.applyScreening(
+            emptySnap, emptyList(), emptyMap(), nowMs = 2_000L, scopeKeys = scope,
+        )
+        assertTrue(emptySnap.screenedPending.isEmpty())
+        assertTrue(emptySnap.admittedKeys.isEmpty())
+        assertEquals(1, emptyResult.droppedOutOfScopePending)
+        assertEquals(1, emptyResult.droppedOutOfScopeAdmitted)
+        assertEquals(1, emptyResult.candidateScopeSize)
+        assertTrue(emptyResult.admittedInScope)
+        assertFalse(emptySnap.candidates[outKey]!!.admittedInCycle)
+
+        val invalidSnap = snapshot()
+        val invalidResult = engine.applyScreening(
+            invalidSnap, listOf(inNode), mapOf(inNode.uniqueKey() to null), nowMs = 2_000L, scopeKeys = scope,
+        )
+        assertTrue(invalidSnap.screenedPending.isEmpty())
+        assertTrue(invalidSnap.admittedKeys.isEmpty())
+        assertEquals(listOf(inNode.uniqueKey()), invalidResult.timedOutKeys)
+        assertEquals(1, invalidResult.droppedOutOfScopePending)
+        assertEquals(1, invalidResult.droppedOutOfScopeAdmitted)
+        assertTrue(invalidResult.admittedInScope)
+        assertFalse(invalidSnap.candidates[outKey]!!.admittedInCycle)
+    }
+
+    @Test
+    fun planNextSlotSelectsInScopePendingWhenAdmittedKeysAreOutOfScope() {
+        val engine = SchedulerEngine(relativePolicy)
+        val out = node("plan-out")
+        val target = node("plan-in")
+        val s = SchedulerSnapshot.create("sub", "p", 1_000L)
+        s.state = SchedulerState.PROBING
+        val outKey = out.uniqueKey()
+        val inKey = target.uniqueKey()
+        s.candidates[outKey] = NodeCandidateState(
+            node = out,
+            nodeKey = outKey,
+            admittedInCycle = true,
+            screenedLatencyMs = 400L,
+        )
+        s.screenedPending.add(outKey)
+        s.admittedKeys.add(outKey)
+        s.candidates[inKey] = NodeCandidateState(
+            node = target,
+            nodeKey = inKey,
+            screenedLatencyMs = 500L,
+            retestAfterMs = 0L,
+        )
+        s.screenedPending.add(inKey)
+
+        val plan = engine.planNextSlot(
+            s,
+            activeNodeKey = null,
+            nowMs = 2_000L,
+            isConnected = true,
+            isMetered = false,
+            isRoaming = false,
+            scopeKeys = setOf(inKey),
+        )
+
+        assertNotNull(plan)
+        assertEquals(inKey, plan!!.nodeKey)
+        assertTrue(s.state != SchedulerState.IDLE_NO_CANDIDATES)
+        assertEquals(listOf(inKey), s.admittedKeys)
+        assertFalse(outKey in s.screenedPending)
+        assertFalse(s.candidates[outKey]!!.admittedInCycle)
+        assertTrue(s.candidates[inKey]!!.admittedInCycle)
+    }
+
+    @Test
+    fun planNextSlotRemainsIdleForFreshNotDueCandidateInScope() {
+        val engine = SchedulerEngine(relativePolicy)
+        val now = 10_000_000L
+        val n = node("fresh-not-due")
+        val s = SchedulerSnapshot.create("sub", "p", now)
+        s.state = SchedulerState.PROBING
+        val c = candidateWithRoutines(n, listOf(2.0), nowMs = now).apply {
+            retestAfterMs = now + 5 * minute
+            lastTestedAtMs = now - 1_000L
+        }
+        s.candidates[c.nodeKey] = c
+        assertTrue(engine.isQualityUsable(c, now))
+
+        val plan = engine.planNextSlot(
+            s,
+            activeNodeKey = null,
+            nowMs = now,
+            isConnected = true,
+            isMetered = false,
+            isRoaming = false,
+            scopeKeys = setOf(c.nodeKey),
+        )
+
+        assertNull(plan)
+        assertEquals(SchedulerState.IDLE_NO_CANDIDATES, s.state)
+    }
+
     private fun nodeKeyOf(nodeJson: String): String {
         val map = com.vapk.core.config.SimpleJson.parseObject(nodeJson)!!
         val node = ProxyNode(

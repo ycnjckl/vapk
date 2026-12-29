@@ -95,6 +95,15 @@ object NodeDisplayClassifier {
         val uniquePoolNodes = visiblePoolNodes.distinctBy { it.uniqueKey() }
         val assigned = HashSet<String>()
 
+        fun rankingSpeedFor(key: String): Double {
+            val candidate = candidates[key]
+            val record = scoreByKey[key]
+            return candidate?.rankingSpeedMbps?.takeIf { it > 0.0 }
+                ?: candidate?.routineMedianSpeedMbps?.takeIf { it > 0.0 }
+                ?: record?.speedMbps?.takeIf { it > 0.0 }
+                ?: 0.0
+        }
+
         fun buildItem(
             node: ProxyNode,
             key: String,
@@ -128,10 +137,7 @@ object NodeDisplayClassifier {
                 freshRoutine != null && quarantineClear
             val degradedUsable = candidate != null && candidate.degradedUsable &&
                 freshRoutine != null && quarantineClear
-            val rankingSpeed = candidate?.rankingSpeedMbps?.takeIf { it > 0.0 }
-                ?: candidate?.routineMedianSpeedMbps?.takeIf { it > 0.0 }
-                ?: record?.speedMbps?.takeIf { it > 0.0 }
-                ?: 0.0
+            val rankingSpeed = rankingSpeedFor(key)
             val rankingSamples = candidate?.rankingSampleCount?.takeIf { it > 0 }
                 ?: candidate?.validSamples?.count {
                     it.testKind == SampleKind.ROUTINE && it.validSample &&
@@ -290,7 +296,18 @@ object NodeDisplayClassifier {
             )
         }
 
-        val poolItems = uniquePoolNodes.mapIndexed { index, node ->
+        // Pool file order is a build-time snapshot; the UI pins the active node first and shows
+        // the remaining members by current effective ranking speed, keeping original pool order
+        // as the deterministic tie-breaker. poolRank follows the final display order.
+        val orderedPoolNodes = uniquePoolNodes.withIndex().sortedWith(
+            compareBy<IndexedValue<ProxyNode>> { it.value.uniqueKey() != activeKey }
+                .thenByDescending { rankingSpeedFor(it.value.uniqueKey()) }
+                .thenBy { it.index }
+                .thenBy { it.value.name }
+                .thenBy { "${it.value.server}:${it.value.port}" },
+        )
+        val poolItems = orderedPoolNodes.mapIndexed { index, indexed ->
+            val node = indexed.value
             val key = node.uniqueKey()
             assigned.add(key)
             buildItem(node, key, NodeDisplayGroup.POOL, index + 1)

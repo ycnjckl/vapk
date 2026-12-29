@@ -60,23 +60,79 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             .toList()
     }
 
+    /** Removes pending/admitted keys outside CandidateScope and re-syncs admittedInCycle. */
+    fun pruneOutOfScopeQueues(
+        snapshot: SchedulerSnapshot,
+        scopeKeys: Set<String>,
+    ): OutOfScopePruneResult {
+        val droppedPending = snapshot.screenedPending.count { it !in scopeKeys }
+        if (droppedPending > 0) {
+            snapshot.screenedPending.removeAll { it !in scopeKeys }
+        }
+        val droppedAdmitted = snapshot.admittedKeys.count { it !in scopeKeys }
+        if (droppedAdmitted > 0) {
+            snapshot.admittedKeys.removeAll { it !in scopeKeys }
+        }
+        for (c in snapshot.candidates.values) {
+            c.admittedInCycle = c.nodeKey in snapshot.admittedKeys
+        }
+        return OutOfScopePruneResult(
+            droppedPending = droppedPending,
+            droppedAdmitted = droppedAdmitted,
+        )
+    }
+
     fun applyScreening(
         snapshot: SchedulerSnapshot,
         nodes: List<ProxyNode>,
         latenciesMs: Map<String, Long?>,
         nowMs: Long,
         prioritizeFreshKeys: Set<String> = emptySet(),
+        scopeKeys: Set<String>? = null,
     ): ScreeningResult {
-        if (nodes.isEmpty()) {
-            return ScreeningResult(emptyList(), emptyList(), emptyMap(), emptyList(), emptyList(), emptyList(), null)
+        val prune = scopeKeys?.let { pruneOutOfScopeQueues(snapshot, it) }
+        val droppedPending = prune?.droppedPending ?: 0
+        val droppedAdmitted = prune?.droppedAdmitted ?: 0
+        fun finalize(result: ScreeningResult): ScreeningResult {
+            val inScopePending = if (scopeKeys == null) {
+                snapshot.screenedPending.size
+            } else {
+                snapshot.screenedPending.count { it in scopeKeys }
+            }
+            val inScopeAdmitted = if (scopeKeys == null) {
+                snapshot.admittedKeys.size
+            } else {
+                snapshot.admittedKeys.count { it in scopeKeys }
+            }
+            val admittedInScope = if (scopeKeys == null) {
+                true
+            } else {
+                snapshot.admittedKeys.all { it in scopeKeys }
+            }
+            return result.copy(
+                candidateScopeSize = scopeKeys?.size ?: 0,
+                inScopePending = inScopePending,
+                inScopeAdmitted = inScopeAdmitted,
+                admittedInScope = admittedInScope,
+                droppedOutOfScopePending = droppedPending,
+                droppedOutOfScopeAdmitted = droppedAdmitted,
+            )
         }
-        val byKey = nodes.associateBy { it.uniqueKey() }
-        val timedOut = nodes.map { it.uniqueKey() }.filter { latenciesMs[it] == null || latenciesMs[it]!! < 0L }
+        val scopedNodes = if (scopeKeys == null) nodes else nodes.filter { it.uniqueKey() in scopeKeys }
+        if (scopedNodes.isEmpty()) {
+            return finalize(
+                ScreeningResult(emptyList(), emptyList(), emptyMap(), emptyList(), emptyList(), emptyList(), null)
+            )
+        }
+        val byKey = scopedNodes.associateBy { it.uniqueKey() }
+        val timedOut = scopedNodes.map { it.uniqueKey() }.filter { latenciesMs[it] == null || latenciesMs[it]!! < 0L }
         val valid = latenciesMs.entries
             .filter { it.key in byKey && it.value != null && it.value!! >= 0L }
             .map { it.key to it.value!! }
         if (valid.isEmpty()) {
-            return ScreeningResult(emptyList(), emptyList(), emptyMap(), timedOut, emptyList(), emptyList(), null)
+            return finalize(
+                ScreeningResult(emptyList(), emptyList(), emptyMap(), timedOut, emptyList(), emptyList(), null)
+            )
         }
         val sortedValid = valid.sortedWith(compareBy<Pair<String, Long>> { it.second }.thenBy { it.first })
         val median = medianLong(sortedValid.map { it.second }) ?: 0L
@@ -91,7 +147,11 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
 
         val prioritize = prioritizeFreshKeys.isNotEmpty()
         val freshQualified = if (prioritize) {
-            qualified.filter { it.first in prioritizeFreshKeys && it.first != snapshot.activeNodeKey }
+            qualified.filter {
+                it.first in prioritizeFreshKeys &&
+                    it.first != snapshot.activeNodeKey &&
+                    (scopeKeys == null || it.first in scopeKeys)
+            }
         } else emptyList()
         val freshSet = freshQualified.map { it.first }.toSet()
         val protectedKeys = setOfNotNull(snapshot.activeNodeKey, snapshot.inFlight?.nodeKey)
@@ -101,7 +161,9 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             // Newly fetched subscription nodes take priority over stale pending entries. Existing
             // fresh keys keep their place; when the queue is full the oldest non-fresh, non-active
             // pending entries are replaced so fresh nodes can never be dropped on overflow.
-            val oldPending = pending.filter { it !in freshSet }.sortedWith(
+            val oldPending = pending.filter {
+                it !in freshSet && (scopeKeys == null || it in scopeKeys)
+            }.sortedWith(
                 compareBy<String> { snapshot.candidates[it]?.lastScreenedAtMs ?: 0L }
                     .thenBy { snapshot.candidates[it]?.screenedLatencyMs ?: Long.MAX_VALUE }
                     .thenBy { it }
@@ -186,7 +248,8 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             // queue bounded by newQueueMax.
             val freshAdmitted = freshOrder.filter { it !in protectedKeys }.take(policy.newQueueMax)
             val oldAdmitted = snapshot.admittedKeys.filter {
-                it in pending && it !in freshAdmitted && it !in protectedKeys
+                it in pending && it !in freshAdmitted && it !in protectedKeys &&
+                    (scopeKeys == null || it in scopeKeys)
             }
             snapshot.admittedKeys = LinkedHashSet<String>().apply {
                 addAll(freshAdmitted)
@@ -208,19 +271,27 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         } else {
             toAdd.map { it.first }
         }
-        return ScreeningResult(
-            keptKeys = qualifiedKeys,
-            admittedKeys = admittedReport,
-            keptLatencyMs = qualifiedMap,
-            timedOutKeys = timedOut,
-            rejectedByLatencyKeys = rejected,
-            overflowKeys = overflow,
-            medianLatencyMs = median,
-            evictedKeys = evictedKeys,
+        return finalize(
+            ScreeningResult(
+                keptKeys = qualifiedKeys,
+                admittedKeys = admittedReport,
+                keptLatencyMs = qualifiedMap,
+                timedOutKeys = timedOut,
+                rejectedByLatencyKeys = rejected,
+                overflowKeys = overflow,
+                medianLatencyMs = median,
+                evictedKeys = evictedKeys,
+            )
         )
     }
 
-    fun promoteNewQueue(snapshot: SchedulerSnapshot, activeNodeKey: String?, nowMs: Long): List<String> {
+    fun promoteNewQueue(
+        snapshot: SchedulerSnapshot,
+        activeNodeKey: String?,
+        nowMs: Long,
+        scopeKeys: Set<String>? = null,
+    ): List<String> {
+        if (scopeKeys != null) pruneOutOfScopeQueues(snapshot, scopeKeys)
         val active = activeNodeKey
         if (active != null) {
             snapshot.admittedKeys.remove(active)
@@ -228,6 +299,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         }
         val alive = snapshot.admittedKeys.filter { key ->
             key != active &&
+                (scopeKeys == null || key in scopeKeys) &&
                 key in snapshot.screenedPending &&
                 snapshot.candidates[key]?.let { !it.isQuarantined(nowMs) } == true
         }.toMutableList()
@@ -235,6 +307,7 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             for (key in snapshot.screenedPending) {
                 if (alive.size >= policy.newQueueMax) break
                 if (key in alive || key == active) continue
+                if (scopeKeys != null && key !in scopeKeys) continue
                 val c = snapshot.candidates[key] ?: continue
                 if (c.isQuarantined(nowMs)) continue
                 alive.add(key)
@@ -279,11 +352,10 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
         ) {
             return null
         }
-        promoteNewQueue(snapshot, activeNodeKey, nowMs)
-
         val liveActive = activeNodeKey ?: snapshot.activeNodeKey
         val relativeScope = if (policy.relativeTop8Enabled) scopeKeys else null
         fun inScope(key: String): Boolean = relativeScope == null || key in relativeScope
+        promoteNewQueue(snapshot, activeNodeKey, nowMs, relativeScope)
         val newKey = snapshot.admittedKeys.firstOrNull { key ->
             key != liveActive &&
                 inScope(key) &&

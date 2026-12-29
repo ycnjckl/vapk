@@ -1,6 +1,6 @@
 # Vapk Windows 桌面版
 
-Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `1.0.47`（`DesktopStore.APP_VERSION`，与 Android 同步）。
+Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.1`（`DesktopStore.APP_VERSION`，与 Android 同步）。
 
 ## 功能
 
@@ -13,7 +13,7 @@ Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 
 - 本地 SOCKS5（默认 `127.0.0.1:12808`）与 HTTP（默认 `127.0.0.1:12809`）代理；
 - 节点测速与 Android 共用 `core` 的 `SharedProbeSession`（相同请求/超时/body 计时/诊断），Windows 只管理临时 Xray 进程与 `probe-results.log`；
 - DNS 行为与 Android 对齐：Windows 无 TUN/FakeDNS，分流采用 `AsIs` 按域名匹配，代理流量交给出口节点远程解析；本地直连/Nodes 解析使用共享 `223.5.5.5`（`SharedDns`，UseIPv4）并显式直连，不依赖系统 DNS；
-- 系统代理开关默认关闭（关闭软件/断开连接恢复原设置）；关闭窗口默认最小化到托盘；
+- 系统代理开关默认关闭（关闭软件/断开连接恢复原设置）；默认启动显示主窗口，仅传 `--minimized`（安装时可选的开机自动启动项）时最小化到托盘；关闭窗口默认最小化到托盘；若系统托盘不可用，`--minimized` 仍会显示主窗口；
 - 可选本地诊断：默认关闭；开启后 JSONL（4MiB 分片/20MiB/7 天）、脱敏导出、清除、15 分钟深度诊断窗口（每 2 分钟当前节点 256KB，受预算/计量/漫游约束）；
 - 安装包内置 Temurin 17 JRE、Xray Windows x64 内核、geosite/geoip 与 gfwlist。
 
@@ -45,6 +45,7 @@ probe-xray.log / xray-run.log / xray-error.log
 ```
 
 - 旧版 `pool_<订阅ID>.bin` / `scores_<订阅ID>.bin` 与 `state.properties` 旧 key 仅作为只读 legacy seed 回退；新 profile 数据写入 profiles 目录。
+- `settings.properties` 配置迁移：相对 Top 8/自动校准为强制默认（`allowActiveCalibration=false`、`relativeTop8Enabled=true`、`activeAutoCalibrationEnabled=true`）。首次加载（未迁移或旧值/缺失与强制默认不一致时）会把三项强制默认值与迁移标记 `relativeTop8V2Migrated=true` 写回文件；之后加载与运行时一致。
 - 默认网关通过 `route print -4`（Windows）或 `ip route show default`（测试环境）短超时获取；失败降级为接口+MAC+子网。
 - 排障可用 `VAPK_NETWORK_PROFILE` 指定 16 位 hex profileId（仅测试/排障），`vapk.runtimeDir` / `VAPK_DESKTOP_RUNTIME` 指定运行文件目录，`VAPK_XRAY_BIN` 覆盖 Xray 路径。
 - `--selftest --sub=<url>` 可在无界面模式验证订阅刷新/探测/连接/本地代理；`--restore-proxy` 供卸载时还原系统代理。
@@ -62,10 +63,12 @@ bash scripts/fetch-xray-windows.sh
 bash scripts/build-windows-stage.sh
 
 # 4. 在 Windows 上安装 Inno Setup 后编译安装包
-ISCC.exe /DAppVersion=1.0.47 desktop\installer\vapk.iss
+ISCC.exe /DAppVersion=2.0.1 desktop\installer\vapk.iss
 ```
 
 也可以直接触发 GitHub Actions 工作流 `Release Windows Installer`（推送 `v*` tag 或手动 `workflow_dispatch`）。产物位于 `dist/Vapk-Setup-<版本>-win64.exe`。
+
+注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.1`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
 
 ## 当前限制
 

@@ -351,6 +351,11 @@ data class SchedulerSnapshot(
     }
 }
 
+data class OutOfScopePruneResult(
+    val droppedPending: Int = 0,
+    val droppedAdmitted: Int = 0,
+)
+
 data class ScreeningResult(
     /** All nodes that passed relative-latency filtering (may include overflow). */
     val keptKeys: List<String>,
@@ -363,6 +368,18 @@ data class ScreeningResult(
     val medianLatencyMs: Long?,
     /** Existing pending keys replaced when fresh subscription nodes are prioritized. */
     val evictedKeys: List<String> = emptyList(),
+    /** Size of the CandidateScope applied to this screening (0 when unscoped). */
+    val candidateScopeSize: Int = 0,
+    /** screenedPending entries inside CandidateScope after screening. */
+    val inScopePending: Int = 0,
+    /** admittedKeys entries inside CandidateScope after screening. */
+    val inScopeAdmitted: Int = 0,
+    /** True when every admitted key lies inside CandidateScope (or no scope was supplied). */
+    val admittedInScope: Boolean = true,
+    /** Out-of-scope pending entries removed on entry to this screening. */
+    val droppedOutOfScopePending: Int = 0,
+    /** Out-of-scope admitted entries removed on entry to this screening. */
+    val droppedOutOfScopeAdmitted: Int = 0,
 )
 
 data class SlotPlan(

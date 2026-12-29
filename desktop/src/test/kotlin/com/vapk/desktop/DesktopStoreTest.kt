@@ -1,5 +1,6 @@
 package com.vapk.desktop
 
+import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyGroup
@@ -409,5 +410,49 @@ class DesktopStoreTest {
         assertFalse(loaded.allowActiveCalibration)
         assertTrue(loaded.relativeTop8Enabled)
         assertTrue(loaded.activeAutoCalibrationEnabled)
+    }
+
+    @Test
+    fun legacyDirectEvolutionSettingsAreWrittenBackOnceAndPreserveOtherFields() {
+        val settingsFile = File(dir, "settings.properties")
+        val legacy = java.util.Properties()
+        legacy.setProperty("socksPort", "13000")
+        legacy.setProperty("diagnosticsEnabled", "true")
+        legacy.setProperty("refreshIntervalMinutes", "120")
+        legacy.setProperty("allowActiveCalibration", "false")
+        legacy.setProperty("relativeTop8Enabled", "false")
+        legacy.setProperty("activeAutoCalibrationEnabled", "false")
+        FileOutputStream(settingsFile).use { legacy.store(it, "legacy") }
+        assertFalse(legacy.containsKey(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY))
+
+        val loaded = DesktopStore.loadPrefs()
+        assertFalse(loaded.allowActiveCalibration)
+        assertTrue(loaded.relativeTop8Enabled)
+        assertTrue(loaded.activeAutoCalibrationEnabled)
+        assertEquals(13000, loaded.socksPort)
+        assertTrue(loaded.diagnosticsEnabled)
+        assertEquals(60, loaded.refreshIntervalMinutes)
+
+        val migrated = java.util.Properties()
+        java.io.FileInputStream(settingsFile).use { migrated.load(it) }
+        assertEquals("false", migrated.getProperty("allowActiveCalibration"))
+        assertEquals("true", migrated.getProperty("relativeTop8Enabled"))
+        assertEquals("true", migrated.getProperty("activeAutoCalibrationEnabled"))
+        assertEquals("true", migrated.getProperty(PreferenceMigrations.DIRECT_EVOLUTION_MIGRATED_KEY))
+        assertEquals("true", migrated.getProperty("refreshIntervalV2Migrated"))
+        assertEquals("60", migrated.getProperty("refreshIntervalMinutes"))
+        assertEquals("13000", migrated.getProperty("socksPort"))
+        assertEquals("true", migrated.getProperty("diagnosticsEnabled"))
+
+        val contentAfterMigration = settingsFile.readText()
+        val fixedMtime = 1_600_000_000_000L
+        assertTrue(settingsFile.setLastModified(fixedMtime))
+
+        val again = DesktopStore.loadPrefs()
+        assertFalse(again.allowActiveCalibration)
+        assertTrue(again.relativeTop8Enabled)
+        assertTrue(again.activeAutoCalibrationEnabled)
+        assertEquals(contentAfterMigration, settingsFile.readText())
+        assertEquals(fixedMtime, settingsFile.lastModified())
     }
 }

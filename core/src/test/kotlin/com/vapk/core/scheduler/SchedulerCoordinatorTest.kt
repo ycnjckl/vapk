@@ -3725,6 +3725,59 @@ class SchedulerCoordinatorTest {
     }
 
     @Test
+    fun relativeFetchPrunesOutOfScopePendingAndReportsQueueAdmittedScopeDiagnostics() {
+        val now = 100_000_000L
+        val stale = ProxyNode(
+            name = "STALE", type = "vless", server = "stale.example.com", port = 443,
+            uuid = "u", tls = true, network = "ws", wsPath = "/ws",
+        )
+        val staleKey = stale.uniqueKey()
+        val store = FakeStore(config())
+        val stateStore = MemoryStateStore()
+        val runtime = FakeRuntime()
+        val snapshot = SchedulerSnapshot.create("s1", "p", now).apply {
+            state = SchedulerState.PROBING
+            activeNodeKey = nodeA.uniqueKey()
+            latestFetchedKeys = mutableListOf(nodeA.uniqueKey())
+            candidates[nodeA.uniqueKey()] = NodeCandidateState(
+                node = nodeA, nodeKey = nodeA.uniqueKey(), source = NodeSource.FRESH,
+            )
+            candidates[staleKey] = NodeCandidateState(
+                node = stale,
+                nodeKey = staleKey,
+                source = NodeSource.LEGACY,
+                admittedInCycle = true,
+                lastScreenedAtMs = 900L,
+            )
+            screenedPending.add(staleKey)
+            admittedKeys.add(staleKey)
+        }
+        stateStore.snapshots["s1" to "p"] = snapshot
+        val events = ArrayList<Pair<String, Map<String, Any?>>>()
+        val coord = coordinator(
+            store, stateStore, runtime,
+            diagnostics = DiagnosticsSink { _, event, fields -> events.add(event to fields) },
+            policy = SchedulerPolicy(
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = false,
+            ),
+        )
+
+        coord.tick(input(now, connected = true))
+
+        val admittedEvent = events.first { it.first == "queue_admitted" }.second
+        assertEquals(2, admittedEvent["candidateScopeSize"])
+        assertEquals(1, admittedEvent["inScopePending"])
+        assertEquals(1, admittedEvent["inScopeAdmitted"])
+        assertEquals(true, admittedEvent["admittedInScope"])
+        assertEquals(1, admittedEvent["droppedOutOfScopePending"])
+        assertEquals(1, admittedEvent["droppedOutOfScopeAdmitted"])
+        assertFalse(staleKey in snapshot.screenedPending)
+        assertFalse(staleKey in snapshot.admittedKeys)
+        assertFalse(snapshot.candidates[staleKey]!!.admittedInCycle)
+    }
+
+    @Test
     fun relativeTop8FlagOffKeepsLegacyPoolAdmission() {
         val now = 10_000_000L
         val candidateNode = relativeNode("legacy-only")

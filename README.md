@@ -7,7 +7,7 @@ Android TV / Android 手机（含卓易通兼容层）与 Windows 桌面端代�
 - 速度优先的自动选点：后台低打扰巡检、两阶段测速、稳定性与迟滞保护后热切换
 - Android 与 Windows 共用纯 Kotlin/JVM `core` 核心模块，平台层只做薄适配
 
-当前版本：**1.0.47**（Android `versionCode 48`，Windows `1.0.47`）
+当前版本：**2.0.1**（Android `versionCode 49`，Windows `2.0.1`）
 
 [English README](README.en.md)
 

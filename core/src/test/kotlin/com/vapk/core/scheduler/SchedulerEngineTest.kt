@@ -28,7 +28,7 @@ class SchedulerEngineTest {
     private fun snapshotWith(
         vararg nodes: ProxyNode,
         activeKey: String? = null,
-        policy: SchedulerPolicy = SchedulerPolicy(),
+        policy: SchedulerPolicy = SchedulerPolicy(relativeTop8Enabled = false),
     ): SchedulerSnapshot {
         val s = SchedulerSnapshot.create("sub-1", "p", 1_000L)
         s.state = SchedulerState.PROBING
@@ -116,7 +116,7 @@ class SchedulerEngineTest {
 
     @Test
     fun confidenceCurveAndSourceFactorsAreExact() {
-        val policy = IncrementalSwitchPolicy(SchedulerPolicy())
+        val policy = IncrementalSwitchPolicy(SchedulerPolicy(relativeTop8Enabled = false))
         assertEquals(1.0, policy.confidence(0L), 1e-9)
         assertEquals(1.0, policy.confidence(30 * minute), 1e-9)
         assertEquals(0.85, policy.confidence(75 * minute), 1e-9)
@@ -134,7 +134,7 @@ class SchedulerEngineTest {
 
     @Test
     fun switchPolicyMarginsNoBaselineStabilityDwellCooldownManualAndFailoverBoundary() {
-        val policy = IncrementalSwitchPolicy(SchedulerPolicy())
+        val policy = IncrementalSwitchPolicy(SchedulerPolicy(relativeTop8Enabled = false))
         val base = mapOf(
             "currentLastScore" to 55.0,
             "currentLastSpeedMbps" to 10.0,
@@ -242,7 +242,7 @@ class SchedulerEngineTest {
 
     @Test
     fun confirmTriggerCoversBaselineBranchMarginRatioNoBaselineAndBudgetDeferral() {
-        val policy = IncrementalSwitchPolicy(SchedulerPolicy())
+        val policy = IncrementalSwitchPolicy(SchedulerPolicy(relativeTop8Enabled = false))
         val triggerNoBaseline = policy.shouldRequestConfirm(
             routineSpeedMbps = 2.5, routineScore = 25.0, routineEligible = true,
             currentLastScore = 0.0, currentLastSpeedMbps = 0.0, scoreAgeMs = Long.MAX_VALUE,
@@ -377,7 +377,7 @@ class SchedulerEngineTest {
         val activeNode = node("cursor", "104.2.0.1")
         val other = node("other", "104.1.0.9")
         val snapshot = snapshotWith(activeNode, other, activeKey = activeNode.uniqueKey())
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         snapshot.candidates[activeNode.uniqueKey()] =
             NodeCandidateState(node = activeNode, nodeKey = activeNode.uniqueKey(), lastTestedAtMs = 10_000L)
         snapshot.candidates[other.uniqueKey()] =
@@ -404,7 +404,7 @@ class SchedulerEngineTest {
         }
         snapshot.screenedPending.add(0, active.uniqueKey())
         snapshot.admittedKeys.add(active.uniqueKey())
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         val promoted = engine.promoteNewQueue(snapshot, active.uniqueKey(), nowMs = 2_000L)
         assertEquals(10, promoted.size)
         assertFalse(active.uniqueKey() in promoted)
@@ -488,7 +488,7 @@ class SchedulerEngineTest {
             node = quarantined, nodeKey = quarantined.uniqueKey(),
             lastTestedAtMs = now - 2 * hour, quarantineUntilMs = now - 60_000L, quarantineCount = 1,
         )
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
 
         // Slots 1 and 2 go to the new queue despite overdue/quarantine retests being due.
         val p1 = planFor(engine, snapshot, "", nowMs = now)!!
@@ -519,7 +519,7 @@ class SchedulerEngineTest {
         }
         snapshot.screenedPending.add(n.uniqueKey())
         snapshot.admittedKeys.add(n.uniqueKey())
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         val plan = planFor(engine, snapshot, "", nowMs = 10_000L)!!
         val routine = engine.recordSample(snapshot, sample(n.uniqueKey(), plan, speedMbps = 9.0), nowMs = 12_000L, nowElapsedMs = 12_000L)
         assertTrue(routine.committed)
@@ -570,7 +570,7 @@ class SchedulerEngineTest {
     @Test
     fun staleSubmissionTokenGenerationConfigUnknownCandidateAndDiscardReleaseSlot() {
         val n = node("target", "104.5.0.1")
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
 
         fun freshSlot(
             configure: (SchedulerSnapshot) -> Unit = {},
@@ -650,8 +650,8 @@ class SchedulerEngineTest {
     @Test
     fun degradedDoesNotScoreOrRefreshAgeAndUnscorableErrorsDoNotPenalizeNode() {
         val n = node("degraded", "104.6.0.1")
-        val engine = SchedulerEngine(SchedulerPolicy())
-        val snapshot = snapshotWith(n, policy = SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
+        val snapshot = snapshotWith(n, policy = SchedulerPolicy(relativeTop8Enabled = false))
         snapshot.warmupSlotsRemaining = 0
         val key = n.uniqueKey()
         admit(snapshot, n)
@@ -713,7 +713,7 @@ class SchedulerEngineTest {
         val snapshot = snapshotWith(n)
         val key = n.uniqueKey()
         admit(snapshot, n)
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         // No baseline trigger disabled via canAffordConfirm=false so routine slot closes.
         val p1 = planFor(engine, snapshot, "", nowMs = 1_000L)!!
         engine.recordSample(snapshot, sample(key, p1, speedMbps = 9.0, latencyMs = 400L, nowMs = 2_000L), nowMs = 2_000L, nowElapsedMs = 2_000L, canAffordConfirm = false)
@@ -744,7 +744,7 @@ class SchedulerEngineTest {
         val snapshot = snapshotWith(n)
         val key = n.uniqueKey()
         admit(snapshot, n)
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
 
         val p1 = planFor(engine, snapshot, "", nowMs = 1_000L)!!
         engine.recordSample(
@@ -789,7 +789,7 @@ class SchedulerEngineTest {
 
     @Test
     fun lowBaselineAllowsRelativeSwitchAndAvoidsLowSpeedQuarantineLoop() {
-        val policy = IncrementalSwitchPolicy(SchedulerPolicy())
+        val policy = IncrementalSwitchPolicy(SchedulerPolicy(relativeTop8Enabled = false))
         val trigger = policy.shouldRequestConfirm(
             routineSpeedMbps = 1.5, routineScore = 0.0, routineEligible = false,
             currentLastScore = 0.0, currentLastSpeedMbps = 1.0, scoreAgeMs = 0L,
@@ -838,7 +838,7 @@ class SchedulerEngineTest {
         val snapshot = snapshotWith(n)
         val key = n.uniqueKey()
         admit(snapshot, n)
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         val p1 = planFor(engine, snapshot, "", nowMs = 1_000L)!!
         engine.recordSample(
             snapshot, sample(key, p1, speedMbps = 1.5, latencyMs = 600L, nowMs = 2_000L),
@@ -891,7 +891,7 @@ class SchedulerEngineTest {
         }
         val key = n.uniqueKey()
         admit(snapshot, n)
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
 
         val p1 = planFor(engine, snapshot, "", nowMs = 1_000L)!!
         engine.recordSample(snapshot, sample(key, p1, speedMbps = 1.5, latencyMs = 600L, nowMs = 2_000L), nowMs = 2_000L, nowElapsedMs = 2_000L)
@@ -933,7 +933,7 @@ class SchedulerEngineTest {
 
     @Test
     fun provisionalOnlyForSlowUsableSuccessfulNodes() {
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         fun probe(speed: Double, latency: Long, scoreIneligibleByLatency: Boolean = false, ok: Boolean = true): NodeCandidateState {
             val n = node("p-$speed-$latency-$scoreIneligibleByLatency", "104.9.0.${(speed * 10).toInt().coerceAtMost(250)}")
             val s = snapshotWith(n)
@@ -963,7 +963,7 @@ class SchedulerEngineTest {
         val oldActive = node("oldActive", "104.10.0.1")
         val candidate = node("candidate", "104.10.0.2")
         val third = node("third", "104.10.0.3")
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         val snapshot = snapshotWith(oldActive, candidate, third, activeKey = oldActive.uniqueKey())
         snapshot.candidates[oldActive.uniqueKey()]!!.apply {
             lastDecisionAtMs = 1_000L
@@ -1060,7 +1060,7 @@ class SchedulerEngineTest {
         assertEquals("20261229", snapshot.budget.dayKey)
 
         // Reserve constants available in policy.
-        val p = SchedulerPolicy()
+        val p = SchedulerPolicy(relativeTop8Enabled = false)
         assertEquals(8_192L, p.latencyReserveBytes)
         assertEquals(2 * (256_000L + 4_096L), p.routineReserveBytes)
         assertEquals(1_048_576L + 4_096L, p.confirmReserveBytes)

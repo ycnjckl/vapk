@@ -7,7 +7,7 @@ A proxy client for Android TV / Android phones (including the Zhuoyitong compati
 - Speed-first automatic node selection: low-disturbance background probing, two-stage speed tests, stability and hysteresis protection before hot switching
 - Android and Windows share a pure Kotlin/JVM `core` module; platform layers are thin adapters
 
-Current version: **1.0.46** (Android `versionCode 47`, Windows `1.0.46`)
+Current version: **1.0.47** (Android `versionCode 48`, Windows `1.0.47`)
 
 [中文 README](README.md)
 
@@ -51,7 +51,7 @@ Current version: **1.0.46** (Android `versionCode 47`, Windows `1.0.46`)
 - **Fast cold start**: use cached nodes for the current network first; without cache, latency screening and small-sample probing connect the first usable node, then continue optimizing in the background.
 - **Multi-network profiles**: local network fingerprints (interfaces/subnets/gateways, no DNS, no location/SSID) keep per-network pools, scores and scheduler state; a subscription-level node catalog is retained long-term.
 - **Health checks and ordered fallback**: ordered fallback only after two consecutive health failures; post-switch validation rolls back on failure.
-- **Optional Relative Top 8 scheduling** (off by default, can be enabled in preferences) and active auto-calibration. See [Relative Top 8 design](docs/RELATIVE_TOP8_SCHEDULING_DESIGN.md).
+- **Relative Top 8 scheduling** with active-node auto-calibration (the default and only scheduler policy). See [Relative Top 8 design](docs/RELATIVE_TOP8_SCHEDULING_DESIGN.md).
 
 ### Traffic and Environment Awareness
 

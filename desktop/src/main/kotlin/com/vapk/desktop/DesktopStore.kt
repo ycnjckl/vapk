@@ -47,16 +47,14 @@ data class DesktopPrefs(
     val geoipUrl: String = AppDefaults.GEOIP_URL,
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
-    val allowActiveCalibration: Boolean = false,
-    /** Rollback switch: relative Top 8 scheduler; default off until validated/enabled. */
+    val allowActiveCalibration: Boolean = AppDefaults.ALLOW_ACTIVE_CALIBRATION,
     val relativeTop8Enabled: Boolean = AppDefaults.RELATIVE_TOP8_ENABLED,
-    /** Stage 3 grey switch: automatic active reference calibration; default off. */
     val activeAutoCalibrationEnabled: Boolean = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
 )
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "1.0.46"
+    const val APP_VERSION = "1.0.47"
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -198,10 +196,11 @@ object DesktopStore {
             geoipUrl = p.getProperty("geoipUrl")?.takeIf { it.isNotBlank() } ?: d.geoipUrl,
             diagnosticsEnabled = p.getProperty("diagnosticsEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsEnabled,
             diagnosticsDeepEnabled = p.getProperty("diagnosticsDeepEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsDeepEnabled,
-            allowActiveCalibration = p.getProperty("allowActiveCalibration")?.toBooleanStrictOrNull() ?: d.allowActiveCalibration,
-            relativeTop8Enabled = p.getProperty("relativeTop8Enabled")?.toBooleanStrictOrNull() ?: d.relativeTop8Enabled,
-            activeAutoCalibrationEnabled = p.getProperty("activeAutoCalibrationEnabled")?.toBooleanStrictOrNull()
-                ?: d.activeAutoCalibrationEnabled,
+            // Direct evolution: relative Top 8 and active auto-calibration are always on, even
+            // for existing installs that stored the old grey-release false values.
+            allowActiveCalibration = false,
+            relativeTop8Enabled = true,
+            activeAutoCalibrationEnabled = true,
         )
     }
 

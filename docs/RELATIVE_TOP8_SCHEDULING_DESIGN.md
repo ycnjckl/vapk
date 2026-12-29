@@ -1,14 +1,14 @@
 # 相对 Top 8 调度实现说明
 
 日期：2026-12-29  
-状态：已实现的可选调度模式（默认关闭），对齐 1.0.46 代码；开关与参数以 `core/config/AppDefaults.kt` 为准。
+状态：已实现的默认调度策略，对齐 1.0.47 代码；平台设置不再暴露 Top 8/自动校准开关，参数以 `core/config/AppDefaults.kt` 为准。
 
-## 1. 开关与回滚
+## 1. 默认策略与兼容
 
-| 开关 | 默认 | 说明 |
+| 参数 | 默认 | 说明 |
 |---|---|---|
-| `AppDefaults.RELATIVE_TOP8_ENABLED` / `SchedulerPolicy.relativeTop8Enabled` | `false` | `false` 时使用 v1.0.44 基线/绝对评分准入/池构建/切换逻辑；平台偏好 `relativeTop8Enabled` 动态传入 `SchedulerPolicy`，可在设置/偏好中开启。 |
-| `AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED` / `SchedulerPolicy.activeAutoCalibrationEnabled` | `false` | 阶段 3 灰度开关：仅开启后相对模式才触发/接受 active 校准；旧 `allowActiveCalibration` 路径仅在 `relativeTop8Enabled=false` 时保留。 |
+| `AppDefaults.RELATIVE_TOP8_ENABLED` / `SchedulerPolicy.relativeTop8Enabled` | `true` | Android/Windows 始终以相对 Top 8 调度运行；旧版本保存的 `relativeTop8Enabled=false` 会在读取偏好时被忽略并直接演进。旧 v1.0.44 基线分支只保留在 core 供回归测试/兼容参考，不再作为用户选项。 |
+| `AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED` / `SchedulerPolicy.activeAutoCalibrationEnabled` | `true` | 当前节点 active 自动校准随相对 Top 8 默认生效；旧 `allowActiveCalibration` 路径仅在 core 的 legacy 回归测试中保留。 |
 
 - 旧快照字段（`provisional/lastEligible/routineEligible/confirmEligible/lastDecisionSpeedMbps/routineMedianSpeedMbps` 等）继续双写；`SchedulerSnapshotCodec.SCHEMA_VERSION=2` 读取 v1/v2。
 - 旧版本读取 v2 快照忽略未知字段，旧字段可解码。
@@ -70,7 +70,7 @@ v1 fallback：缺失新字段时从 `validSamples/routineMedianSpeedMbps/recentO
 
 ## 7. active 自动校准（阶段 3）
 
-- 仅 `relativeTop8Enabled=true && activeAutoCalibrationEnabled=true` 时启用；手动刷新/不健康/漫游/计量/手动锁/在途槽位/退避期内跳过；使用 `probeRoutine` 256KB 样本并计预算。
+- 默认随相对 Top 8 启用（`relativeTop8Enabled=true && activeAutoCalibrationEnabled=true`）；手动刷新/不健康/漫游/计量/手动锁/在途槽位/退避期内跳过；使用 `probeRoutine` 256KB 样本并计预算。
 - 触发：定期年龄≥60min（或 measuredAt<=0）；`LEGACY_STALE` 且存在 fresh 候选；严重恶化（activeRef 年龄≥5min、未被抑制、近 15min ≥2 个 fresh 有效候选且样本时间晚于 activeRefMeasuredAtMs、候选速度中位数≤0.70×activeRef 或 ≥2 个 `REJECT_MARGIN` 候选速度内聚≤1.25）。
 - 校准前独立保存 `preCalibrationRefSpeedMbps`；成功后只更新 `activeRefSpeedMbps/activeRefMeasuredAtMs/activeRefSource=CALIBRATION`，不修改候选评分/等级/provisional/validSamples/recentOutcomes/streak/隔离。
 - 严重恶化触发且实测 ≥ 校准前快照×0.80：设置 `activeSevereTriggerSuppressedUntilMs=now+60min` 并输出 `active_calibration_suppressed`；失败/无效样本/预算拒绝进入 15 分钟退避且不标节点失败；profile 切换/epoch 变更/订阅删除/取消上下文失效直接丢弃结果并终止本 tick（不写退避、不把 `lastCalibrationAction` 留在 `calibrating`）。

@@ -44,10 +44,9 @@ data class AppPreferences(
     val geositeUrl: String = AppDefaults.GEOSITE_URL,
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
-    val allowActiveCalibration: Boolean = false,
-    /** Rollback switch: relative Top 8 scheduler; default off until validated/enabled. */
+    /** Legacy scheduler-only calibration flag; relative Top 8 is now the default behavior. */
+    val allowActiveCalibration: Boolean = AppDefaults.ALLOW_ACTIVE_CALIBRATION,
     val relativeTop8Enabled: Boolean = AppDefaults.RELATIVE_TOP8_ENABLED,
-    /** Stage 3 grey switch: automatic active reference calibration; default off. */
     val activeAutoCalibrationEnabled: Boolean = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
 )
 
@@ -142,11 +141,11 @@ object AppRepository {
                 geositeUrl = geositeUrl,
                 diagnosticsEnabled = o.optBoolean("diagnosticsEnabled", defaults.diagnosticsEnabled),
                 diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
-                allowActiveCalibration = o.optBoolean("allowActiveCalibration", defaults.allowActiveCalibration),
-                relativeTop8Enabled = o.optBoolean("relativeTop8Enabled", defaults.relativeTop8Enabled),
-                activeAutoCalibrationEnabled = o.optBoolean(
-                    "activeAutoCalibrationEnabled", defaults.activeAutoCalibrationEnabled,
-                ),
+                // Direct evolution: relative Top 8 and active auto-calibration are the only
+                // scheduler behavior, so stored false values from older grey-release builds are ignored.
+                allowActiveCalibration = false,
+                relativeTop8Enabled = true,
+                activeAutoCalibrationEnabled = true,
             )
             if (prefsMigrated) {
                 // Persist migrated values immediately, otherwise the markers would make the next

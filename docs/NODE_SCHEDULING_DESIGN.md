@@ -1,7 +1,7 @@
 # Vapk 自适应节点巡检、调度与诊断设计（当前实现）
 
 日期：2026-12-29  
-状态：已实现并作为 Android / Windows 后台调度的默认基线路径（对齐 1.0.46 代码）；可选的相对 Top 8 模式见 [RELATIVE_TOP8_SCHEDULING_DESIGN.md](RELATIVE_TOP8_SCHEDULING_DESIGN.md)（默认关闭）。本文与 `core/config/AppDefaults.kt` 为准。
+状态：本文描述基础调度机制与 v1.0.44 旧基线参考（对齐 1.0.47 代码）；当前 Android / Windows 默认且唯一的调度策略是相对 Top 8 与 active 自动校准，见 [RELATIVE_TOP8_SCHEDULING_DESIGN.md](RELATIVE_TOP8_SCHEDULING_DESIGN.md)。默认参数以 `core/config/AppDefaults.kt` 为准。
 
 ## 1. 目标
 
@@ -231,7 +231,7 @@ ROUTINE 后 `shouldRequestConfirm`：
 | `DEEP_WINDOW_MINUTES` / `DEEP_SAMPLE_INTERVAL_MS` / `DEEP_SAMPLE_BYTES` | 15 / 120000 / 256000 | 显式深度诊断窗口 |
 | `DIAGNOSTICS_MAX_BYTES` / `SEGMENT_BYTES` / `KEEP_DAYS` | 20MiB / 4MiB / 7 天 | 诊断滚动与保留 |
 
-`ALLOW_ACTIVE_CALIBRATION=false`：默认不校准当前节点；用户显式开启后，仅当当前节点分数年龄 ≥4×`ACTIVE_SCORE_FULL_CONF_MS`（约 2 小时）且存在被当前陈旧分数阻挡的已确认候选时，在非手动刷新/非计量/非漫游/健康时做一次 256KB 校准采样，不影响普通槽位队列。
+`ALLOW_ACTIVE_CALIBRATION=false`：旧版基线路径下的校准开关已不再暴露，且相对 Top 8 模式忽略该字段；当前节点的自动校准由相对调度内的 `activeAutoCalibrationEnabled=true` 实现（见相对 Top 8 文档）。
 
 ## 8. 诊断
 

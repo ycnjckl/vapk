@@ -247,7 +247,7 @@ class SchedulerCoordinatorTest {
         deepDiagnosticsAllowedProvider: (() -> Boolean)? = null,
         onFetch: () -> Unit = {},
         subscriptionYaml: String = yaml,
-        policy: SchedulerPolicy = SchedulerPolicy(),
+        policy: SchedulerPolicy = SchedulerPolicy(relativeTop8Enabled = false),
         probeLatencyForScreen: (ProxyNode, Long) -> Long = { _, _ -> 60L },
         probeRoutineBootstrap: (ProxyNode, Long) -> ProbeResult = { node, _ -> probeRoutine(node) },
         onProbePreferences: (RefreshPreferences) -> Unit = {},
@@ -813,7 +813,7 @@ class SchedulerCoordinatorTest {
 
     @Test
     fun abandonedSlotSampleIsDiscardedWithoutChangingScores() {
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         val snapshot = SchedulerSnapshot.create("s1", "p", 1_000L).apply {
             state = SchedulerState.PROBING
             activeNodeKey = nodeA.uniqueKey()
@@ -1715,7 +1715,7 @@ class SchedulerCoordinatorTest {
     @Test
     fun activeCalibrationRequiresConfirmedCandidateBlockedByCurrentScore() {
         val now = 100_000_000L
-        val engine = SchedulerEngine(SchedulerPolicy())
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = false))
         val base = SchedulerSnapshot.create("s1", "p", now).apply {
             activeNodeKey = nodeA.uniqueKey()
             candidates[nodeA.uniqueKey()] = NodeCandidateState(
@@ -2823,7 +2823,7 @@ class SchedulerCoordinatorTest {
                 events.add(fields + ("event" to event))
             },
             probeRoutine = { node -> probeResult(node, 6.0) },
-            policy = SchedulerPolicy(relativeTop8Enabled = true),
+            policy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = false),
         )
 
         coord.tick(input(now + 1_000L, connected = true))

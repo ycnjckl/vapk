@@ -32,9 +32,6 @@ class SettingsActivity : Activity() {
     private lateinit var geositeUrl: EditText
     private lateinit var diagnosticsEnabled: CheckBox
     private lateinit var diagnosticsDeepEnabled: CheckBox
-    private lateinit var allowActiveCalibration: CheckBox
-    private lateinit var relativeTop8Enabled: CheckBox
-    private lateinit var activeAutoCalibrationEnabled: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,14 +115,8 @@ class SettingsActivity : Activity() {
         advancedContainer.addView(UiKit.dividerSpace(this, 8))
         diagnosticsEnabled = checkBox("启用诊断日志（本地 JSONL，默认关闭）")
         diagnosticsDeepEnabled = checkBox("允许深度诊断抓取（需手动启动 15 分钟窗口）")
-        allowActiveCalibration = checkBox("允许旧版调度必要时校准当前节点（默认关闭，仅旧模式生效）")
-        relativeTop8Enabled = checkBox("启用相对 Top 8 调度（默认关闭，关闭时保持旧策略）")
-        activeAutoCalibrationEnabled = checkBox("启用相对调度当前节点自动校准（默认关闭，需先启用相对 Top 8）")
         advancedContainer.addView(diagnosticsEnabled)
         advancedContainer.addView(diagnosticsDeepEnabled)
-        advancedContainer.addView(allowActiveCalibration)
-        advancedContainer.addView(relativeTop8Enabled)
-        advancedContainer.addView(activeAutoCalibrationEnabled)
         advancedContainer.addView(helper("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
         advancedContainer.addView(UiKit.actionButton(this, "导出诊断包（脱敏）") {
             com.vapk.tv.update.BackgroundUpdateManager.flushDiagnostics()
@@ -257,9 +248,6 @@ class SettingsActivity : Activity() {
         geositeUrl.setText(p.geositeUrl)
         diagnosticsEnabled.isChecked = p.diagnosticsEnabled
         diagnosticsDeepEnabled.isChecked = p.diagnosticsDeepEnabled
-        allowActiveCalibration.isChecked = p.allowActiveCalibration
-        relativeTop8Enabled.isChecked = p.relativeTop8Enabled
-        activeAutoCalibrationEnabled.isChecked = p.activeAutoCalibrationEnabled
     }
 
     private fun save() {
@@ -283,9 +271,9 @@ class SettingsActivity : Activity() {
             geositeUrl = geositeUrl.text.toString().trim().ifBlank { old.geositeUrl },
             diagnosticsEnabled = diagnosticsEnabled.isChecked,
             diagnosticsDeepEnabled = diagnosticsDeepEnabled.isChecked,
-            allowActiveCalibration = allowActiveCalibration.isChecked,
-            relativeTop8Enabled = relativeTop8Enabled.isChecked,
-            activeAutoCalibrationEnabled = activeAutoCalibrationEnabled.isChecked,
+            allowActiveCalibration = old.allowActiveCalibration,
+            relativeTop8Enabled = old.relativeTop8Enabled,
+            activeAutoCalibrationEnabled = old.activeAutoCalibrationEnabled,
         )
         AppRepository.savePreferences(p)
         if (p.diagnosticsEnabled) {
@@ -315,9 +303,6 @@ class SettingsActivity : Activity() {
         if (old.geositeUrl != p.geositeUrl) changedKeys.add("geositeUrl")
         if (old.diagnosticsEnabled != p.diagnosticsEnabled) changedKeys.add("diagnosticsEnabled")
         if (old.diagnosticsDeepEnabled != p.diagnosticsDeepEnabled) changedKeys.add("diagnosticsDeepEnabled")
-        if (old.allowActiveCalibration != p.allowActiveCalibration) changedKeys.add("allowActiveCalibration")
-        if (old.relativeTop8Enabled != p.relativeTop8Enabled) changedKeys.add("relativeTop8Enabled")
-        if (old.activeAutoCalibrationEnabled != p.activeAutoCalibrationEnabled) changedKeys.add("activeAutoCalibrationEnabled")
         com.vapk.tv.update.BackgroundUpdateManager.emitDiagnostic(
             "scheduler-events/1", "settings_changed",
             mapOf(

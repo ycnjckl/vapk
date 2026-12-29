@@ -385,27 +385,28 @@ class DesktopStoreTest {
     }
 
     @Test
-    fun diagnosticsAndCalibrationSwitchesDefaultOffAndRoundTrip() {
+    fun relativeTop8AndAutoCalibrationAreDirectEvolutionDefaults() {
         val defaults = DesktopStore.loadPrefs()
         assertFalse(defaults.diagnosticsEnabled)
         assertFalse(defaults.diagnosticsDeepEnabled)
         assertFalse(defaults.allowActiveCalibration)
-        assertFalse(defaults.relativeTop8Enabled)
-        assertFalse(defaults.activeAutoCalibrationEnabled)
+        assertTrue(defaults.relativeTop8Enabled)
+        assertTrue(defaults.activeAutoCalibrationEnabled)
 
+        // Older builds persisted the grey-release false values; direct evolution ignores them.
         DesktopStore.savePrefs(
             defaults.copy(
                 diagnosticsEnabled = true,
                 diagnosticsDeepEnabled = true,
                 allowActiveCalibration = true,
-                relativeTop8Enabled = true,
-                activeAutoCalibrationEnabled = true,
+                relativeTop8Enabled = false,
+                activeAutoCalibrationEnabled = false,
             ),
         )
         val loaded = DesktopStore.loadPrefs()
         assertTrue(loaded.diagnosticsEnabled)
         assertTrue(loaded.diagnosticsDeepEnabled)
-        assertTrue(loaded.allowActiveCalibration)
+        assertFalse(loaded.allowActiveCalibration)
         assertTrue(loaded.relativeTop8Enabled)
         assertTrue(loaded.activeAutoCalibrationEnabled)
     }

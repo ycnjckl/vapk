@@ -91,9 +91,6 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private lateinit var setAutoSelect: JCheckBox
     private lateinit var setDiagnosticsEnabled: JCheckBox
     private lateinit var setDiagnosticsDeepEnabled: JCheckBox
-    private lateinit var setAllowActiveCalibration: JCheckBox
-    private lateinit var setRelativeTop8Enabled: JCheckBox
-    private lateinit var setActiveAutoCalibrationEnabled: JCheckBox
     private lateinit var setMinimizeTray: JCheckBox
     private lateinit var setSocksPort: JTextField
     private lateinit var setHttpPort: JTextField
@@ -369,14 +366,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         advancedPanel.add(Ui.spacer(4))
         setDiagnosticsEnabled = Ui.checkBox("启用诊断日志（本地 JSONL，默认关闭）")
         setDiagnosticsDeepEnabled = Ui.checkBox("允许深度诊断抓取（需手动启动 15 分钟窗口）")
-        setAllowActiveCalibration = Ui.checkBox("允许旧版调度必要时校准当前节点（默认关闭，仅旧模式生效）")
-        setRelativeTop8Enabled = Ui.checkBox("启用相对 Top 8 调度（默认关闭，关闭时保持旧策略）")
-        setActiveAutoCalibrationEnabled = Ui.checkBox("启用相对调度当前节点自动校准（默认关闭，需先启用相对 Top 8）")
         advancedPanel.add(setDiagnosticsEnabled)
         advancedPanel.add(setDiagnosticsDeepEnabled)
-        advancedPanel.add(setAllowActiveCalibration)
-        advancedPanel.add(setRelativeTop8Enabled)
-        advancedPanel.add(setActiveAutoCalibrationEnabled)
         advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
         advancedPanel.add(Ui.spacer(4))
         advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
@@ -514,9 +505,6 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGeoipUrl.text = p.geoipUrl
         setDiagnosticsEnabled.isSelected = p.diagnosticsEnabled
         setDiagnosticsDeepEnabled.isSelected = p.diagnosticsDeepEnabled
-        setAllowActiveCalibration.isSelected = p.allowActiveCalibration
-        setRelativeTop8Enabled.isSelected = p.relativeTop8Enabled
-        setActiveAutoCalibrationEnabled.isSelected = p.activeAutoCalibrationEnabled
         val updated = DesktopStore.getRuleUpdatedAt()
         ruleUpdatedLabel.text = if (updated > 0L) {
             "分流规则更新时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(updated))}"
@@ -558,9 +546,9 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             geoipUrl = setGeoipUrl.text.trim().ifBlank { old.geoipUrl },
             diagnosticsEnabled = setDiagnosticsEnabled.isSelected,
             diagnosticsDeepEnabled = setDiagnosticsDeepEnabled.isSelected,
-            allowActiveCalibration = setAllowActiveCalibration.isSelected,
-            relativeTop8Enabled = setRelativeTop8Enabled.isSelected,
-            activeAutoCalibrationEnabled = setActiveAutoCalibrationEnabled.isSelected,
+            allowActiveCalibration = old.allowActiveCalibration,
+            relativeTop8Enabled = old.relativeTop8Enabled,
+            activeAutoCalibrationEnabled = old.activeAutoCalibrationEnabled,
         )
         DesktopController.savePreferences(newPrefs)
         if (!newPrefs.diagnosticsEnabled) DesktopController.stopDeepDiagnostics()

@@ -7,7 +7,7 @@ Android TV / Android 手机（含卓易通兼容层）与 Windows 桌面端代�
 - 速度优先的自动选点：后台低打扰巡检、两阶段测速、稳定性与迟滞保护后热切换
 - Android 与 Windows 共用纯 Kotlin/JVM `core` 核心模块，平台层只做薄适配
 
-当前版本：**1.0.46**（Android `versionCode 47`，Windows `1.0.46`）
+当前版本：**1.0.47**（Android `versionCode 48`，Windows `1.0.47`）
 
 [English README](README.en.md)
 
@@ -51,7 +51,7 @@ Android TV / Android 手机（含卓易通兼容层）与 Windows 桌面端代�
 - **冷启动快路径**：优先使用当前网络缓存直接连接；无缓存时延迟筛选 + 小样本测速，首个可用节点先连上，再后台继续选优。
 - **多网络画像**：按本地网络指纹（接口/子网/网关，不含 DNS 与定位/SSID）独立保存每个网络的优选池、评分与调度状态；订阅级节点目录长期保留。
 - **健康检查与有序回退**：连续两次健康失败才触发有序池回退；切换后校验，失败自动回滚。
-- **可选的相对 Top 8 调度**（默认关闭，可通过偏好开启）与 active 自动校准，详见 [相对 Top 8 调度实现说明](docs/RELATIVE_TOP8_SCHEDULING_DESIGN.md)。
+- **相对 Top 8 调度**与当前节点 active 自动校准（当前默认且唯一的调度策略），详见 [相对 Top 8 调度实现说明](docs/RELATIVE_TOP8_SCHEDULING_DESIGN.md)。
 
 ### 流量与环境感知
 

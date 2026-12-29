@@ -11,7 +11,7 @@ import org.junit.Test
 class RelativeTop8EngineTest {
     private val minute = 60_000L
     private val hour = 3_600_000L
-    private val relativePolicy = SchedulerPolicy(relativeTop8Enabled = true)
+    private val relativePolicy = SchedulerPolicy(relativeTop8Enabled = true, activeAutoCalibrationEnabled = false)
 
     private fun node(name: String) = ProxyNode(
         name = name,

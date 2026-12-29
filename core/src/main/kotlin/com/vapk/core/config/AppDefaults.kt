@@ -97,8 +97,8 @@ object AppDefaults {
     const val QUARANTINE_INITIAL_MS = 1_800_000L
     const val QUARANTINE_MAX_MS = 7_200_000L
     const val ALLOW_ACTIVE_CALIBRATION = false
-    const val RELATIVE_TOP8_ENABLED = false
-    const val ACTIVE_AUTO_CALIBRATION_ENABLED = false
+    const val RELATIVE_TOP8_ENABLED = true
+    const val ACTIVE_AUTO_CALIBRATION_ENABLED = true
     const val ACTIVE_REF_MAX_AGE_MS = 3_600_000L
     const val ACTIVE_REF_UNKNOWN_AFTER_MS = 7_200_000L
     const val ACTIVE_CALIBRATION_SAMPLE_BYTES = 256_000L

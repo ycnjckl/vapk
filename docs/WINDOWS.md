@@ -1,20 +1,20 @@
 # Vapk Windows 桌面版
 
-Windows 版本用于替代原先的 Xray/Python 脚本（`update_best_nodes.py` / `xray_service.py` 等），与 Android 版共用同一个仓库和 `core` 核心逻辑。
+Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `1.0.46`（`DesktopStore.APP_VERSION`，与 Android 同步）。
 
 ## 功能
 
-- Clash YAML 订阅管理（智能分流 / 使用订阅自带规则 / 全部走代理）；
-- 首次添加订阅自动刷新；找到第一个可用节点即先连接，后台继续完整测速并热切换到更优节点；
-- 后台定时刷新测速、节点评分/稳定性复测、手动锁定节点；
-- 多网络画像：按接口/MAC/子网/默认网关本地生成 profile，每个 profile 独立保存优选池与评分，切换网络自动复用对应缓存；新网络可从其他 profile/legacy 注入候选并后台刷新，不重复全量扫描；
-- 当前节点健康检查失败时按优选池顺序快速回退，并移出失败节点（只影响当前 profile，不删除订阅级节点目录）；
-- 出口 IP/地区检测与节点 IP 属地显示（与 Android 共用 core 服务）；
+- Clash YAML 多订阅管理（智能分流 / 使用订阅自带规则 / 全部走代理），支持启用/禁用、刷新次数、限额与日测速预算、User-Agent、下载通道等字段；
+- 共享增量调度器：周期拉取筛选、稳态单飞 256KB ROUTINE + 条件 1MiB CONFIRM、迟滞/驻留/冷却切换、隔离恢复；手动刷新与全量刷新；
+- 首次无缓存走 Bootstrap：筛选后最多 4 个候选（最多 2 并发），找到可用节点即连接，再后台复测选优；
+- 多网络画像：按接口/MAC/子网/默认网关生成 profile，每 profile 独立保存优选池/评分/调度快照，订阅级 catalog 长期保留；切换网络复用对应缓存，不跨 profile 回退旧池；
+- 当前节点健康检查（本地代理 5s 超时，首次失败 15s 快速复检，连续 2 次失败才触发有序池 failover）；切换/回退后做校验并回滚；
+- 出口 IP/地区检测（临时 Xray 多 SOCKS 探测）与节点 IP 属地显示（直连 API）；
 - 本地 SOCKS5（默认 `127.0.0.1:12808`）与 HTTP（默认 `127.0.0.1:12809`）代理；
-- 节点测速与 Android 共用 `core` 的 `SharedProbeSession`（相同请求、超时、body 计时与诊断格式），Windows 只管理临时 Xray 进程和 `probe-results.log`；
-- DNS 行为与 Android 对齐：Windows 本地代理没有 TUN，因此不使用 FakeDNS；分流采用 `AsIs` 按域名匹配，代理流量把域名交给出口节点远程解析（等价于 Android FakeDNS 的效果），本地直接出站与节点域名解析使用共享的 `223.5.5.5`（`SharedDns`，`UseIPv4`），不依赖可能被污染的 Windows 系统 DNS；
-- **Windows 系统代理开关默认关闭**：平时可继续用 Chrome 代理插件指向本地端口，偶尔需要时再勾选开关；关闭软件或断开连接会自动恢复原代理设置；
-- 关闭窗口默认最小化到托盘；
+- 节点测速与 Android 共用 `core` 的 `SharedProbeSession`（相同请求/超时/body 计时/诊断），Windows 只管理临时 Xray 进程与 `probe-results.log`；
+- DNS 行为与 Android 对齐：Windows 无 TUN/FakeDNS，分流采用 `AsIs` 按域名匹配，代理流量交给出口节点远程解析；本地直连/Nodes 解析使用共享 `223.5.5.5`（`SharedDns`，UseIPv4）并显式直连，不依赖系统 DNS；
+- 系统代理开关默认关闭（关闭软件/断开连接恢复原设置）；关闭窗口默认最小化到托盘；
+- 可选本地诊断：默认关闭；开启后 JSONL（4MiB 分片/20MiB/7 天）、脱敏导出、清除、15 分钟深度诊断窗口（每 2 分钟当前节点 256KB，受预算/计量/漫游约束）；
 - 安装包内置 Temurin 17 JRE、Xray Windows x64 内核、geosite/geoip 与 gfwlist。
 
 ## 安装与使用
@@ -27,13 +27,33 @@ Windows 版本用于替代原先的 Xray/Python 脚本（`update_best_nodes.py` 
    - HTTP：`127.0.0.1:12809`
 5. 仅当本机程序需要跟随系统代理时，在首页打开“设为 Windows 系统代理”。
 
-数据目录：`%APPDATA%\Vapk`（配置、订阅缓存、日志与规则文件）。测速排障可查看 `%APPDATA%\Vapk\probe-results.log`（每个节点的延迟、HTTP 状态、字节数、耗时与失败原因）。多网络画像数据位于 `profiles\<订阅ID>\`（每 profile 的 `pool_<profileId>.bin`/`scores_<profileId>.bin` 与订阅级 `catalog.bin`），profile 状态记录在 `state.properties` 的 `lastUpdate_<订阅ID>_<profileId>`；旧版 `pool_<订阅ID>.bin`/`scores_<订阅ID>.bin` 作为只读 legacy seed 回退。默认网关通过 `route print -4`（Windows）或 `ip route show default`（测试环境）短超时获取，失败时降级为接口+MAC+子网；测试/排障可用环境变量 `VAPK_NETWORK_PROFILE` 指定 16 位 hex profileId。
+## 数据目录与存储
+
+默认 `%APPDATA%\Vapk`（可用 `vapk.dataDir` 或环境变量 `VAPK_DESKTOP_DATA` 覆盖）：
+
+```text
+settings.properties / subscriptions.properties / state.properties
+profiles\<订阅ID>\
+  pool_<profileId>.bin
+  scores_<profileId>.bin
+  catalog.bin
+  scheduler_<profileId>.json
+  tombstones\ / epoch 文件
+diagnostics\...              # 诊断 JSONL（开启后）
+probe-results.log            # 每节点探测结果（延迟/状态/字节/耗时/失败原因）
+probe-xray.log / xray-run.log / xray-error.log
+```
+
+- 旧版 `pool_<订阅ID>.bin` / `scores_<订阅ID>.bin` 与 `state.properties` 旧 key 仅作为只读 legacy seed 回退；新 profile 数据写入 profiles 目录。
+- 默认网关通过 `route print -4`（Windows）或 `ip route show default`（测试环境）短超时获取；失败降级为接口+MAC+子网。
+- 排障可用 `VAPK_NETWORK_PROFILE` 指定 16 位 hex profileId（仅测试/排障），`vapk.runtimeDir` / `VAPK_DESKTOP_RUNTIME` 指定运行文件目录，`VAPK_XRAY_BIN` 覆盖 Xray 路径。
+- `--selftest --sub=<url>` 可在无界面模式验证订阅刷新/探测/连接/本地代理；`--restore-proxy` 供卸载时还原系统代理。
 
 ## 本地构建
 
 ```bash
-# 1. 构建桌面端 fat jar
-gradle :desktop:fatJar
+# 1. 桌面端单测与 fat jar
+./gradlew :desktop:test :desktop:fatJar
 
 # 2. 准备 Windows 运行文件（需要 Python 3；未设置代理时需能访问 GitHub / jsDelivr）
 bash scripts/fetch-xray-windows.sh
@@ -42,7 +62,13 @@ bash scripts/fetch-xray-windows.sh
 bash scripts/build-windows-stage.sh
 
 # 4. 在 Windows 上安装 Inno Setup 后编译安装包
-ISCC.exe /DAppVersion=1.0.4 desktop\installer\vapk.iss
+ISCC.exe /DAppVersion=1.0.46 desktop\installer\vapk.iss
 ```
 
 也可以直接触发 GitHub Actions 工作流 `Release Windows Installer`（推送 `v*` tag 或手动 `workflow_dispatch`）。产物位于 `dist/Vapk-Setup-<版本>-win64.exe`。
+
+## 当前限制
+
+- metered/roaming 网络检测尚未接入 Windows 系统 API，默认按 false 处理（不会触发 REDUCE/PAUSE_PROBES）；
+- Windows 热切换通过重启本地 Xray 进程完成，切换瞬间新连接会短暂等待；
+- 诊断不包含 Xray access/error 日志（`xrayIncluded=false`）；Xray 日志可在设置中通过“查看 Xray 日志”单独查看。

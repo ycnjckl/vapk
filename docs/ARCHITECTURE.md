@@ -1,116 +1,152 @@
 # Vapk 架构说明
 
-版本：0.4（2026-12-27 更新：增量调度协调器、诊断文件 sink 与 failover 状态同步）
+版本：1.0（2026-12-29，对齐当前 1.0.46 代码）
 
 ## 1. 模块划分
 
 ```text
 core (纯 Kotlin/JVM，Android / Windows 共用)
-  model/        ProxyNode, ProxyGroup, RoutingRule, SubscriptionConfig, NodeScoreRecord, 评分模型
+  model/        ProxyNode / ProxyGroup / RoutingRule / SubscriptionConfig / CandidatePool / NodeScoreRecord / 评分模型
   parser/       ClashYamlParser
-  subscription/ 订阅拉取、多次刷新、合并去重、历史优选、节点池裁剪、限额保护、失败节点降级、NodeCatalog
-  profile/      网络画像 id 哈希、ProfileRetention（每订阅最多 12 个 profile LRU）
-  scoring/      下载速度优先评分、等级、迟滞切换、稳定性评估
-  rules/        gfwlist 解析、Clash 规则到 Xray 路由转换、规则资源下载校验
-  config/       Xray JSON 配置生成（TUN / SOCKS / 出站 / 路由 / API / balancer）、共享默认值与迁移
-  probe/        探针结果模型、取消信号、body 计时/校准计算与 SharedProbeSession
-  refresh/      RefreshStore/RefreshRuntime/ProbeSession 平台适配接口；RefreshEngine 仅保留兼容与测试
-  scheduler/    IncrementalSwitchPolicy、SchedulerEngine、SchedulerCoordinator、快照 codec、
-                SchedulerStateStore、结构化诊断/脱敏/JSONL 文件 sink/导出
-  net/          SOCKS HTTP 客户端、节点 IP 归属地服务、出口地区检测服务
-  startup/      冷启动节点规划
+  subscription/ 订阅拉取（直连 IPv4-only）、多组刷新合并、去重、NodeCatalog、NodePoolCurator、NodePoolMaintenance
+  profile/      NetworkProfile ID/子网工具、ProfileResolution、ProfileRetention（每订阅最多 12 个 profile LRU）、
+                ProfileRefreshCooldown
+  scoring/      下载速度优先评分、等级、迟滞切换（NodeSelector）、稳定性评估（旧 RefreshEngine 使用）
+  rules/        gfwlist 解析、Clash 规则到 Xray 路由转换、RuleAssetUpdater 下载校验与原子替换
+  config/       Xray JSON 配置生成（Android TUN/SOCKS/FakeDNS/API、Windows HTTP/SOCKS、探针池）、
+                AppDefaults、PreferenceMigrations、SimpleJson、XudpKey
+  probe/        SharedProbeSession、ProbeCalculator、CancellationSignal、ProbeCoreMutex、LocalProbePorts、
+                ProbeDiagnostic、ProbeResult
+  refresh/      RefreshStore / RefreshRuntime / ProbeSession 平台边界；RefreshEngine 仅保留兼容与测试用途
+  scheduler/    SchedulerCoordinator（当前唯一运行时调度入口）、SchedulerEngine、IncrementalSwitchPolicy、
+                SchedulerSnapshot/Codec、FileSchedulerStateStore、Diagnostics/FileWriter/Exporter
+  net/          SocksHttpClient（含 IPv4-only 直连）、IpLocationService、ExitRegionService
+  startup/      StartupPlanner（冷启动缓存选点）
 
 app (Android TV / 手机)
   ui/           首页、订阅管理、节点与评分、设置（原生 View + 遥控器焦点）
-  data/         订阅、偏好、节点池、评分缓存（SharedPreferences + JSON）
-  net/          平台归属地/出口适配、Android 持久化适配
-  probe/        Android 临时 Libv2ray SOCKS 探针核心适配（复用 core SharedProbeSession）
-  update/       后台刷新调度、规则更新 Android 适配
-  service/      VpnService + AndroidLibXrayLite CoreController + 运行时状态
-  xray/         Xray 初始化、原生探针封装、gRPC balancer 热切换客户端
+  data/         订阅/偏好/节点池/评分/调度快照/catalog 存储（SharedPreferences + JSON）
+  net/          Android 网络画像解析、归属地/出口服务适配
+  probe/        AndroidProbeSession（临时 Libv2ray SOCKS 池，委托 core SharedProbeSession）
+  update/       调度线程、周期 tick、诊断开关、规则更新 Android 适配
+  service/      VapkRuntime、VpnService + Libv2ray CoreController、周期健康检查、有序池 failover
+  xray/         Xray 初始化/资源、gRPC balancer 热切换客户端、ActivePathChecker
 
 desktop (Windows)
-  ui / store    Swing UI、Properties/二进制本地存储适配
-  controller    调度与运行时适配，调用 core RefreshEngine
-  probe         DesktopProbeSession（仅管理临时 Xray 进程 + 日志，探测复用 core SharedProbeSession）
-  locations     归属地/出口服务 Properties 缓存与临时 Xray 适配
-  proxy/xray    Windows 系统代理、Xray 进程管理
+  Main / Ui     Swing UI
+  DesktopStore  Properties/二进制本地存储、profile/catalog/调度快照/诊断适配
+  DesktopController  connect/tick/周期健康检查/有序池 failover/手动切换/系统代理/诊断与规则更新
+  DesktopProbeSession / ProbeService  临时 Xray 进程 + 日志（探测委托 core SharedProbeSession）
+  DesktopNetworkProfile / DesktopLocationServices  网络画像与归属地/出口适配
+  WindowsProxyManager / XrayProcess  系统代理开关与 Xray 进程管理
 ```
 
-### 1.1 共享优先原则
+### 1.1 core-first 约束
 
-- 需要同时服务 Android 与 Windows 的能力必须优先放在 `core/`，平台层只做适配器。
-- 节点测速统一由 `core/probe/SharedProbeSession.kt` + `ProbeCalculator.kt` 负责（同一套请求、超时、body 计时与诊断格式）；Android/Windows 只负责启动临时 Xray 核心并暴露每节点本地 SOCKS 端口。
-- Android/Windows 共用的默认配置、URL、迁移规则集中维护在 `core/config/AppDefaults.kt` 与 `PreferenceMigrations.kt`。
-- 运行时订阅刷新/采样/切换统一由 `core/scheduler/SchedulerCoordinator.kt` 编排：Android `BackgroundUpdateManager` 与 Windows `DesktopController` 只提供调度线程、网络状态、存储与热切换运行时；旧 `RefreshEngine` 仅保留兼容/测试用途。稳态每次 tick 最多单飞 1 个非当前节点（ROUTINE 256KB + 同槽 CONFIRM，若触发），当前节点不进入常规下载队列；冷启动/空池走 Bootstrap Wave，首连成功后取消剩余并发。
-- 规则下载校验统一由 `core/rules/RuleAssetUpdater.kt` 处理。
-- 失败节点降级统一由 `core/subscription/NodePoolMaintenance.kt` 处理。
-- 网络画像 ID 生成、subnet 掩码与 profile 保留策略统一由 `core/profile/` 提供；Android/Desktop 只做平台指纹采集与存储适配。
-- 节点长期目录合并（fresh-first、groups/rules 保留、pinned 节点容量保护）统一由 `core/subscription/NodeCatalog.kt` 处理。
+- 两端共用的业务逻辑必须放在 `core/`，平台层只做存储、计时/网络状态、探针核心宿主、运行时切换与 UI。
+- 当前运行时刷新/采样/切换由 `core/scheduler/SchedulerCoordinator.kt` 统一驱动；`RefreshEngine` 仅供旧测试/兼容调用，不再是平台主路径。
+- 节点测速统一由 `SharedProbeSession` + `ProbeCalculator` 完成；Android/Windows 只负责启动临时 Xray/Libv2ray 核心并提供每节点本地 SOCKS 端口。
+- 默认值、迁移规则、调度参数集中在 `core/config/AppDefaults.kt` 与 `PreferenceMigrations.kt`。
+- 规则下载校验由 `core/rules/RuleAssetUpdater.kt` 统一处理；节点池失败降级由 `NodePoolMaintenance` 处理；订阅长期目录由 `NodeCatalog` 处理。
+- 诊断 schema、脱敏、文件写入与导出均在 `core/scheduler/`；平台只提供目录、版本与设备元数据。
 
-## 2. Xray 接入
+## 2. 当前调度与刷新流程
 
-- 使用 `2dust/AndroidLibXrayLite` 预编译 `libv2ray.aar`（Xray-core 衍生绑定）；
-- 通过 `Libv2ray.initCoreEnv(filesDir, deviceId)` 初始化；
-- `CoreController.startLoop(configJson, tunFd)` 启动 Xray，`tunFd` 来自 Android `VpnService`；
-- 配置生成器生成：
-  - `tun` inbound（原生 TUN）；
-  - 本地 `socks` inbound（诊断）；
-  - 所有候选节点 outbound；
-  - `direct` / `block` / `dns-out`；
-  - Xray 路由规则；
-  - `api.listen=127.0.0.1:10815` 与 `routing.balancers[active]`。
-- 初始节点和后续热切换通过 `RoutingService.OverrideBalancerTarget` 完成，客户端实现了一个最小的原始 protobuf gRPC 调用，避免引入 Xray proto 生成代码。
+### 2.1 启动与连接
 
-## 2.5 TV 冷启动与后台稳定性模型
+- Android 启动/连接：`VapkVpnService` 解析当前 `ProfileResolution`；优先加载当前 profile 自有 `pool`，否则用 `loadSeedSnapshot`（其他 profile / legacy / catalog）作为临时桥接，`StartupPlanner` 按手动锁 → lastGood → 缓存评分选择首节点；启动健康检查失败时按持久化优选池顺序快速回退并降级失败节点。
+- Windows 启动/连接：`DesktopController.connectNow` 同样按 profile 缓存/seed + 持久化顺序回退；种子池只作桥接，新 profile 仍会安排自有刷新（带 5 分钟 per-profile 冷却）。
+- 连接后两端进入周期循环：Android 连接服务每 1 分钟 tick（另注册 validated 非 VPN 网络回调），Windows 每 1 分钟周期任务；同时触发 `maybeRefreshIfStale` 与健康检查。
 
-- 冷启动：
-  - `StartupPlanner` 从缓存选择 `lastGoodNode` / 最高优先级可用节点，并生成快速回退顺序；
-  - 连接服务优先使用缓存，不阻塞等待全量测速；缓存均失败时按缓存池顺序快速回退并降级失败节点。
-- 后台：
-  - 连接后触发 `BackgroundUpdateManager`（Android）/ `DesktopController`（Windows），内部统一调用 `core.refresh.RefreshEngine`；
-  - 每轮刷新合并新节点 + 历史优选节点，执行快速筛选、持续测速、稳定性复测；
-  - 稳定性只作为标签记录，不改变按综合评分排序的优选池顺序；
-  - 自动选择模式下当前节点始终等于持久化优选池第 1 名；刷新后第 1 名变化则热切换；
-  - 当前节点失效时按持久化优选池顺序回退，成功后用 `NodePoolMaintenance` 移除失败节点。
-- 详细规范见 `docs/TV_STARTUP_AND_STABILITY.md` 与 `docs/WINDOWS_CORE_ALIGNMENT_PLAN.md`。
+### 2.2 稳态增量调度
 
-## 2.6 多网络画像与节点目录
+详细策略见 `docs/NODE_SCHEDULING_DESIGN.md`，概要：
 
-- 每个订阅维护长期 `NodeCatalog`（节点元数据 + 最近 groups/rules，默认容量 400，fresh-first 并保护 manual/active/lastGood）和每个网络画像独立的 `pool/scores/lastUpdate`；
-- 指纹只本地计算哈希，不上传网络信息；Android 使用 transport + 接口 + IPv4/IPv6 子网 + 网关（过滤 VPN/tun/ppp/wg，不使用 DNS），Windows 使用接口 + MAC + 子网 + 默认网关（过滤虚拟/回环/VPN，支持 `VAPK_NETWORK_PROFILE` 测试覆盖）；
-- 新 profile 无自有缓存时从最近更新的其他 profile / legacy 快照 seed（可带 scores），都无则允许 catalog-only 候选；空池标记视为已尝试，不再无限复用 seed；
-- `RefreshEngine.refresh(subscriptionId, preferences, profileId)` 的所有 profile 写接口显式绑定 `profileId`，提交前通过 `RefreshStore.currentProfileId()` 校验当前 profile 并在提交锁内串行化；profile 中途切换会取消本轮并回滚 early publish；
-- 失败节点只在当前 profile 内 `demoteNodes` 并保留 `NodeCatalog`，不影响其他 profile；
-- 每订阅最多 12 个 profile（LRU + 当前 profile 保护）；删除订阅精确清理 profiles 目录、legacy 文件与对应 prefs/state 键；
-- 刷新组数节流与日测速预算仍按订阅全局计算；限额组数使用订阅 `lastUpdatedAt`，不因新 profile 重置。
+1. 拉取：当到达配置刷新间隔（默认 60 分钟，最小 30 分钟）或手动刷新时，拉取 1 组订阅并合并进订阅级 `NodeCatalog`（fresh-first，保护 active/manual/lastGood，容量 400）；拉取失败按 1/5/15 分钟退避。
+2. 筛选：对候选做 HTTP 204 延迟筛选（`probeLatency`，4 并发、8s 时间预算，阈值 max(3s, 3×中位数)）；通过者进入 `screenedPending`（最多 24）与待测队列 `admittedKeys`（最多 10，新节点优先）。
+3. 槽位：稳态每次 tick 最多启动一个非当前节点槽位（5 分钟 + ±15s 抖动；WARMUP 前 4 槽 2 分钟；计量网络降为 15 分钟），单飞并受全局 `ProbeCoreMutex` 约束；当前节点不参与常规下载测速。
+4. 两阶段样本：先 ROUTINE 256KB（15s，超时/网络错误重试一次 8s），若满足触发条件则同槽追加 CONFIRM 1MiB（20s 不重试）；下载速度统一按 bodyDuration 计算（`ProbeCalculator`）。
+5. 评分与切换：`SchedulerEngine`/`IncrementalSwitchPolicy` 维护最近 3 条有效样本、最近 5 次尝试、中位数、成功率、时间稳定性、低分/失败 streak、隔离、切换冷却与驻留；候选需 CONFIRM eligible、超过当前节点 effective score + 5 分（或速度 ≥1.2× 等分支）且不在驻留/冷却期才热切换；驻留/冷却拒绝的已确认候选会保留 `retestAfterMs`，到期优先复评。
+6. 池维护：每次槽位提交后 `buildPool` 生成最多 8 个节点的池：active 固定排首，其余按 eligible/score/stable/速度/时间排序；隔离节点移出活跃池但保留 catalog/候选状态。切换成功先落盘新池/评分再请求平台切换，失败回滚池与 active。
+7. 手动路径：
+   - 手动刷新（`manualRefresh`）：保留新拉取节点在筛选与队列中的优先权，单节点订阅可回测 active；
+   - 全量刷新（`manualFullRefresh`）：拉取一次后对「新节点 + 现有优选池（含隔离可恢复）+ active/manual/lastGood」逐节点 ROUTINE 测速，不清空原池/队列，完成后恢复滚动调度；
+   - 点击节点立即切换：取消在途槽位、校验新路径，失败回滚并记录 `selectionVersion`。
 
-## 3. 后台更新与切换
+### 2.3 冷启动与首次连接
 
-1. 用户在连接期间触发刷新 / 定时刷新 / 健康检查失败回退；刷新开始时捕获当前网络 profileId；
-2. `RefreshEngine` 并发执行订阅刷新组（默认每轮 1 组，可配置）并合并去重，fresh 节点合并进订阅级 `NodeCatalog`（探测失败/取消不移除目录）；
-3. 合并当前 profile 历史优选（或新 profile 的 seed/catalog 候选）后执行：
-   - 阶段 A：全部节点延迟 + 65KB 快速下载（4 路并行）；
-   - 阶段 B：Top 候选持续下载测速（1–3 路，默认 3）；
-   - 阶段 C：当前节点和 Top 3 候选稳定性复测（最多 2 路）；
-4. `ScoringEngine` 计算综合分和 `AA/AB/AC/BB/BC` 等级；
-5. `NodePoolCurator` 裁剪为当前可用的 Top 8 优选池（失败保留旧池，不覆盖）；
-6. 自动模式下按优选池第 1 名选择当前节点：
-   - Android：已存在节点通过 gRPC `OverrideBalancerTarget` 热切换；新节点通过保留 TUN fd 的 `reloadCoreWithPool` 生效；
-   - Windows：通过 `XrayProcess` 重启本地核心切换节点；
-7. 定时健康检查失败且非刷新期间，按优选池顺序尝试下一个可用节点，成功后降级失败节点并同步当前池。
+- 无可用缓存或未连接时走 Bootstrap：拉取订阅 → 延迟筛选 → 最多 4 个候选、并发 2（已连接/计量/单节点时降为 1）的 ROUTINE 测速波次；首个完整样本 ≥1.0 Mbps 即停止剩余并发并选中（未连接时）；≥1.0 Mbps 但 <2.0 Mbps 的样本标记 `provisional`，不参与普通最佳 eligible 竞争。
+- 首个可用节点写入 pool/scores/lastGood 并触发平台连接/切换，随后进入 WARMUP（4 槽加速复测）；未连接时点击“连接”会进入等待并在找到节点后自动连接。
+- 详情见 `docs/TV_STARTUP_AND_STABILITY.md`。
 
-## 4. 规则系统
+### 2.4 健康检查与有序池回退
 
-- edgetunnel 模式：直接使用订阅返回的 Clash 规则转换；
-- 通用模式：`gfwlist` 代理 + `geosite:cn` / `geoip:cn` / 私网直连 + `MATCH` 代理；
-- 连续同目标的域名规则自动批处理，降低 Xray rule 数量；
-- gfwlist / geosite / geoip 由 `core.rules.RuleAssetUpdater` 下载、校验后原子替换（gfwlist 解析校验、dat 大小与文件头校验）；
-- 下载失败保留原有文件或回落到 APK 内置最小 gfwlist；
-- `PROCESS-NAME` 在 Android TUN 场景下不保证按进程名匹配，转换时记录 warning 并跳过。
+- 连接状态下周期检查本地代理健康（Android 3s，Windows 5s），连续 2 次失败才触发回退，单次失败仅 `retry_pending`；刷新/测速进行中不执行健康回退，避免测速负载误判。
+- 回退按当前 profile 持久化优选池顺序切换下一个可用节点，成功后降级/移出失败节点并调用 `SchedulerCoordinator.recordHealthFailover` 隔离旧 active、重排池；若回退到较弱节点，`enqueueBestChallenger` 会把明显更优的已确认候选插回队列优先复测确认。
+- 健康回退不要求 CONFIRM；候选自动替换必须走 CONFIRM 与迟滞策略。
 
-## 5. 已知限制
+### 2.5 网络画像、预算与环境门控
 
-- TV 仅 32 位 ARM / 内存有限，后台测速与规则匹配需继续实机验证；
-- 播放期间进一步测速节流、分应用代理、备份恢复、局域网配置页等仍在后续计划中；
-- Windows 桌面端不使用 Android 的 gRPC 核心热切换，切换节点会短暂重启本地 Xray 进程。
+- Android 使用 transport + 接口 + IPv4/IPv6 子网 + 默认网关（过滤 VPN/tun/ppp/wg，不使用 DNS）；Windows 使用接口 + MAC + 子网 + 默认网关（`route print -4` / `ip route`，支持 `VAPK_NETWORK_PROFILE` 覆盖）。
+- `ProfileResolution` 区分 `Resolved / NoNetwork / Failed`，无网络或解析失败不会折叠成默认 profile 写状态；网络变化/已验证状态丢失会取消在途槽位并暂停调度。
+- 订阅级日测速预算只对 `quotaLimited=true` 的订阅强制生效；预算按请求逐次记账（实际字节 + 每请求 4096B 开销，含重定向/重试/204），跨日使用单调时钟 + 墙钟 + 本地日键防时钟跳变。
+- 计量网络默认 `METERED_MODE=REDUCE`（槽间隔 15 分钟），漫游默认 `ROAMING_MODE=PAUSE_PROBES`（暂停常规探测）；Bootstrap 在计量/漫游下默认允许（受预算约束），DEEP 默认拒绝。
+- 配置指纹（延迟/测速 URL、样本大小等）变化递增 `configVersion/profileGeneration`，清空旧速度样本并重测；订阅 URL 变更通过 `subscriptionEpoch` 丢弃旧拉取结果；删除订阅写 tombstone，阻止迟到写回重建数据。
+
+## 3. 存储与数据布局
+
+### Android（`AppRepository`）
+
+```text
+filesDir/profiles/<subId>/pool_<profileId>.json
+filesDir/profiles/<subId>/scheduler_<profileId>.json     # SchedulerSnapshot（原子写）
+filesDir/profiles/<subId>/catalog.json                   # NodeCatalogSnapshot
+filesDir/profiles/<subId>/...                            # tombstones/、epoch 由 FileSchedulerStateStore 管理
+filesDir/diagnostics/...                                 # 诊断 JSONL（开启后）
+SharedPreferences:
+  scores_<subId>_<profileId>, last_update_<subId>_<profileId>,
+  manual_node_<subId>, auto_node_<subId>, last_good_<subId>,
+  test_date/test_bytes_<subId>, subscriptions/preferences 等
+legacy（只读 seed 兼容）: pool_<subId>.json + 旧 prefs 键
+```
+
+### Windows（`DesktopStore`）
+
+```text
+%APPDATA%\Vapk（可用 vapk.dataDir / VAPK_DESKTOP_DATA 覆盖）
+settings.properties / subscriptions.properties / state.properties
+profiles\<subId>\pool_<profileId>.bin
+profiles\<subId>\scores_<profileId>.bin
+profiles\<subId>\catalog.bin
+profiles\<subId>\scheduler_<profileId>.json
+diagnostics\...（开启后）
+probe-results.log / probe-xray.log / xray-run.log（排障日志）
+```
+
+## 4. 规则系统与 Xray 配置
+
+- 订阅规则模式：
+  - `GFWLIST_GEOSITE`：gfwlist 代理 + geosite:cn / geoip:cn / 私网直连 + MATCH 代理；
+  - `EDGETUNNEL_BUILTIN` + `preserveProviderRules=true`：转换订阅自带 Clash 规则；
+  - `CUSTOM` + `preserveProviderRules=false`：全部走代理（保留必要本地直连）。
+- 规则编译支持连续域名批处理、`DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/GEOIP/GEOSITE/MATCH`，`PROCESS-NAME` 在 TUN 下降级并告警。
+- gfwlist / geosite / geoip 由 `RuleAssetUpdater` 通过当前本地 SOCKS 代理下载（未连接时 Android 明确提示先连接），临时文件 + 大小/文件头校验后原子替换；失败保留旧文件或内置回退。
+- 订阅拉取完全直连、IPv4-only、不读取系统代理；节点归属地查询直连按 IP 查 API；出口地区检测通过临时 Xray/每节点本地 SOCKS 端口查询真实出口。
+- Android 配置：原生 TUN + 本地 SOCKS(10808) + 各节点 outbound + direct/block/dns-out + `active` balancer + gRPC API(10815)；默认启用 FakeDNS（198.18.0.0/15）+ 国内 DNS 223.5.5.5，block UDP/443 强制 QUIC 回落 TCP。
+- Windows 配置：本地 SOCKS(12808)/HTTP(12809) inbound，无 TUN/FakeDNS/API；`domainStrategy=AsIs`，代理域名为出口远程解析，本地 DNS 仅使用共享 223.5.5.5 并显式直连。
+- 热切换：Android 已加载节点通过 gRPC `OverrideBalancerTarget`，新节点/池变化通过保留 TUN fd 的受控核心重载；Windows 重写配置并重启本地 Xray 进程；两端切换后都做 3s 健康校验，失败回滚。
+
+## 5. 诊断
+
+- 默认关闭，关闭时不创建目录、不写事件；打开后写本地 JSONL：`scheduler-events/`、`probe-samples/`、`decisions/`、`network-events/`、`health/`、`events/`，按 4MiB 分片、总量上限 20MiB、保留 7 天，单 writer + 有界队列（1024）。
+- 隐私：不写订阅 URL/token/UUID/密码/私钥/header/SSID 等；文本 URL/token/Bearer/UUID/长 hex 脱敏；节点/订阅使用本机安装盐 HMAC 短 ID；单事件最大 8KB。
+- “深度诊断”需同时开启诊断与深度开关，用户手动启动 15 分钟窗口：每 2 分钟仅采样当前节点 256KB（10s 不重试），计入预算，不参与评分/淘汰；计量/漫游/预算不足/断网/切换/关闭开关会拒绝或自动停止。
+- 导出 ZIP 默认脱敏（nodeName/endpoint 等），包含 manifest 与 `meta.json` 白名单；支持一键清除全部诊断数据。
+
+## 6. 已知限制
+
+- 旧 `RefreshEngine`、`StabilityPlanner`、`NodeSelector.decideWithStability` 等代码仍在 `core` 中用于兼容/测试，运行时已不调用；后续可移除。
+- 播放期间测速节流、分应用代理 UI、备份恢复、局域网配置页等仍未实现；Android Doze/系统杀进程依赖平台限制，不做补跑。
+- Android 探针通过临时 Libv2ray 核心启动，必须保证自身应用流量绕过 VPN/TUN 以避免自测；当前通过原生探针与互斥锁实现，仍受设备性能与 ROM 行为影响。
+- Windows 无 TUN/FakeDNS，DNS 行为通过 AsIs + 共享 DNS 与 Android 对齐，不等价于系统级全局 DNS 接管。
+- 手动锁定语义与自动选择已拆分（`manualNodeKey` / `autoSelectedNodeKey`），旧缓存数据的迁移仅覆盖升级路径，不保证降级兼容新格式。

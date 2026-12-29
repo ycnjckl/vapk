@@ -1,13 +1,16 @@
 # NOTICE
 
-Vapk 使用或参考了以下开源项目：
+Vapk 源码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`，source-available）。
+
+本项目使用或参考了以下开源项目，各组件遵循其自身许可证：
 
 - Xray-core (XTLS/Xray-core) — MPL-2.0
-- AndroidLibXrayLite (2dust/AndroidLibXrayLite) — 见上游仓库许可证；本项目以预编译 `libv2ray.aar` 形式集成，发布时需附带其许可证文本
-- v2rayNG (2dust/v2rayNG) — 仅参考 VpnService/CoreController 生命周期与 Xray 配置结构，未直接复制源码
+- AndroidLibXrayLite (2dust/AndroidLibXrayLite) — LGPL-3.0；本项目以预编译 `libv2ray.aar` 形式集成，发布时需附带其许可证文本
+- v2rayNG (2dust/v2rayNG) — GPL-3.0；仅参考 VpnService/CoreController 生命周期与 Xray 配置结构，未直接复制源码
 - SnakeYAML — Apache-2.0
 - gRPC Java / OkHttp — Apache-2.0
+- Eclipse Temurin — GPLv2 with Classpath Exception（Windows 安装包内置 JRE 17）
 - gfwlist/gfwlist — 规则数据，按其仓库说明使用
-- v2fly/domain-list-community — geosite 规则数据
+- v2fly/domain-list-community、v2fly/geoip — 规则数据
 
 详细说明见 `docs/THIRD_PARTY.md`。

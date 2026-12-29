@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -31,15 +31,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.1'
-
-      - name: Check release publishing secret
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          if [ -z "${{ secrets.VAPK_RELEASES_TOKEN }}" ]; then
-            echo "Missing VAPK_RELEASES_TOKEN" >&2
-            exit 1
-          fi
 
       - name: Core tests and desktop jar
         shell: bash
@@ -93,22 +84,23 @@ jobs:
           name: vapk-windows-installer
           path: dist/Vapk-Setup-*-win64.exe
 
-      - name: Publish to vapk-releases
+      - name: Publish Windows installer
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.VAPK_RELEASES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           ASSET=$(ls dist/Vapk-Setup-*-win64.exe | head -n 1)
           for i in 1 2 3 4 5 6; do
-            if gh release view "$TAG" --repo ycnjckl/vapk-releases >/dev/null 2>&1; then
-              gh release upload "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --clobber
+            if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
               exit 0
             fi
             if [ "$i" = "4" ]; then
-              gh release create "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --title "Vapk ${TAG}" --notes "Vapk Android TV / 手机 APK 与 Windows 桌面版安装包。" || true
+              gh release create "$TAG" "$ASSET" --repo "$REPO" --title "Vapk ${TAG}" --notes "Vapk Android TV / 手机 APK 与 Windows 桌面版安装包。" || true
             fi
             sleep 5
           done
-          gh release upload "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --clobber
+          gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber

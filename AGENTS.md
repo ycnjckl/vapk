@@ -6,7 +6,7 @@
 
 1. `docs/DEVELOPMENT.md`：开发环境、构建、测试与代码组织约定
 2. `docs/ARCHITECTURE.md`：模块边界与数据流
-3. `docs/WINDOWS_CORE_ALIGNMENT_PLAN.md`：Windows/Android 共用 `core` 的收敛原则
+3. `docs/NODE_SCHEDULING_DESIGN.md` / `docs/NETWORK_PROFILE_DESIGN.md`：增量调度器与多网络画像设计
 4. 与当前任务相关的 `docs/REQUIREMENTS.md` / `docs/TV_STARTUP_AND_STABILITY.md`
 
 ## CodeGraph MCP（代码检索优先）
@@ -35,42 +35,35 @@
 
 ## 架构铁律：core-first，不做双线开发
 
-- `core/` 承载与平台无关的业务逻辑：解析、评分、稳定性、订阅刷新引擎、节点池裁剪、规则编译/更新、Xray 配置、归属地/出口检测服务。
+- `core/` 承载与平台无关的业务逻辑：解析、评分、订阅刷新、增量调度器（`SchedulerCoordinator`）、节点池裁剪/目录、多网络画像、规则编译/更新、Xray 配置、共享探针、诊断与归属地/出口检测服务。
 - `app/`（Android）与 `desktop/`（Windows）只做平台适配：
   - 存储适配（`AppRepository` / `DesktopStore`）
   - 运行时控制（`VapkVpnService` / `XrayProcess`）
-  - 探针传输适配（`NodeProbe` / `DesktopProbeSession`）
+  - 探针传输适配（`AndroidProbeSession` / `DesktopProbeSession`，探测逻辑复用 core `SharedProbeSession`）
   - UI（Android View / Swing）
 - 新功能如果两端都需要，先抽到 `core`；不要在 `desktop/` 再复制一份 `BackgroundUpdateManager` 式流水线。
 - 共享默认值、迁移规则、探针常量只能放在 `core/config/AppDefaults.kt`、`PreferenceMigrations.kt` 或对应 core 模块中。
 
 ## 本地开发环境
 
-本机常用 Docker 构建环境（若本机已有 JDK 17 + Android SDK + Gradle 8.14.1，可直接用 `./gradlew`）：
-
-- 镜像：`eclipse-temurin:17-jdk`
-- Android SDK：`/home/user/android-build/sdk`
-- Gradle：`/home/user/android-build/gradle/gradle-8.14.1/bin/gradle`
-- Gradle 缓存：`/home/user/.gradle-vapk`
-- Xray Linux 校验二进制：`/home/user/android-build/xray-linux/xray`
-
-通用构建命令见 `docs/DEVELOPMENT.md`。
+需要 JDK 17、Android SDK 35（仅 Android 构建）与 Gradle 8.14.1（仓库自带 `./gradlew`）。首次准备与通用构建命令见 `docs/DEVELOPMENT.md`。
 
 ## 提交前必须验证
 
 ```bash
 ./gradlew :core:test
-./gradlew :desktop:compileKotlin :desktop:fatJar
+./gradlew :desktop:test :desktop:compileKotlin :desktop:fatJar
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
 - 提交信息遵循 Conventional Commits：`feat:` / `fix:` / `docs:` / `test:` / `chore:` / `refactor:`。
 - 不要提交构建产物、`dist/`、`app/libs/*.aar`、`desktop/runtime/`、`.gradle/`、`.codegraph/`、`.workbuddy/`、密钥与签名文件。
-- 不要在公开仓库发布源码包、源码压缩包或任何应用源码；公开 Release 只上传 APK / Windows 安装包。
+- Release 只上传 APK / Windows 安装包，不要上传源码压缩包；不要把构建产物、密钥或本地 Agent 状态提交到仓库。
 - 不要复用对话中泄露的 token；凭证只通过环境变量或 GitHub Secrets 注入。
+- 安全问题按 `SECURITY.md` 私密报告，不要在公开 Issue 附带真实订阅/节点凭据。
 
 ## 文档与记录
 
 - 功能/架构变化同步更新 `docs/ARCHITECTURE.md`、`docs/WINDOWS.md` 或相关专题文档。
-- 较大改动在 `docs/PROGRESS.md` 或 `.workbuddy/memory/YYYY-MM-DD.md` 留下简短摘要。
-- 计划类工作先写清计划文档，再按阶段实现并更新勾选状态。
+- 较大改动在 `.workbuddy/memory/YYYY-MM-DD.md`（本地、不入库）留下简短摘要，必要时更新对应设计文档。
+- 计划类工作先写清计划文档，再按阶段实现并更新勾选状态；内部过程文档不要提交到公开仓库。

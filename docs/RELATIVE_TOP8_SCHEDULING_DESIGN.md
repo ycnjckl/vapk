@@ -1,13 +1,13 @@
 # 相对 Top 8 调度实现说明
 
-日期：2026-12-28  
-基线：`4e104c2`（v1.0.44）之后，按 `docs/SCHEDULER_RELATIVE_TOP8_REVIEW_AND_SPEC_2026-12-27.md` 分三阶段实现。
+日期：2026-12-29  
+状态：已实现的可选调度模式（默认关闭），对齐 1.0.46 代码；开关与参数以 `core/config/AppDefaults.kt` 为准。
 
 ## 1. 开关与回滚
 
 | 开关 | 默认 | 说明 |
 |---|---|---|
-| `AppDefaults.RELATIVE_TOP8_ENABLED` / `SchedulerPolicy.relativeTop8Enabled` | `false` | `false` 时保留 v1.0.44 旧 baseline/绝对评分准入/池构建/切换逻辑；平台偏好 `relativeTop8Enabled` 动态传入 `SchedulerPolicy`。验证后由用户确认是否默认开启。 |
+| `AppDefaults.RELATIVE_TOP8_ENABLED` / `SchedulerPolicy.relativeTop8Enabled` | `false` | `false` 时使用 v1.0.44 基线/绝对评分准入/池构建/切换逻辑；平台偏好 `relativeTop8Enabled` 动态传入 `SchedulerPolicy`，可在设置/偏好中开启。 |
 | `AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED` / `SchedulerPolicy.activeAutoCalibrationEnabled` | `false` | 阶段 3 灰度开关：仅开启后相对模式才触发/接受 active 校准；旧 `allowActiveCalibration` 路径仅在 `relativeTop8Enabled=false` 时保留。 |
 
 - 旧快照字段（`provisional/lastEligible/routineEligible/confirmEligible/lastDecisionSpeedMbps/routineMedianSpeedMbps` 等）继续双写；`SchedulerSnapshotCodec.SCHEMA_VERSION=2` 读取 v1/v2。

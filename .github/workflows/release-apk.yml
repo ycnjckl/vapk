@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -44,8 +44,7 @@ jobs:
           if [ -z "${{ secrets.VAPK_RELEASE_KEYSTORE_BASE64 }}" ] || \
              [ -z "${{ secrets.VAPK_RELEASE_STORE_PASSWORD }}" ] || \
              [ -z "${{ secrets.VAPK_RELEASE_KEY_ALIAS }}" ] || \
-             [ -z "${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}" ] || \
-             [ -z "${{ secrets.VAPK_RELEASES_TOKEN }}" ]; then
+             [ -z "${{ secrets.VAPK_RELEASE_KEY_PASSWORD }}" ]; then
             echo "Missing Android release signing secrets" >&2
             exit 1
           fi
@@ -81,15 +80,16 @@ jobs:
             exit 1
           fi
 
-      - name: Publish to vapk-releases
+      - name: Publish release APK
         env:
-          GH_TOKEN: ${{ secrets.VAPK_RELEASES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           ASSET="vapk-${TAG}-arm64-armv7-release.apk"
           cp app/build/outputs/apk/release/app-release.apk "$ASSET"
-          if gh release view "$TAG" --repo ycnjckl/vapk-releases >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --clobber
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
           else
-            gh release create "$TAG" "$ASSET" --repo ycnjckl/vapk-releases --title "Vapk ${TAG}" --notes "Vapk Android TV / 卓易通 release APK (arm64-v8a + armeabi-v7a)."
+            gh release create "$TAG" "$ASSET" --repo "$REPO" --title "Vapk ${TAG}" --notes "Vapk Android TV / 卓易通 release APK (arm64-v8a + armeabi-v7a)."
           fi

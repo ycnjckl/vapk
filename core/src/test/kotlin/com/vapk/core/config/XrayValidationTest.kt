@@ -193,4 +193,37 @@ class XrayValidationTest {
         validate(pool.json, "probe-pool")
         assertTrue(pool.portsByNodeKey.values.containsAll(listOf(39000, 39001, 39002)))
     }
+    @Test
+    fun generatedGenericConfigWithCustomDirectDomainsIsAcceptedByXray() {
+        val gfw = GfwListParser.parse("||youtube.com\n")
+        val result = XrayConfigBuilder().build(
+            XrayBuildRequest(
+                nodes = listOf(edgeNode, realityNode, ssNode),
+                activeNodeKey = realityNode.uniqueKey(),
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                gfwRules = gfw,
+                tunEnabled = true,
+                apiEnabled = true,
+                directDomains = "xiang1tech.com\nfull:mail.example.com",
+                directDnsServer = "192.168.1.1",
+            )
+        )
+        validate(result.json, "generic-direct-domains")
+    }
+
+    @Test
+    fun generatedDesktopConfigWithCustomDirectDomainsIsAcceptedByXray() {
+        val gfw = GfwListParser.parse("||youtube.com\n")
+        val result = XrayConfigBuilder().buildDesktop(
+            DesktopXrayBuildRequest(
+                node = edgeNode,
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                gfwRules = gfw,
+                directDomains = "xiang1tech.com",
+                directDnsServer = "192.168.1.1",
+            )
+        )
+        validate(result.json, "desktop-direct-domains")
+    }
+
 }

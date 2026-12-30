@@ -3,6 +3,7 @@ package com.vapk.tv.data
 import android.content.Context
 import com.vapk.core.config.AppDefaults
 import com.vapk.core.config.PreferenceMigrations
+import com.vapk.core.config.SharedDns
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyGroup
@@ -15,6 +16,7 @@ import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileMeta
 import com.vapk.core.profile.ProfileRetention
 import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.rules.DirectDomainRules
 import com.vapk.core.subscription.NodeCatalogSnapshot
 import com.vapk.core.subscription.NodePoolMaintenance
 import com.vapk.tv.net.NetworkProfileResolver
@@ -42,6 +44,10 @@ data class AppPreferences(
     // GitHub Releases redirect and raw.githubusercontent.com both timed out on phone tests;
     // jsDelivr serves the same release-branch dlc.dat quickly.
     val geositeUrl: String = AppDefaults.GEOSITE_URL,
+    /** User direct domain rules: suffix by default, `full:host` exact match; comma/newline separated. */
+    val directDomains: String = "",
+    /** DNS resolver for direct domains; must be a reachable IP literal (default AliDNS). */
+    val directDnsServer: String = SharedDns.DOMESTIC_SERVER,
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
     /** Legacy scheduler-only calibration flag; relative Top 8 is now the default behavior. */
@@ -155,6 +161,10 @@ object AppRepository {
                 speedTestUrl = speedUrl,
                 gfwlistUrl = gfwlistUrl,
                 geositeUrl = geositeUrl,
+                directDomains = DirectDomainRules.sanitize(o.optString("directDomains", defaults.directDomains)),
+                directDnsServer = DirectDomainRules.normalizeDnsServer(
+                    o.optString("directDnsServer", defaults.directDnsServer),
+                ),
                 diagnosticsEnabled = o.optBoolean("diagnosticsEnabled", defaults.diagnosticsEnabled),
                 diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
                 // Direct evolution: relative Top 8 and active auto-calibration are the only
@@ -187,6 +197,8 @@ object AppRepository {
             .put("speedTestUrl", p.speedTestUrl)
             .put("gfwlistUrl", p.gfwlistUrl)
             .put("geositeUrl", p.geositeUrl)
+            .put("directDomains", p.directDomains)
+            .put("directDnsServer", p.directDnsServer)
             .put("diagnosticsEnabled", p.diagnosticsEnabled)
             .put("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled)
             .put("allowActiveCalibration", p.allowActiveCalibration)

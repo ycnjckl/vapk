@@ -3,6 +3,7 @@ package com.vapk.core.config
 import com.vapk.core.model.ProxyNode
 import com.vapk.core.model.RoutingRule
 import com.vapk.core.model.RuleMode
+import com.vapk.core.rules.DirectDomainRules
 import com.vapk.core.rules.GfwRule
 import com.vapk.core.rules.RuleCompiler
 import com.vapk.core.rules.XrayRouteRule
@@ -36,6 +37,10 @@ data class XrayBuildRequest(
     /** Domestic DNS answered directly for geosite:cn domains; other queries return fake IPs. */
     val domesticDns: String = SharedDns.DOMESTIC_SERVER,
     val domesticDnsTag: String = SharedDns.DOMESTIC_TAG,
+    /** User-supplied direct domain rules (see DirectDomainRules); bypasses FakeDNS and proxy rules. */
+    val directDomains: String = "",
+    /** DNS resolver for custom direct domains; must be reachable directly (default AliDNS). */
+    val directDnsServer: String = SharedDns.DOMESTIC_SERVER,
 )
 
 data class XrayBuildResult(
@@ -66,12 +71,15 @@ data class DesktopXrayBuildRequest(
      */
     val domesticDns: String = SharedDns.DOMESTIC_SERVER,
     val domesticDnsTag: String = SharedDns.DOMESTIC_TAG,
+    val directDomains: String = "",
+    val directDnsServer: String = SharedDns.DOMESTIC_SERVER,
 )
 
 /** DNS choices shared by Android and Windows configs so the two platforms cannot drift. */
 object SharedDns {
     const val DOMESTIC_SERVER = "223.5.5.5"
     const val DOMESTIC_TAG = "vapk-dns-cn"
+    const val DIRECT_TAG = "vapk-direct-dns"
     const val QUERY_STRATEGY = "UseIPv4"
 }
 
@@ -109,11 +117,14 @@ class XrayConfigBuilder {
             ?: tagsByKey.values.firstOrNull()
             ?: error("No node tags generated")
 
+        val directDnsDomains = DirectDomainRules.xrayEntries(request.directDomains)
+        val directDnsServer = DirectDomainRules.normalizeDnsServer(request.directDnsServer)
         val compiled = RuleCompiler.compileForMode(
             mode = request.ruleMode,
             providerRules = request.providerRules,
             gfwRules = request.gfwRules,
             preserveProviderRules = request.preserveProviderRules,
+            directDomains = request.directDomains,
         )
         warnings.addAll(compiled.warnings)
 
@@ -215,6 +226,13 @@ class XrayConfigBuilder {
                             str("outboundTag", RuleCompiler.TAG_DIRECT)
                         }
                     }
+                    if (directDnsDomains.isNotEmpty()) {
+                        add {
+                            str("type", "field")
+                            strArray("inboundTag", listOf(SharedDns.DIRECT_TAG))
+                            str("outboundTag", RuleCompiler.TAG_DIRECT)
+                        }
+                    }
                     if (request.blockQuic) {
                         add {
                             str("type", "field")
@@ -253,20 +271,43 @@ class XrayConfigBuilder {
                 }
                 obj("dns") {
                     str("queryStrategy", SharedDns.QUERY_STRATEGY)
-                    objArray("servers", listOf(
-                        { str("address", "fakedns") },
-                        {
+                    objArray("servers", buildList<JsonObj.() -> Unit> {
+                        add { str("address", "fakedns") }
+                        if (directDnsDomains.isNotEmpty()) {
+                            add {
+                                str("address", directDnsServer)
+                                num("port", 53)
+                                strArray("domains", directDnsDomains)
+                                str("tag", SharedDns.DIRECT_TAG)
+                            }
+                        }
+                        add {
                             str("address", request.domesticDns)
                             num("port", 53)
                             strArray("domains", listOf("geosite:cn"))
                             strArray("expectIPs", listOf("geoip:cn"))
                             str("tag", request.domesticDnsTag)
-                        },
-                    ))
+                        }
+                    })
                 }
             } else {
                 obj("dns") {
-                    strArray("servers", request.dnsServers)
+                    if (directDnsDomains.isEmpty()) {
+                        strArray("servers", request.dnsServers)
+                    } else {
+                        str("queryStrategy", SharedDns.QUERY_STRATEGY)
+                        val directServer = buildObj {
+                            str("address", directDnsServer)
+                            num("port", 53)
+                            strArray("domains", directDnsDomains)
+                            str("tag", SharedDns.DIRECT_TAG)
+                        }
+                        val servers = buildList {
+                            add(directServer)
+                            addAll(request.dnsServers.map { jsonQuote(it) })
+                        }.joinToString(",", "[", "]")
+                        raw("servers", servers)
+                    }
                 }
             }
         }
@@ -281,11 +322,14 @@ class XrayConfigBuilder {
      */
     fun buildDesktop(request: DesktopXrayBuildRequest): XrayBuildResult {
         val warnings = ArrayList<String>()
+        val directDnsDomains = DirectDomainRules.xrayEntries(request.directDomains)
+        val directDnsServer = DirectDomainRules.normalizeDnsServer(request.directDnsServer)
         val compiled = RuleCompiler.compileForMode(
             mode = request.ruleMode,
             providerRules = request.providerRules,
             gfwRules = request.gfwRules,
             preserveProviderRules = request.preserveProviderRules,
+            directDomains = request.directDomains,
         )
         warnings.addAll(compiled.warnings)
         val proxyTag = "proxy"
@@ -345,15 +389,23 @@ class XrayConfigBuilder {
             ))
             obj("dns") {
                 str("queryStrategy", SharedDns.QUERY_STRATEGY)
-                objArray("servers", listOf(
-                    {
+                objArray("servers", buildList<JsonObj.() -> Unit> {
+                    if (directDnsDomains.isNotEmpty()) {
+                        add {
+                            str("address", directDnsServer)
+                            num("port", 53)
+                            strArray("domains", directDnsDomains)
+                            str("tag", SharedDns.DIRECT_TAG)
+                        }
+                    }
+                    add {
                         // Same domestic resolver as Android. Foreign domains are not resolved
                         // here: with AsIs routing they are forwarded as domain names to the
                         // active proxy and resolved at the exit node, matching Android FakeDNS.
                         str("address", request.domesticDns)
                         str("tag", request.domesticDnsTag)
-                    },
-                ))
+                    }
+                })
             }
             obj("routing") {
                 // Match Android: domain rules and sniffed domains are routed without local DNS;
@@ -365,6 +417,13 @@ class XrayConfigBuilder {
                         str("type", "field")
                         strArray("inboundTag", listOf(request.domesticDnsTag))
                         str("outboundTag", RuleCompiler.TAG_DIRECT)
+                    }
+                    if (directDnsDomains.isNotEmpty()) {
+                        add {
+                            str("type", "field")
+                            strArray("inboundTag", listOf(SharedDns.DIRECT_TAG))
+                            str("outboundTag", RuleCompiler.TAG_DIRECT)
+                        }
                     }
                     if (request.blockQuic) {
                         add {

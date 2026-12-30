@@ -751,4 +751,44 @@ class NodeDisplayClassifierTest {
         assertNull(backupItem.activeRefSource)
         assertFalse(backupItem.detail.contains("当前基准"))
     }
+
+    @Test
+    fun detailExtraStripsPrimaryMetricSegmentsSharedByBothClients() {
+        val node = node("detail-node", "172.64.5.1")
+        val snapshot = poolSnapshot().apply {
+            candidates[node.uniqueKey()] = NodeCandidateState(
+                node = node,
+                nodeKey = node.uniqueKey(),
+                lastLabel = "BC",
+                lastDecisionSpeedMbps = 4.2,
+                lastDecisionScore = 42.0,
+                lastDecisionAtMs = 4_000L,
+                lastDecisionKind = SampleKind.ROUTINE,
+                lastTestedAtMs = 4_000L,
+                rankingSpeedMbps = 4.2,
+                rankingSampleCount = 1,
+                qualityUsable = true,
+                validSamples = mutableListOf(
+                    sample(node, SampleKind.ROUTINE, 4.2, 500L, 256_000L, 4_000L),
+                ),
+            )
+            activeNodeKey = node.uniqueKey()
+        }
+        val item = NodeDisplayClassifier.classify(
+            snapshot,
+            CandidatePool(nodes = listOf(node)),
+            emptyList(),
+            activeKey = node.uniqueKey(),
+            manualKey = null,
+            autoSelect = true,
+            nowMs = 10_000L,
+        ).items(NodeDisplayGroup.POOL).single()
+
+        val extra = NodeDisplayText.detailExtra(item)
+        assertFalse(extra.contains("优选池排名"))
+        assertFalse(extra.contains("排名速度"))
+        assertFalse(extra.contains("当前基准"))
+        assertFalse(extra.contains("绝对评分参考"))
+        assertTrue(extra.contains("质量可用"))
+    }
 }

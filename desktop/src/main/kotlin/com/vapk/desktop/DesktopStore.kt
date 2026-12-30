@@ -2,6 +2,7 @@ package com.vapk.desktop
 
 import com.vapk.core.config.AppDefaults
 import com.vapk.core.config.PreferenceMigrations
+import com.vapk.core.config.SharedDns
 import com.vapk.core.model.CandidatePool
 import com.vapk.core.model.NodeScoreRecord
 import com.vapk.core.model.ProxyGroup
@@ -14,6 +15,7 @@ import com.vapk.core.profile.NetworkProfile
 import com.vapk.core.profile.ProfileMeta
 import com.vapk.core.profile.ProfileRetention
 import com.vapk.core.refresh.SeedSnapshot
+import com.vapk.core.rules.DirectDomainRules
 import com.vapk.core.subscription.NodeCatalogSnapshot
 import com.vapk.core.scheduler.DiagnosticsPrivacy
 import com.vapk.core.subscription.NodePoolMaintenance
@@ -45,6 +47,8 @@ data class DesktopPrefs(
     val gfwlistUrl: String = AppDefaults.GFWLIST_URL,
     val geositeUrl: String = AppDefaults.GEOSITE_URL,
     val geoipUrl: String = AppDefaults.GEOIP_URL,
+    val directDomains: String = "",
+    val directDnsServer: String = SharedDns.DOMESTIC_SERVER,
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
     val allowActiveCalibration: Boolean = AppDefaults.ALLOW_ACTIVE_CALIBRATION,
@@ -52,9 +56,21 @@ data class DesktopPrefs(
     val activeAutoCalibrationEnabled: Boolean = AppDefaults.ACTIVE_AUTO_CALIBRATION_ENABLED,
 )
 
+data class WindowBounds(
+    val x: Int?,
+    val y: Int?,
+    val width: Int,
+    val height: Int,
+    val maximized: Boolean,
+)
+
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "2.0.3"
+    const val APP_VERSION = "2.0.4"
+
+    private const val MIN_WINDOW_WIDTH = 640
+    private const val MIN_WINDOW_HEIGHT = 480
+    private const val MAX_WINDOW_DIMENSION = 100_000
 
     private lateinit var dataDir: File
     private lateinit var prefsFile: File
@@ -80,6 +96,34 @@ object DesktopStore {
     }
 
     fun dataDir(): File = dataDir
+
+    /** Last persisted main-window placement; null when missing or invalid. */
+    @Synchronized
+    fun loadWindowBounds(): WindowBounds? {
+        val st = loadProps(stateFile)
+        val width = st.getProperty("windowWidth")?.toIntOrNull() ?: return null
+        val height = st.getProperty("windowHeight")?.toIntOrNull() ?: return null
+        if (width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT) return null
+        if (width > MAX_WINDOW_DIMENSION || height > MAX_WINDOW_DIMENSION) return null
+        val x = st.getProperty("windowX")?.toIntOrNull()
+        val y = st.getProperty("windowY")?.toIntOrNull()
+        val maximized = st.getProperty("windowMaximized")?.toBooleanStrictOrNull() ?: false
+        return WindowBounds(x = x, y = y, width = width, height = height, maximized = maximized)
+    }
+
+    /** Persist main-window placement into state.properties without touching other keys. */
+    @Synchronized
+    fun saveWindowBounds(x: Int?, y: Int?, width: Int, height: Int, maximized: Boolean) {
+        val safeWidth = width.coerceIn(MIN_WINDOW_WIDTH, MAX_WINDOW_DIMENSION)
+        val safeHeight = height.coerceIn(MIN_WINDOW_HEIGHT, MAX_WINDOW_DIMENSION)
+        val st = loadProps(stateFile)
+        if (x != null) st.setProperty("windowX", x.toString()) else st.remove("windowX")
+        if (y != null) st.setProperty("windowY", y.toString()) else st.remove("windowY")
+        st.setProperty("windowWidth", safeWidth.toString())
+        st.setProperty("windowHeight", safeHeight.toString())
+        st.setProperty("windowMaximized", maximized.toString())
+        saveProps(stateFile, st)
+    }
 
     /** Local-only salt for pseudonymous diagnostics HMAC ids; never exported or written to logs. */
     @Synchronized
@@ -211,6 +255,8 @@ object DesktopStore {
             gfwlistUrl = PreferenceMigrations.normalizeGfwlistUrl(p.getProperty("gfwlistUrl")),
             geositeUrl = PreferenceMigrations.normalizeGeositeUrl(p.getProperty("geositeUrl")),
             geoipUrl = p.getProperty("geoipUrl")?.takeIf { it.isNotBlank() } ?: d.geoipUrl,
+            directDomains = DirectDomainRules.sanitize(p.getProperty("directDomains").orEmpty()),
+            directDnsServer = DirectDomainRules.normalizeDnsServer(p.getProperty("directDnsServer")),
             diagnosticsEnabled = p.getProperty("diagnosticsEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsEnabled,
             diagnosticsDeepEnabled = p.getProperty("diagnosticsDeepEnabled")?.toBooleanStrictOrNull() ?: d.diagnosticsDeepEnabled,
             // Direct evolution: relative Top 8 and active auto-calibration are always on, even
@@ -238,6 +284,8 @@ object DesktopStore {
         o.setProperty("gfwlistUrl", p.gfwlistUrl)
         o.setProperty("geositeUrl", p.geositeUrl)
         o.setProperty("geoipUrl", p.geoipUrl)
+        o.setProperty("directDomains", p.directDomains)
+        o.setProperty("directDnsServer", p.directDnsServer)
         o.setProperty("diagnosticsEnabled", p.diagnosticsEnabled.toString())
         o.setProperty("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled.toString())
         o.setProperty("allowActiveCalibration", p.allowActiveCalibration.toString())

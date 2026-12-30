@@ -197,17 +197,9 @@ class NodeListActivity : Activity() {
                     if (item.stable) append(" [稳定]")
                     if (item.manualLocked) append(" [手动]")
                 }
-                // Metric lines below are rendered explicitly from the dedicated fields; drop the
-                // duplicated legacy detail segments so the card does not repeat or mix sources.
-                val detailExtra = item.detail.split(" · ").filter { seg ->
-                    val s = seg.trim()
-                    s.isNotEmpty() &&
-                        !s.startsWith("排名速度") &&
-                        !s.startsWith("历史速度") &&
-                        !s.startsWith("当前基准") &&
-                        !s.startsWith("绝对评分参考") &&
-                        !s.startsWith("优选池排名")
-                }.joinToString(" · ")
+                // Metric lines below are rendered explicitly from the dedicated fields; shared
+                // helper drops duplicated legacy detail segments so cards never repeat metrics.
+                val detailExtra = com.vapk.core.scheduler.NodeDisplayText.detailExtra(item)
                 val statusLine = buildString {
                     append("状态：${item.status}")
                     if (detailExtra.isNotBlank()) append("（$detailExtra）")

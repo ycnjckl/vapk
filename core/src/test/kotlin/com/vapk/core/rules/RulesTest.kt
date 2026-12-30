@@ -96,4 +96,39 @@ class RulesTest {
         assertTrue(result.rules.any { it.domains.contains("domain:youtube.com") })
         assertFalse(result.rules.any { it.domains.contains("domain:example.org") })
     }
+    @Test
+    fun customDirectDomainsBeatGfwProxyInGenericMode() {
+        val gfw = GfwListParser.parse("||xiang1tech.com\n||youtube.com")
+        val result = RuleCompiler.compileGenericRules(gfw, "xiang1tech.com\nfull:mail.private.example")
+        assertEquals("proxy", result.finalTarget)
+        // private direct, custom direct, gfw proxy, geosite, geoip
+        assertEquals(5, result.rules.size)
+        assertEquals("direct", result.rules[0].outboundTag)
+        assertEquals(listOf("geoip:private"), result.rules[0].ips)
+        assertEquals("direct", result.rules[1].outboundTag)
+        assertEquals(listOf("domain:xiang1tech.com", "full:mail.private.example"), result.rules[1].domains)
+        assertEquals("proxy", result.rules[2].outboundTag)
+        assertEquals(listOf("domain:xiang1tech.com", "domain:youtube.com"), result.rules[2].domains)
+    }
+
+    @Test
+    fun customDirectDomainsArePrependedInProviderModes() {
+        val provider = listOf(
+            RoutingRule.parse("DOMAIN-SUFFIX,xiang1tech.com,PROXY")!!,
+            RoutingRule.parse("MATCH,PROXY")!!,
+        )
+        for (mode in listOf(RuleMode.EDGETUNNEL_BUILTIN, RuleMode.CUSTOM)) {
+            val result = RuleCompiler.compileForMode(
+                mode = mode,
+                providerRules = provider,
+                gfwRules = emptyList(),
+                preserveProviderRules = true,
+                directDomains = "xiang1tech.com",
+            )
+            assertEquals("direct", result.rules.first().outboundTag)
+            assertEquals(listOf("domain:xiang1tech.com"), result.rules.first().domains)
+            assertEquals("proxy", result.rules[1].outboundTag)
+        }
+    }
+
 }

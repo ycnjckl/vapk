@@ -3,49 +3,57 @@ package com.vapk.desktop
 import com.vapk.core.config.AboutInfo
 import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.RuleMode
+import com.vapk.core.model.SubscriptionConfig
 import com.vapk.core.net.SocksHttpClient
-import com.vapk.core.scheduler.ActiveRefSource
+import com.vapk.core.rules.DirectDomainRules
 import com.vapk.core.scheduler.NodeDisplayClassifier
 import com.vapk.core.scheduler.NodeDisplayGroup
-import com.vapk.core.scheduler.NodeSource
-import com.vapk.core.scheduler.SampleKind
-import java.text.SimpleDateFormat
-import java.util.Date
+import com.vapk.core.scheduler.NodeDisplayItem
+import com.vapk.core.scheduler.NodeDisplayText
 import java.awt.BorderLayout
 import java.awt.CardLayout
-import java.awt.Color
 import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
-import java.awt.Graphics2D
-import java.awt.GridLayout
-import java.awt.RenderingHints
+import java.awt.Frame
+import java.awt.GraphicsEnvironment
+import java.awt.Insets
+import java.awt.Rectangle
 import java.awt.SystemTray
+import java.awt.Toolkit
 import java.awt.TrayIcon
+import java.awt.datatransfer.StringSelection
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
-import java.awt.image.BufferedImage
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
-import javax.swing.BorderFactory
 import javax.swing.Box
 import javax.swing.BoxLayout
+import javax.swing.ButtonGroup
+import javax.swing.ImageIcon
+import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JComponent
 import javax.swing.JDialog
 import javax.swing.JFrame
 import javax.swing.JLabel
-import javax.swing.JOptionPane
-import java.io.File
+import javax.swing.JMenuItem
 import javax.swing.JPanel
+import javax.swing.JPopupMenu
 import javax.swing.JScrollPane
 import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.JToggleButton
-import javax.swing.ScrollPaneConstants
 import javax.swing.SwingUtilities
+import javax.swing.Timer
 import javax.swing.border.EmptyBorder
-import javax.swing.border.LineBorder
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 
 fun main(args: Array<String>) {
     // Windows networks may expose a broken IPv6 route; prefer IPv4 for JVM HTTP/DNS.
@@ -60,6 +68,8 @@ fun main(args: Array<String>) {
         return
     }
     SwingUtilities.invokeLater {
+        Ui.installTheme()
+        DesktopStore.init()
         val window = MainWindow(startMinimized = args.contains("--minimized"))
         window.start()
     }
@@ -68,28 +78,72 @@ fun main(args: Array<String>) {
 private class MainWindow(private val startMinimized: Boolean) : JFrame(), DesktopListener {
     private val cardLayout = CardLayout()
     private val centerPanel = JPanel(cardLayout).apply { background = Ui.BG }
-    private val navButtons = LinkedHashMap<String, javax.swing.JButton>()
+    private val navButtons = LinkedHashMap<String, JToggleButton>()
+    private val navIcons = mapOf(
+        "首页" to "⌂",
+        "订阅管理" to "☰",
+        "节点与评分" to "◎",
+        "设置" to "⚙",
+    )
+    private val navGroup = ButtonGroup()
+    private val navNames = listOf("首页", "订阅管理", "节点与评分", "设置")
 
+    private lateinit var sidebarPanel: JPanel
+    private lateinit var brandTitleLabel: JLabel
+    private lateinit var brandVersionLabel: JLabel
+    private lateinit var collapseSidebarButton: JButton
+    private var sidebarCollapsed = false
+
+    // Home page
+    private lateinit var homeRoot: JPanel
     private lateinit var statusLabel: JLabel
-    private lateinit var subLabel: JLabel
-    private lateinit var nodeLabel: JLabel
-    private lateinit var scoreLabel: JLabel
-    private lateinit var exitLabel: JLabel
-    private lateinit var updateLabel: JLabel
-    private lateinit var errorLabel: JLabel
-    private lateinit var proxyHint: JLabel
-    private lateinit var localProxyLabel: JLabel
-    private lateinit var connectButton: javax.swing.JButton
-    private lateinit var refreshButton: javax.swing.JButton
+    private lateinit var subLabel: JTextArea
+    private lateinit var nodeLabel: JTextArea
+    private lateinit var homeNodeNameLabel: JTextArea
+    private lateinit var homeNodeEndpointLabel: JTextArea
+    private lateinit var homeNodeModeLabel: JTextArea
+    private lateinit var rankingSpeedLabel: JTextArea
+    private lateinit var rankingSampleLabel: JTextArea
+    private lateinit var activeRefLabel: JTextArea
+    private lateinit var recentDecisionLabel: JTextArea
+    private lateinit var scoreLabel: JTextArea
+    private lateinit var exitLabel: JTextArea
+    private lateinit var localProxyLabel: JTextArea
+    private lateinit var systemProxyStatusLabel: JTextArea
+    private lateinit var updateLabel: JTextArea
+    private lateinit var errorLabel: JTextArea
+    private lateinit var proxyHint: JTextArea
+    private lateinit var connectButton: JButton
+    private lateinit var refreshButton: JButton
     private lateinit var proxyCheck: JCheckBox
     private var updatingProxy = false
 
-    private lateinit var subsStatus: JLabel
+    // Subscriptions page
+    private lateinit var subsStatus: JTextArea
     private lateinit var subsListPanel: JPanel
-    private lateinit var nodesHeader: JLabel
-    private lateinit var autoButton: JToggleButton
-    private lateinit var nodesListPanel: JPanel
 
+    // Nodes page
+    private lateinit var nodesSummary: JTextArea
+    private lateinit var nodesCountsRow: JPanel
+    private lateinit var poolBadge: JLabel
+    private lateinit var admittedBadge: JLabel
+    private lateinit var pendingBadge: JLabel
+    private lateinit var testedBadge: JLabel
+    private lateinit var untestedBadge: JLabel
+    private lateinit var totalBadge: JLabel
+    private lateinit var nodesToolbar: JPanel
+    private lateinit var autoButton: JToggleButton
+    private lateinit var searchField: JTextField
+    private lateinit var filterCombo: JComboBox<String>
+    private lateinit var nodesHelpToggle: JToggleButton
+    private lateinit var nodesHelpPanel: JPanel
+    private lateinit var nodesFeedbackLabel: JTextArea
+    private lateinit var nodesDetailButton: JButton
+    private lateinit var nodeListPanel: NodeListPanel
+    private var nodesRefreshTimer: Timer? = null
+    private var nodeFeedbackTimer: Timer? = null
+
+    // Settings page
     private lateinit var setAutoConnect: JCheckBox
     private lateinit var setAutoSelect: JCheckBox
     private lateinit var setDiagnosticsEnabled: JCheckBox
@@ -105,15 +159,19 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private lateinit var setGfwUrl: JTextField
     private lateinit var setGeositeUrl: JTextField
     private lateinit var setGeoipUrl: JTextField
-    private lateinit var ruleUpdatedLabel: JLabel
-    private lateinit var settingsMessage: JLabel
+    private lateinit var setDirectDomains: JTextField
+    private lateinit var setDirectDns: JTextField
+    private lateinit var ruleUpdatedLabel: JTextArea
+    private lateinit var settingsMessage: JTextArea
     private lateinit var advancedPanel: JPanel
-    private lateinit var advancedToggle: JCheckBox
+    private lateinit var advancedToggle: JToggleButton
 
     private var trayIcon: TrayIcon? = null
+    private var lastNormalBounds: Rectangle? = null
     private var lastUpdateRunning = false
     private var lastNodeKey: String? = null
     private var lastRunning = false
+    private var lastHealthHealthy = true
     private var lastSubId: String? = null
     private var lastStatusText = ""
     private var lastActiveLabel = "--"
@@ -123,35 +181,49 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private var lastActiveRankingSampleCount = 0
     private var lastActiveRefSpeedMbps: Double? = null
     private var lastActiveRefMeasuredAtMs = 0L
-    private var lastActiveRefSource: ActiveRefSource? = null
+    private var lastActiveRefSource: com.vapk.core.scheduler.ActiveRefSource? = null
 
     fun start() {
         title = "Vapk"
         defaultCloseOperation = DO_NOTHING_ON_CLOSE
-        minimumSize = Dimension(900, 680)
-        setSize(1000, 760)
-        setLocationRelativeTo(null)
-        try { iconImage = createTrayImage(64) } catch (_: Throwable) {}
+        runCatching { DesktopStore.init() }
+        applyInitialWindowBounds()
+        runCatching {
+            val icons = ArrayList<java.awt.Image>()
+            for (size in listOf(16, 24, 32, 48, 64, 128, 256)) icons.add(Ui.brandIconImage(size))
+            iconImages = icons
+            iconImage = Ui.brandIconImage(64)
+        }
         contentPane.background = Ui.BG
-        val root = JPanel(BorderLayout()).apply { background = Ui.BG }
+        val root = JPanel(BorderLayout()).apply {
+            background = Ui.BG
+            isOpaque = true
+        }
         contentPane = root
         root.add(buildSidebar(), BorderLayout.WEST)
-        centerPanel.add(paddedScroll(buildHomeCard()), "首页")
-        centerPanel.add(paddedScroll(buildSubscriptionsCard()), "订阅管理")
-        centerPanel.add(paddedScroll(buildNodesCard()), "节点与评分")
-        centerPanel.add(paddedScroll(buildSettingsCard()), "设置")
+        centerPanel.add(Ui.paddedScroll(buildHomeCard()), "首页")
+        centerPanel.add(Ui.paddedScroll(buildSubscriptionsCard()), "订阅管理")
+        centerPanel.add(buildNodesPage(), "节点与评分")
+        centerPanel.add(buildSettingsCard(), "设置")
         root.add(centerPanel, BorderLayout.CENTER)
         addWindowListener(object : WindowAdapter() {
             override fun windowClosing(e: WindowEvent?) = onCloseRequest()
         })
+        addComponentListener(object : ComponentAdapter() {
+            override fun componentResized(e: ComponentEvent?) = captureNormalBounds()
+            override fun componentMoved(e: ComponentEvent?) = captureNormalBounds()
+        })
+        addWindowStateListener { event ->
+            if ((event.newState and Frame.MAXIMIZED_BOTH) == 0) captureNormalBounds()
+        }
         setupTray()
         DesktopRuntime.addListener(this)
         DesktopController.initialize()
         loadSettingsUi()
         reloadSubscriptions()
-        reloadNodes()
+        refreshNodesNow()
         renderState(DesktopRuntime.state())
-        showCard(if (startMinimized && trayIcon != null) "首页" else "首页")
+        showCard("首页")
         if (startMinimized && trayIcon != null) {
             isVisible = false
         } else {
@@ -160,195 +232,425 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         }
     }
 
+    private fun applyInitialWindowBounds() {
+        val screen = runCatching {
+            GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+        }.getOrNull()?.takeIf { it.width > 0 && it.height > 0 }
+            ?: runCatching {
+                GraphicsEnvironment.getLocalGraphicsEnvironment()
+                    .defaultScreenDevice.defaultConfiguration.bounds
+            }.getOrElse { Rectangle(0, 0, 1280, 800) }
+        val minW = minOf(820, screen.width)
+        val minH = minOf(600, screen.height)
+        minimumSize = Dimension(minW, minH)
+        val defaultW = minOf(1200, (screen.width * 0.8).toInt()).coerceAtLeast(minW).coerceAtMost(screen.width)
+        val defaultH = minOf(820, (screen.height * 0.8).toInt()).coerceAtLeast(minH).coerceAtMost(screen.height)
+        val defaultRect = Rectangle(
+            screen.x + (screen.width - defaultW) / 2,
+            screen.y + (screen.height - defaultH) / 2,
+            defaultW,
+            defaultH,
+        )
+        val saved = runCatching { DesktopStore.loadWindowBounds() }.getOrNull()
+        var normalRect = defaultRect
+        var maximized = false
+        if (saved != null) {
+            val w = saved.width.coerceIn(minW, screen.width)
+            val h = saved.height.coerceIn(minH, screen.height)
+            val x = saved.x
+            val y = saved.y
+            if (x != null && y != null) {
+                val candidate = Rectangle(x, y, w, h)
+                val visiblePart = screen.intersection(candidate)
+                if (visiblePart.width >= 160 && visiblePart.height >= 80) {
+                    normalRect = candidate
+                    maximized = saved.maximized
+                }
+            } else {
+                normalRect = Rectangle(
+                    screen.x + (screen.width - w) / 2,
+                    screen.y + (screen.height - h) / 2,
+                    w,
+                    h,
+                )
+                maximized = saved.maximized
+            }
+        }
+        lastNormalBounds = Rectangle(normalRect)
+        setBounds(normalRect)
+        if (maximized) extendedState = Frame.MAXIMIZED_BOTH
+    }
+
+    private fun captureNormalBounds() {
+        val state = extendedState
+        if ((state and Frame.MAXIMIZED_BOTH) == 0 && (state and Frame.ICONIFIED) == 0) {
+            val b = bounds
+            if (b.width > 0 && b.height > 0) lastNormalBounds = Rectangle(b)
+        }
+    }
+
+    private fun saveWindowBoundsNow() {
+        val maximized = (extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+        val iconified = (extendedState and Frame.ICONIFIED) != 0
+        val b = if (maximized || iconified) {
+            lastNormalBounds
+        } else {
+            bounds.takeIf { it.width > 0 && it.height > 0 } ?: lastNormalBounds
+        } ?: return
+        if (b.width > 0 && b.height > 0) {
+            runCatching { DesktopStore.saveWindowBounds(b.x, b.y, b.width, b.height, maximized) }
+        }
+    }
+
     private fun buildSidebar(): JPanel {
         val side = JPanel(BorderLayout()).apply {
-            preferredSize = Dimension(210, 0)
+            isOpaque = true
             background = Ui.SIDEBAR
-            border = EmptyBorder(24, 16, 16, 16)
+            border = EmptyBorder(20, 12, 14, 12)
         }
+        sidebarPanel = side
         val top = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             isOpaque = false
             alignmentX = Component.LEFT_ALIGNMENT
         }
-        top.add(Ui.label("Vapk", 28, Ui.TEXT, true))
-        top.add(Ui.label("Windows 桌面版", 12, Ui.MUTED))
-        top.add(Ui.spacer(26))
-        listOf("首页", "订阅管理", "节点与评分", "设置").forEach { name ->
-            val b = Ui.fullButton(name) { showCard(name) }.apply {
-                maximumSize = Dimension(Int.MAX_VALUE, 42)
-                preferredSize = Dimension(0, 42)
-                horizontalAlignment = javax.swing.JButton.LEFT
-            }
-            navButtons[name] = b
-            top.add(b)
-            top.add(Ui.spacer(8))
+        val brandRow = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
+        val iconLabel = JLabel(ImageIcon(Ui.brandIconImage(28)))
+        brandRow.add(iconLabel)
+        brandTitleLabel = Ui.label("Vapk", 22, Ui.TEXT, true)
+        brandRow.add(brandTitleLabel)
+        brandRow.maximumSize = Dimension(Int.MAX_VALUE, brandRow.preferredSize.height)
+        top.add(brandRow)
+        brandVersionLabel = Ui.label("版本 ${DesktopStore.APP_VERSION}", 11, Ui.MUTED)
+        top.add(brandVersionLabel)
+        top.add(Ui.spacer(22))
+        navNames.forEach { name ->
+            val icon = navIcons[name] ?: ""
+            val toggle = Ui.toggle("$icon $name", name == "首页") { showCard(name) }
+            toggle.toolTipText = name
+            navGroup.add(toggle)
+            navButtons[name] = toggle
+            top.add(toggle)
+            top.add(Ui.spacer(6))
         }
         side.add(top, BorderLayout.NORTH)
-        val bottom = Ui.label("版本 ${DesktopStore.APP_VERSION}", 11, Ui.MUTED)
+        val bottom = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
+        collapseSidebarButton = Ui.smallButton("« 收起") { setSidebarCollapsed(!sidebarCollapsed) }
+        collapseSidebarButton.alignmentX = Component.LEFT_ALIGNMENT
+        collapseSidebarButton.toolTipText = "折叠侧栏"
+        bottom.add(collapseSidebarButton)
         side.add(bottom, BorderLayout.SOUTH)
         return side
     }
 
-    private fun paddedScroll(content: JComponent): JScrollPane {
-        val wrapper = JPanel(BorderLayout()).apply {
-            background = Ui.BG
-            border = EmptyBorder(22, 26, 26, 26)
-            add(content, BorderLayout.NORTH)
+    private fun setSidebarCollapsed(collapsed: Boolean) {
+        sidebarCollapsed = collapsed
+        brandTitleLabel.isVisible = !collapsed
+        brandVersionLabel.isVisible = !collapsed
+        navButtons.forEach { (name, btn) ->
+            val icon = navIcons[name] ?: ""
+            btn.text = if (collapsed) icon else "$icon $name"
+            btn.toolTipText = if (collapsed) name else null
         }
-        return JScrollPane(wrapper).apply {
-            border = null
-            viewport.background = Ui.BG
-            background = Ui.BG
-            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
-            verticalScrollBar.unitIncrement = 18
-        }
+        collapseSidebarButton.text = if (collapsed) "»" else "« 收起"
+        collapseSidebarButton.toolTipText = if (collapsed) "展开侧栏" else "折叠侧栏"
+        sidebarPanel.revalidate()
+        sidebarPanel.repaint()
     }
 
     private fun buildHomeCard(): JPanel {
         val root = Ui.panel()
-        root.add(Ui.label("Vapk", 26, Ui.TEXT, true))
-        root.add(Ui.label("自动连接 · 自动选节点 · 智能分流", 13, Ui.MUTED))
-        root.add(Ui.spacer(14))
+        homeRoot = root
+        root.add(Ui.label("首页", 24, Ui.TEXT, true))
+        root.add(Ui.wrapText("自动连接 · 自动选节点 · 智能分流", 13, Ui.MUTED, selectable = false))
+        root.add(Ui.spacer(12))
 
         val statusCard = Ui.card()
-        statusLabel = Ui.label("○ 未连接", 26, Ui.ACCENT, true)
-        subLabel = Ui.label("当前订阅：无", 15, Ui.TEXT)
-        nodeLabel = Ui.label("当前节点：未选择", 15, Ui.TEXT)
-        scoreLabel = Ui.label("综合等级：--   下载：--   延迟：--", 15, Ui.TEXT)
-        exitLabel = Ui.label("出口IP/地区：--", 15, Ui.TEXT)
-        updateLabel = Ui.label("后台任务：空闲", 13, Ui.MUTED)
-        errorLabel = Ui.label("", 13, Ui.DANGER)
-        localProxyLabel = Ui.label("", 13, Ui.TEXT)
-        listOf(statusLabel, subLabel, nodeLabel, scoreLabel, exitLabel, updateLabel, errorLabel, localProxyLabel).forEach {
-            it.alignmentX = Component.LEFT_ALIGNMENT
-            statusCard.add(it)
-        }
+        val statusRow = Ui.flowRow(8)
+        statusLabel = Ui.label("○ 未连接", 24, Ui.ACCENT, true)
+        statusRow.add(statusLabel)
+        statusCard.add(statusRow)
+        subLabel = Ui.wrapText("当前订阅：无", 14, Ui.TEXT, selectable = false)
+        nodeLabel = Ui.wrapText("当前节点：未选择", 14, Ui.TEXT, selectable = true)
+        statusCard.add(subLabel)
+        statusCard.add(nodeLabel)
+        statusCard.add(Ui.spacer(10))
+        val actions = Ui.flowRow(8)
+        connectButton = Ui.button("连接", primary = true) { DesktopController.toggleConnection() }
+        refreshButton = Ui.button("立即刷新") { DesktopController.refreshActive() }
+        actions.add(connectButton)
+        actions.add(refreshButton)
+        statusCard.add(actions)
         root.add(statusCard)
+        errorLabel = Ui.errorText("")
+        errorLabel.isVisible = false
+        errorLabel.border = EmptyBorder(8, 0, 8, 0)
+        root.add(errorLabel)
+        root.add(Ui.spacer(8))
+
+        val currentNodeCard = Ui.card("当前节点")
+        homeNodeNameLabel = Ui.wrapText("--", 16, Ui.TEXT, bold = true, selectable = true)
+        homeNodeNameLabel.font = Ui.font(16, true)
+        homeNodeEndpointLabel = Ui.wrapText("端点：--", 12, Ui.MUTED, selectable = true)
+        homeNodeModeLabel = Ui.wrapText("模式：自动选择", 12, Ui.MUTED, selectable = false)
+        currentNodeCard.add(homeNodeNameLabel)
+        currentNodeCard.add(Ui.spacer(4))
+        currentNodeCard.add(homeNodeEndpointLabel)
+        currentNodeCard.add(homeNodeModeLabel)
+
+        val rankingCard = Ui.card("调度排名")
+        rankingSpeedLabel = Ui.wrapText("--", 28, Ui.TEXT, bold = true, selectable = false)
+        rankingSpeedLabel.font = Ui.font(28, true)
+        rankingSampleLabel = Ui.wrapText("样本数：0", 12, Ui.MUTED, selectable = false)
+        rankingCard.add(rankingSpeedLabel)
+        rankingCard.add(Ui.spacer(4))
+        rankingCard.add(rankingSampleLabel)
+
+        val refCard = Ui.card("当前基准与最近决策")
+        activeRefLabel = Ui.wrapText("当前基准：--", 13, Ui.TEXT, selectable = true)
+        recentDecisionLabel = Ui.wrapText("最近决策：--", 13, Ui.TEXT, selectable = true)
+        scoreLabel = Ui.wrapText("辅助参考：综合等级 -- · 下载 -- · 延迟 --", 12, Ui.MUTED, selectable = true)
+        refCard.add(activeRefLabel)
+        refCard.add(Ui.spacer(4))
+        refCard.add(recentDecisionLabel)
+        refCard.add(Ui.spacer(4))
+        refCard.add(scoreLabel)
+
+        val exitCard = Ui.card("出口与代理")
+        exitLabel = Ui.wrapText("出口IP/地区：--", 13, Ui.TEXT, selectable = true)
+        localProxyLabel = Ui.wrapText("本地代理：--", 12, Ui.MUTED, selectable = true)
+        systemProxyStatusLabel = Ui.wrapText("系统代理：未开启", 12, Ui.MUTED, selectable = false)
+        exitCard.add(exitLabel)
+        exitCard.add(Ui.spacer(4))
+        exitCard.add(localProxyLabel)
+        exitCard.add(Ui.spacer(4))
+        exitCard.add(systemProxyStatusLabel)
+
+        val metricGrid = ResponsiveGridPanel(
+            listOf(currentNodeCard, rankingCard, refCard, exitCard),
+            minColumnWidth = 300,
+            maxColumns = 2,
+            hgap = 12,
+            vgap = 12,
+        )
+        root.add(metricGrid)
         root.add(Ui.spacer(12))
 
-        val buttons = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
-            isOpaque = false
-            alignmentX = Component.LEFT_ALIGNMENT
-        }
-        connectButton = Ui.button("连接", primary = true) { DesktopController.toggleConnection() }.apply {
-            preferredSize = Dimension(140, 42)
-        }
-        refreshButton = Ui.button("立即刷新") { DesktopController.refreshActive() }.apply {
-            preferredSize = Dimension(150, 42)
-        }
-        buttons.add(connectButton)
-        buttons.add(refreshButton)
-        root.add(buttons)
-        root.add(Ui.spacer(12))
-
-        val proxyCard = Ui.card()
+        val proxyCard = Ui.card("系统代理")
         proxyCheck = Ui.checkBox("设为 Windows 系统代理")
         proxyCheck.addActionListener {
             if (!updatingProxy) {
                 DesktopController.setSystemProxyEnabled(proxyCheck.isSelected)
             }
         }
-        proxyHint = Ui.label("", 12, Ui.MUTED)
-        proxyHint.alignmentX = Component.LEFT_ALIGNMENT
         proxyCard.add(proxyCheck)
+        proxyHint = Ui.wrapText("", 12, Ui.MUTED, selectable = false)
+        proxyCard.add(Ui.spacer(4))
         proxyCard.add(proxyHint)
         root.add(proxyCard)
+        root.add(Ui.spacer(10))
+
+        val helpPanel = Ui.card()
+        helpPanel.isVisible = false
+        helpPanel.add(
+            Ui.hintBlock(
+                "使用方式：通常由 Chrome 代理插件选择 127.0.0.1 的 SOCKS5 / HTTP 端口；" +
+                    "只有本机程序需要跟随系统代理时，再打开上面的开关。",
+            ),
+        )
+        val helpToggle = Ui.toggle("使用说明", false) { selected ->
+            helpPanel.isVisible = selected
+            helpPanel.parent?.revalidate()
+            helpPanel.parent?.repaint()
+        }
+        root.add(helpToggle)
+        root.add(Ui.spacer(4))
+        root.add(helpPanel)
         root.add(Ui.spacer(12))
 
-        val tip = Ui.label(
-            "使用方式：通常由 Chrome 代理插件选择 127.0.0.1 的 SOCKS5 / HTTP 端口；" +
-                "只有本机程序需要跟随系统代理时，再打开上面的开关。",
-            13, Ui.MUTED
-        )
-        tip.alignmentX = Component.LEFT_ALIGNMENT
-        root.add(tip)
+        val taskCard = Ui.card("后台任务")
+        updateLabel = Ui.wrapText("后台任务：空闲", 13, Ui.TEXT, selectable = true)
+        taskCard.add(updateLabel)
+        root.add(taskCard)
         return root
     }
 
     private fun buildSubscriptionsCard(): JPanel {
         val root = Ui.panel()
         root.add(Ui.label("订阅管理", 24, Ui.TEXT, true))
-        root.add(Ui.label("添加订阅后会自动寻找可用节点并连接，不需要手动测速。", 13, Ui.MUTED))
-        subsStatus = Ui.label("后台任务：空闲", 12, Ui.MUTED)
-        subsStatus.alignmentX = Component.LEFT_ALIGNMENT
+        root.add(Ui.wrapText("添加订阅后会自动寻找可用节点并连接，不需要手动测速。", 13, Ui.MUTED, selectable = false))
+        subsStatus = Ui.wrapText("后台任务：空闲", 12, Ui.MUTED, selectable = false)
         root.add(subsStatus)
         root.add(Ui.spacer(8))
-        root.add(Ui.fullButton("＋ 添加订阅", primary = true) { showSubscriptionDialog(null) })
+        root.add(Ui.button("＋ 添加订阅", primary = true) { showSubscriptionDialog(null) })
         root.add(Ui.spacer(10))
         subsListPanel = Ui.panel()
         root.add(subsListPanel)
         return root
     }
 
-    private fun buildNodesCard(): JPanel {
-        val root = Ui.panel()
-        root.add(Ui.label("节点与评分", 24, Ui.TEXT, true))
-        nodesHeader = Ui.label("", 13, Ui.MUTED)
-        nodesHeader.alignmentX = Component.LEFT_ALIGNMENT
-        root.add(nodesHeader)
-        root.add(Ui.spacer(6))
-        val row = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
-            isOpaque = false
+    private fun buildNodesPage(): JPanel {
+        nodeListPanel = NodeListPanel()
+        val root = JPanel(BorderLayout()).apply {
+            isOpaque = true
+            background = Ui.BG
+        }
+        val top = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = true
+            background = Ui.BG
+            border = EmptyBorder(20, 24, 8, 24)
             alignmentX = Component.LEFT_ALIGNMENT
         }
-        autoButton = Ui.toggle("自动选择", true) {
-            val enabled = !DesktopStore.loadPrefs().autoSelect
-            DesktopController.setAutoSelect(enabled)
-            reloadNodes()
+        top.add(Ui.label("节点与评分", 24, Ui.TEXT, true))
+        nodesSummary = Ui.wrapText("", 13, Ui.MUTED, selectable = false)
+        top.add(nodesSummary)
+        top.add(Ui.spacer(6))
+
+        nodesCountsRow = Ui.flowRow(6)
+        poolBadge = Ui.badge("进池 0", Ui.GREEN)
+        admittedBadge = Ui.badge("待测 0", Ui.ACCENT)
+        pendingBadge = Ui.badge("待筛选 0", Ui.ACCENT)
+        testedBadge = Ui.badge("已测 0", Ui.WARNING)
+        untestedBadge = Ui.badge("未测 0", Ui.MUTED)
+        totalBadge = Ui.badge("合计 0", Ui.MUTED)
+        listOf(poolBadge, admittedBadge, pendingBadge, testedBadge, untestedBadge, totalBadge).forEach {
+            nodesCountsRow.add(it)
         }
-        autoButton.preferredSize = Dimension(320, 40)
-        val refreshNodes = Ui.button("重新测速") {
-            DesktopController.refreshActive()
-        }.apply { preferredSize = Dimension(120, 40) }
-        val detectExit = Ui.button("检测出口IP/地区") {
+        top.add(nodesCountsRow)
+        top.add(Ui.spacer(6))
+
+        nodesToolbar = Ui.flowRow(8)
+        autoButton = Ui.toggle("自动选择：关（手动锁定中）", false) { _ -> }
+        autoButton.addActionListener {
+            val selected = autoButton.isSelected
+            DesktopController.setAutoSelect(selected)
+            autoButton.text = if (selected) "自动选择：开（速度优先）" else "自动选择：关（手动锁定中）"
+            nodesToolbar.revalidate()
+            scheduleNodesRefresh()
+        }
+        val refreshNodesButton = Ui.button("重新测速") { DesktopController.refreshActive() }
+        val detectExitButton = Ui.button("检测出口IP/地区") {
             val sub = DesktopStore.activeSubscription()
             val nodes = sub?.let { DesktopStore.loadPool(it.id) }?.nodes.orEmpty()
             if (nodes.isEmpty()) {
-                JOptionPane.showMessageDialog(this, "暂无节点")
+                Ui.showMessage(this, "暂无节点", "检测出口")
             } else {
                 val started = DesktopLocationServices.exitRegion.detectAsync(nodes, forceRefresh = true) {
-                    SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
+                    SwingUtilities.invokeLater { if (isDisplayable) scheduleNodesRefresh() }
                 }
-                JOptionPane.showMessageDialog(
+                Ui.showMessage(
                     this,
                     if (started) "后台检测节点出口IP/地区中..." else "检测已在进行或暂不可用",
+                    "检测出口",
                 )
             }
-        }.apply { preferredSize = Dimension(170, 40) }
-        row.add(autoButton)
-        row.add(refreshNodes)
-        row.add(detectExit)
-        root.add(row)
-        root.add(Ui.label("点击任意节点会切换为手动锁定并立即生效。", 12, Ui.MUTED))
-        root.add(Ui.hint("分组：进池=优选池；待测=待测队列；待筛选=延迟筛选；已测=已测候选（未进池）；未测=未测候选。"))
-        root.add(Ui.hint("口径：调度排名速度=TTL 内有效 ROUTINE 样本中位数（用于调度）；测速时间=最近决策样本时间；绝对评分仅供参考，不参与调度。"))
-        root.add(Ui.hint("最近决策：按样本类型/字节/时间单独展示，过期标记[历史样本]；无类型历史记录显示“历史记录”。"))
-        root.add(Ui.hint("当前基准（activeRef）：当前节点最近校准/决策速度基准，展示来源与时间（仅 active 节点）。"))
-        root.add(Ui.hint("跨端提示：Android / Windows 各自拉取订阅端点可能轮换，候选集合与端点可能不同；跨端对比请核对 server:port 与测速时间。"))
-        root.add(Ui.spacer(8))
-        nodesListPanel = Ui.panel()
-        root.add(nodesListPanel)
+        }
+        searchField = Ui.field(placeholder = "搜索节点名或 server:port").apply {
+            columns = 22
+        }
+        searchField.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(e: DocumentEvent?) { nodeListPanel.setQuery(searchField.text) }
+            override fun removeUpdate(e: DocumentEvent?) { nodeListPanel.setQuery(searchField.text) }
+            override fun changedUpdate(e: DocumentEvent?) { nodeListPanel.setQuery(searchField.text) }
+        })
+        filterCombo = Ui.combo(NodeStatusFilter.values().map { it.label }, 0)
+        filterCombo.addActionListener {
+            val filter = NodeStatusFilter.values().getOrNull(filterCombo.selectedIndex) ?: NodeStatusFilter.ALL
+            nodeListPanel.setFilter(filter)
+        }
+        nodesHelpPanel = Ui.card()
+        nodesHelpPanel.isVisible = false
+        nodesHelpPanel.add(
+            Ui.hintBlock(
+                "分组：进池=优选池；待测=待测队列；待筛选=延迟筛选；已测=已测候选（未进池）；未测=未测候选。\n" +
+                    "口径：调度排名速度=TTL 内有效 ROUTINE 样本中位数（用于调度）；测速时间=最近决策样本时间；绝对评分仅供参考，不参与调度。\n" +
+                    "最近决策：按样本类型/字节/时间单独展示，过期标记[历史样本]；无类型历史记录显示“历史记录”。\n" +
+                    "当前基准（activeRef）：当前节点最近校准/决策速度基准，展示来源与时间（仅 active 节点）。\n" +
+                    "跨端提示：Android / Windows 各自拉取订阅端点可能轮换，候选集合与端点可能不同；跨端对比请核对 server:port 与测速时间。\n" +
+                    "操作：点击优选池节点会切换为手动锁定；单击其他分组节点选中，双击或点击“查看详情”查看完整字段。",
+            ),
+        )
+        nodesHelpToggle = Ui.toggle("口径说明", false) { selected ->
+            nodesHelpPanel.isVisible = selected
+            top.revalidate()
+            top.repaint()
+        }
+        nodesDetailButton = Ui.button("查看详情") {
+            val item = nodeListPanel.selectedItem()
+            if (item == null) {
+                Ui.showMessage(this, "请先在列表中选择一个节点。", "节点详情")
+            } else {
+                showNodeDetailDialog(item)
+            }
+        }
+        nodesToolbar.add(autoButton)
+        nodesToolbar.add(refreshNodesButton)
+        nodesToolbar.add(detectExitButton)
+        nodesToolbar.add(searchField)
+        nodesToolbar.add(filterCombo)
+        nodesToolbar.add(nodesHelpToggle)
+        nodesToolbar.add(nodesDetailButton)
+        top.add(nodesToolbar)
+        nodesFeedbackLabel = Ui.wrapText("", 12, Ui.GREEN, selectable = false)
+        nodesFeedbackLabel.isVisible = false
+        top.add(nodesFeedbackLabel)
+
+        nodeListPanel.onPoolNodeActivated = { item ->
+            DesktopController.selectNode(item.nodeKey)
+            setNodeFeedback("已切换并手动锁定：${item.node.name}")
+            scheduleNodesRefresh()
+        }
+        nodeListPanel.onOpenDetail = { item -> showNodeDetailDialog(item) }
+
+        root.add(top, BorderLayout.NORTH)
+        root.add(nodeListPanel, BorderLayout.CENTER)
         return root
     }
 
+    private fun setNodeFeedback(message: String) {
+        if (!::nodesFeedbackLabel.isInitialized) return
+        nodeFeedbackTimer?.stop()
+        nodesFeedbackLabel.text = message
+        nodesFeedbackLabel.isVisible = message.isNotBlank()
+        nodesFeedbackLabel.parent?.revalidate()
+        nodesFeedbackLabel.parent?.repaint()
+        if (message.isNotBlank()) {
+            nodeFeedbackTimer = Timer(4000) { _ ->
+                nodeFeedbackTimer = null
+                if (::nodesFeedbackLabel.isInitialized) {
+                    nodesFeedbackLabel.text = ""
+                    nodesFeedbackLabel.isVisible = false
+                    nodesFeedbackLabel.parent?.revalidate()
+                    nodesFeedbackLabel.parent?.repaint()
+                }
+            }.apply {
+                isRepeats = false
+                start()
+            }
+        }
+    }
+
     private fun buildSettingsCard(): JPanel {
-        val root = Ui.panel()
-        root.add(Ui.label("设置", 24, Ui.TEXT, true))
-        root.add(Ui.label("日常使用只需要打开上面的开关，高级选项一般不用改。", 13, Ui.MUTED))
-        root.add(Ui.spacer(8))
+        val root = JPanel(BorderLayout()).apply {
+            isOpaque = true
+            background = Ui.BG
+        }
+        val content = Ui.panel()
+        content.add(Ui.label("设置", 24, Ui.TEXT, true))
+        content.add(Ui.wrapText("日常使用只需要打开下面的开关，高级选项一般不用改。", 13, Ui.MUTED, selectable = false))
+        content.add(Ui.spacer(8))
 
         setAutoConnect = Ui.checkBox("打开软件后自动连接")
         setAutoSelect = Ui.checkBox("自动选择最快的节点")
         setMinimizeTray = Ui.checkBox("关闭窗口时最小化到托盘")
-        root.add(setAutoConnect)
-        root.add(setAutoSelect)
-        root.add(setMinimizeTray)
-        root.add(Ui.hint("关闭“自动选择”后，可以在“节点与评分”里手动指定节点。"))
-        root.add(Ui.spacer(10))
-
-        advancedPanel = Ui.panel().apply { isVisible = false }
-        advancedPanel.add(Ui.hint("本地代理端口默认 12808 / 12809，与旧 Xray 脚本习惯一致。"))
         setSocksPort = Ui.field()
         setHttpPort = Ui.field()
         setRefreshInterval = Ui.field()
@@ -359,34 +661,94 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGfwUrl = Ui.field()
         setGeositeUrl = Ui.field()
         setGeoipUrl = Ui.field()
-        ruleUpdatedLabel = Ui.label("", 12, Ui.MUTED)
-        advancedPanel.add(Ui.fieldBlock("SOCKS5 端口", setSocksPort, "本地 SOCKS5 监听端口，默认 12808。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("HTTP 代理端口", setHttpPort, "本地 HTTP 代理监听端口，默认 12809。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("自动刷新间隔（分钟）", setRefreshInterval, "连接后超过这个时间会自动更新节点，默认 60。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("后台测速并发数", setConcurrency, "持续下载测速并发，默认 3（1-3 生效）；快速筛选固定 4 路并行，稳定性复测最多 2 路。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("单个节点测速下载量（字节）", setSpeedBytes, "测速时每个节点下载的数据量，默认 1048576（约 1MB）。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("延迟测试地址", setLatencyUrl, "用来判断节点是否能连通，默认即可。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("下载测速地址", setSpeedUrl, "用来测试节点下载速度，默认即可。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("gfwlist 规则地址", setGfwUrl, "智能分流规则来源，默认即可。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("geosite 规则地址", setGeositeUrl, "用于识别国内/国外网站，默认即可。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fieldBlock("geoip 规则地址", setGeoipUrl, "用于识别 IP 归属地，默认即可。"))
-        advancedPanel.add(Ui.spacer(4))
+        setDirectDomains = Ui.field(placeholder = "例如 xiang1tech.com, full:mail.example.com")
+        setDirectDns = Ui.field(placeholder = "默认 223.5.5.5，可填路由器 DNS")
         setDiagnosticsEnabled = Ui.checkBox("启用诊断日志（本地 JSONL，默认关闭）")
         setDiagnosticsDeepEnabled = Ui.checkBox("允许深度诊断抓取（需手动启动 15 分钟窗口）")
-        advancedPanel.add(setDiagnosticsEnabled)
-        advancedPanel.add(setDiagnosticsDeepEnabled)
-        advancedPanel.add(Ui.hint("诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。"))
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fullButton("导出诊断包（脱敏）") {
+        ruleUpdatedLabel = Ui.wrapText("", 12, Ui.MUTED, selectable = false)
+
+        val generalCard = Ui.card("常规")
+        generalCard.add(setAutoConnect)
+        generalCard.add(setAutoSelect)
+        generalCard.add(setMinimizeTray)
+        generalCard.add(Ui.spacer(4))
+        generalCard.add(Ui.hintBlock("关闭“自动选择”后，可以在“节点与评分”里手动指定节点。"))
+
+        val testCard = Ui.card("测速与刷新")
+        testCard.add(
+            Ui.fieldBlock(
+                "自动刷新间隔（分钟）",
+                setRefreshInterval,
+                "连接后超过这个时间会自动更新节点，默认 60。",
+            ),
+        )
+        testCard.add(Ui.spacer(4))
+        testCard.add(
+            Ui.fieldBlock(
+                "后台测速并发数",
+                setConcurrency,
+                "持续下载测速并发，默认 3（1-3 生效）；快速筛选固定 4 路并行，稳定性复测最多 2 路。",
+            ),
+        )
+        testCard.add(Ui.spacer(4))
+        testCard.add(
+            Ui.fieldBlock(
+                "单个节点测速下载量（字节）",
+                setSpeedBytes,
+                "测速时每个节点下载的数据量，默认 1048576（约 1MB）。",
+            ),
+        )
+        testCard.add(Ui.spacer(4))
+        testCard.add(Ui.fieldBlock("延迟测试地址", setLatencyUrl, "用来判断节点是否能连通，默认即可。"))
+        testCard.add(Ui.spacer(4))
+        testCard.add(Ui.fieldBlock("下载测速地址", setSpeedUrl, "用来测试节点下载速度，默认即可。"))
+
+        val localProxyCard = Ui.card("本地代理")
+        localProxyCard.add(Ui.hintBlock("本地代理端口默认 12808 / 12809，与旧 Xray 脚本习惯一致。"))
+        localProxyCard.add(Ui.spacer(4))
+        localProxyCard.add(Ui.fieldBlock("SOCKS5 端口", setSocksPort, "本地 SOCKS5 监听端口，默认 12808。"))
+        localProxyCard.add(Ui.spacer(4))
+        localProxyCard.add(Ui.fieldBlock("HTTP 代理端口", setHttpPort, "本地 HTTP 代理监听端口，默认 12809。"))
+
+        val rulesCard = Ui.card("分流规则")
+        rulesCard.add(Ui.fieldBlock("gfwlist 规则地址", setGfwUrl, "智能分流规则来源，默认即可。"))
+        rulesCard.add(Ui.spacer(4))
+        rulesCard.add(Ui.fieldBlock("geosite 规则地址", setGeositeUrl, "用于识别国内/国外网站，默认即可。"))
+        rulesCard.add(Ui.spacer(4))
+        rulesCard.add(Ui.fieldBlock("geoip 规则地址", setGeoipUrl, "用于识别 IP 归属地，默认即可。"))
+        rulesCard.add(Ui.spacer(4))
+        rulesCard.add(
+            Ui.fieldBlock(
+                "直连域名/后缀（多个用逗号分隔）",
+                setDirectDomains,
+                "这些域名始终直连并绕过 FakeDNS：默认后缀匹配子域名，*.example.com 同样按后缀处理，full: 仅精确匹配。",
+            ),
+        )
+        rulesCard.add(Ui.spacer(4))
+        rulesCard.add(
+            Ui.fieldBlock(
+                "直连域名解析 DNS",
+                setDirectDns,
+                "用于解析上面的直连域名，默认 223.5.5.5；局域网自建服务可填路由器 DNS（如 192.168.1.1）。保存后重新连接生效。",
+            ),
+        )
+        rulesCard.add(Ui.spacer(4))
+        rulesCard.add(ruleUpdatedLabel)
+        rulesCard.add(Ui.spacer(4))
+        rulesCard.add(Ui.button("更新分流规则") { DesktopController.updateRules() })
+
+        val diagnosticsCard = Ui.card("诊断")
+        diagnosticsCard.add(setDiagnosticsEnabled)
+        diagnosticsCard.add(setDiagnosticsDeepEnabled)
+        diagnosticsCard.add(Ui.spacer(4))
+        diagnosticsCard.add(
+            Ui.hintBlock(
+                "诊断日志仅保存在本机，不记录订阅链接/节点凭据；默认关闭，开启后本地最多保留 7 天且总量上限 20MB（4MB 分片滚动），关闭后不再写入新事件。",
+            ),
+        )
+        diagnosticsCard.add(Ui.spacer(6))
+        val diagButtons = Ui.flowRow(8)
+        val exportButton = Ui.button("导出诊断包（脱敏）") {
             DesktopController.flushDiagnostics()
             val dir = File(DesktopStore.dataDir(), "diagnostics")
             val out = File(DesktopStore.dataDir(), "vapk-diagnostics-${System.currentTimeMillis()}.zip")
@@ -402,131 +764,148 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                     mapOf("redactionApplied" to true, "fileSize" to out.length()),
                 )
             }
-            JOptionPane.showMessageDialog(
+            Ui.showMessage(
                 this,
                 if (ok) "已导出到：\n${out.absolutePath}" else "导出失败：暂无诊断文件或写入失败",
                 "导出诊断包",
-                JOptionPane.INFORMATION_MESSAGE,
             )
-        })
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fullButton("清除全部诊断数据") {
-            val ok = DesktopController.clearDiagnostics()
-            JOptionPane.showMessageDialog(
-                this,
-                if (ok) "诊断数据已清除" else "清除失败：部分文件可能仍被占用",
-                "诊断",
-                JOptionPane.INFORMATION_MESSAGE,
-            )
-        })
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fullButton("开始深度诊断（15分钟，仅当前节点）") {
-            val confirm = JOptionPane.showConfirmDialog(
-                this,
-                "将在 15 分钟内每 2 分钟采样一次当前节点（约 256KB/次，预计最多约 2MB 流量），并自动停止。\n需要先开启“诊断日志”和“深度诊断抓取”。是否继续？",
-                "开始深度诊断",
-                JOptionPane.OK_CANCEL_OPTION,
-                JOptionPane.QUESTION_MESSAGE,
-            )
-            if (confirm == JOptionPane.OK_OPTION) {
-                JOptionPane.showMessageDialog(
+        }
+        val clearButton = Ui.dangerButton("清除全部诊断数据") {
+            if (Ui.showConfirm(this, "确定清除全部诊断数据吗？此操作不可撤销。", "清除诊断数据")) {
+                val ok = DesktopController.clearDiagnostics()
+                Ui.showMessage(
                     this,
-                    DesktopController.startDeepDiagnostics(),
-                    "深度诊断",
-                    JOptionPane.INFORMATION_MESSAGE,
+                    if (ok) "诊断数据已清除" else "清除失败：部分文件可能仍被占用",
+                    "诊断",
                 )
             }
-        })
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fullButton("停止深度诊断") {
-            DesktopController.stopDeepDiagnostics()
-            JOptionPane.showMessageDialog(this, "已停止深度诊断", "深度诊断", JOptionPane.INFORMATION_MESSAGE)
-        })
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fullButton("查看 Xray 日志") {
-            val chunks = ArrayList<String>()
-            for (name in listOf("xray-run.log", "xray-error.log", "xray-access.log")) {
-                val f = File(DesktopStore.dataDir(), name)
-                if (f.isFile) {
-                    val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
-                    chunks.add("== $name (${lines.size} lines) ==")
-                    chunks.add(lines.takeLast(80).joinToString("\n"))
-                } else {
-                    chunks.add("== $name: missing ==")
-                }
-            }
-            val area = JTextArea(chunks.joinToString("\n"), 18, 80).apply {
-                isEditable = false
-                setText(chunks.joinToString("\n"))
-            }
-            val scroll = JScrollPane(area).apply {
-                preferredSize = Dimension(760, 420)
-                verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_ALWAYS
-                horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
-            }
-            JOptionPane.showMessageDialog(this, scroll, "Xray 日志", JOptionPane.INFORMATION_MESSAGE)
-        })
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(ruleUpdatedLabel)
-        advancedPanel.add(Ui.spacer(4))
-        advancedPanel.add(Ui.fullButton("更新分流规则") { DesktopController.updateRules() })
-        root.add(advancedPanel)
-
-        advancedToggle = Ui.checkBox("高级选项（一般不用改）")
-        advancedToggle.addActionListener {
-            advancedPanel.isVisible = advancedToggle.isSelected
-            root.revalidate()
-            root.repaint()
         }
-        root.add(advancedToggle)
-        root.add(Ui.spacer(10))
-        root.add(Ui.label("关于", 20, Ui.TEXT, true))
-        root.add(Ui.label("${AboutInfo.APP_NAME} 版本 ${DesktopStore.APP_VERSION}", 13, Ui.TEXT))
-        root.add(Ui.label("开发者：${AboutInfo.DEVELOPER}", 12, Ui.MUTED))
-        root.add(Ui.label("许可证：${AboutInfo.LICENSE_NAME}", 12, Ui.MUTED))
-        root.add(Ui.label("项目主页：${AboutInfo.PROJECT_URL}", 12, Ui.MUTED))
-        root.add(Ui.fullButton("查看许可协议与第三方声明") { showAboutDialog() })
-        root.add(Ui.spacer(8))
-        settingsMessage = Ui.label("", 13, Ui.MUTED)
-        settingsMessage.alignmentX = Component.LEFT_ALIGNMENT
-        root.add(settingsMessage)
-        root.add(Ui.spacer(4))
-        root.add(Ui.fullButton("保存设置", primary = true) { saveSettings() }.apply {
-            maximumSize = Dimension(200, 42)
-            preferredSize = Dimension(160, 42)
-        })
+        val deepStartButton = Ui.button("开始深度诊断（15分钟，仅当前节点）") {
+            val confirm = Ui.showConfirm(
+                this,
+                "将在 15 分钟内每 2 分钟采样一次当前节点（约 256KB/次，预计最多约 2MB 流量），并自动停止。\n" +
+                    "需要先开启“诊断日志”和“深度诊断抓取”。是否继续？",
+                "开始深度诊断",
+            )
+            if (confirm) {
+                Ui.showMessage(this, DesktopController.startDeepDiagnostics(), "深度诊断")
+            }
+        }
+        val deepStopButton = Ui.button("停止深度诊断") {
+            DesktopController.stopDeepDiagnostics()
+            Ui.showMessage(this, "已停止深度诊断", "深度诊断")
+        }
+        val xrayLogButton = Ui.button("查看 Xray 日志") { showXrayLogDialog() }
+        diagButtons.add(exportButton)
+        diagButtons.add(clearButton)
+        diagButtons.add(deepStartButton)
+        diagButtons.add(deepStopButton)
+        diagButtons.add(xrayLogButton)
+        diagnosticsCard.add(diagButtons)
+
+        val aboutCard = Ui.card("关于")
+        aboutCard.add(Ui.wrapText("${AboutInfo.APP_NAME} 版本 ${DesktopStore.APP_VERSION}", 14, Ui.TEXT, bold = true, selectable = true))
+        aboutCard.add(Ui.wrapText("开发者：${AboutInfo.DEVELOPER}", 12, Ui.MUTED, selectable = true))
+        aboutCard.add(Ui.wrapText("许可证：${AboutInfo.LICENSE_NAME}", 12, Ui.MUTED, selectable = true))
+        aboutCard.add(Ui.wrapText("项目主页：${AboutInfo.PROJECT_URL}", 12, Ui.MUTED, selectable = true))
+        aboutCard.add(Ui.spacer(6))
+        aboutCard.add(Ui.button("查看许可协议与第三方声明") { showAboutDialog() })
+
+        val mainGrid = ResponsiveGridPanel(
+            listOf(generalCard, testCard, localProxyCard, aboutCard),
+            minColumnWidth = 340,
+            maxColumns = 2,
+            hgap = 12,
+            vgap = 12,
+        )
+        content.add(mainGrid)
+        content.add(Ui.spacer(10))
+
+        advancedPanel = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
+            isVisible = false
+            add(
+                ResponsiveGridPanel(
+                    listOf(rulesCard, diagnosticsCard),
+                    minColumnWidth = 360,
+                    maxColumns = 2,
+                    hgap = 12,
+                    vgap = 12,
+                ),
+                BorderLayout.CENTER,
+            )
+        }
+        advancedToggle = Ui.toggle("高级选项（分流规则 / 诊断）", false) { selected ->
+            advancedPanel.isVisible = selected
+            advancedToggle.text = if (selected) "收起高级选项" else "高级选项（分流规则 / 诊断）"
+            advancedPanel.parent?.revalidate()
+            advancedPanel.parent?.repaint()
+        }
+        content.add(advancedToggle)
+        content.add(Ui.spacer(6))
+        content.add(advancedPanel)
+
+        val saveBar = JPanel(BorderLayout(12, 0)).apply {
+            isOpaque = true
+            background = Ui.SIDEBAR
+            border = EmptyBorder(10, 24, 12, 24)
+        }
+        settingsMessage = Ui.wrapText("", 13, Ui.MUTED, selectable = false)
+        val saveButton = Ui.button("保存设置", primary = true) { saveSettings() }
+        saveBar.add(settingsMessage, BorderLayout.CENTER)
+        saveBar.add(saveButton, BorderLayout.EAST)
+
+        root.add(Ui.paddedScroll(content), BorderLayout.CENTER)
+        root.add(saveBar, BorderLayout.SOUTH)
         return root
     }
 
     private fun showAboutDialog() {
-        val area = JTextArea(AboutInfo.licenseDialogText(DesktopStore.APP_VERSION), 22, 76).apply {
-            isEditable = false
-            lineWrap = true
-            wrapStyleWord = true
-            caretPosition = 0
+        val scroll = Ui.textAreaReadOnly(
+            AboutInfo.licenseDialogText(DesktopStore.APP_VERSION),
+            lineWrap = true,
+            fontSize = 13,
+            monospace = false,
+        )
+        val dialog = Ui.responsiveDialog(this, "许可协议与第三方声明", scroll, resizable = true, scrollable = false)
+        dialog.isVisible = true
+    }
+
+    private fun showXrayLogDialog() {
+        val chunks = ArrayList<String>()
+        for (name in listOf("xray-run.log", "xray-error.log", "xray-access.log")) {
+            val f = File(DesktopStore.dataDir(), name)
+            if (f.isFile) {
+                val lines = runCatching { f.readLines() }.getOrDefault(emptyList())
+                chunks.add("== $name (${lines.size} lines) ==")
+                chunks.add(lines.takeLast(80).joinToString("\n"))
+            } else {
+                chunks.add("== $name: missing ==")
+            }
         }
-        val scroll = JScrollPane(area).apply {
-            preferredSize = Dimension(760, 460)
-            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_ALWAYS
-            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
-        }
-        JOptionPane.showMessageDialog(this, scroll, "许可协议与第三方声明", JOptionPane.INFORMATION_MESSAGE)
+        val scroll = Ui.textAreaReadOnly(
+            chunks.joinToString("\n"),
+            lineWrap = false,
+            fontSize = 12,
+            monospace = true,
+        )
+        val dialog = Ui.responsiveDialog(this, "Xray 日志", scroll, resizable = true, scrollable = false)
+        dialog.isVisible = true
     }
 
     private fun showCard(name: String) {
         cardLayout.show(centerPanel, name)
-        navButtons.forEach { (k, b) ->
-            b.background = if (k == name) Ui.ACCENT else Ui.CARD
-            b.foreground = if (k == name) Color.WHITE else Ui.TEXT
-        }
+        navButtons.forEach { (k, b) -> b.isSelected = k == name }
         when (name) {
             "订阅管理" -> reloadSubscriptions()
-            "节点与评分" -> reloadNodes()
+            "节点与评分" -> refreshNodesNow()
             "设置" -> loadSettingsUi()
         }
     }
 
     private fun loadSettingsUi() {
+        if (!::setAutoConnect.isInitialized) return
         val p = DesktopStore.loadPrefs()
         setAutoConnect.isSelected = p.autoConnect
         setAutoSelect.isSelected = p.autoSelect
@@ -541,6 +920,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         setGfwUrl.text = p.gfwlistUrl
         setGeositeUrl.text = p.geositeUrl
         setGeoipUrl.text = p.geoipUrl
+        setDirectDomains.text = DirectDomainRules.formatInline(p.directDomains)
+        setDirectDns.text = p.directDnsServer
         setDiagnosticsEnabled.isSelected = p.diagnosticsEnabled
         setDiagnosticsDeepEnabled.isSelected = p.diagnosticsDeepEnabled
         val updated = DesktopStore.getRuleUpdatedAt()
@@ -549,7 +930,9 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         } else {
             "分流规则更新时间：尚未更新（使用内置/安装包规则）"
         }
+        settingsMessage.foreground = Ui.MUTED
         settingsMessage.text = ""
+        settingsMessage.parent?.revalidate()
     }
 
     private fun saveSettings() {
@@ -560,6 +943,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         if (socks !in 1024..65535 || http !in 1024..65535 || socks == http) {
             settingsMessage.foreground = Ui.DANGER
             settingsMessage.text = "端口必须在 1024–65535 之间，且 SOCKS5 与 HTTP 端口不能相同。"
+            settingsMessage.parent?.revalidate()
             return
         }
         val newPrefs = old.copy(
@@ -582,6 +966,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             gfwlistUrl = setGfwUrl.text.trim().ifBlank { old.gfwlistUrl },
             geositeUrl = setGeositeUrl.text.trim().ifBlank { old.geositeUrl },
             geoipUrl = setGeoipUrl.text.trim().ifBlank { old.geoipUrl },
+            directDomains = DirectDomainRules.sanitize(setDirectDomains.text.trim()),
+            directDnsServer = DirectDomainRules.normalizeDnsServer(setDirectDns.text.trim()),
             diagnosticsEnabled = setDiagnosticsEnabled.isSelected,
             diagnosticsDeepEnabled = setDiagnosticsDeepEnabled.isSelected,
             allowActiveCalibration = old.allowActiveCalibration,
@@ -590,11 +976,10 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         )
         DesktopController.savePreferences(newPrefs)
         if (!newPrefs.diagnosticsEnabled) DesktopController.stopDeepDiagnostics()
-        settingsMessage.foreground = Ui.GREEN
-        settingsMessage.text = "设置已保存"
         loadSettingsUi()
         settingsMessage.foreground = Ui.GREEN
         settingsMessage.text = "设置已保存"
+        settingsMessage.parent?.revalidate()
     }
 
     private fun reloadSubscriptions() {
@@ -603,47 +988,82 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val subs = DesktopStore.loadSubscriptions()
         val activeId = DesktopStore.activeSubscription()?.id
         if (subs.isEmpty()) {
-            subsListPanel.add(Ui.hint("还没有订阅，点击上面的“＋ 添加订阅”开始。"))
+            subsListPanel.add(Ui.hintBlock("还没有订阅，点击上面的“＋ 添加订阅”开始。"))
         }
         subs.forEach { sub ->
             val card = Ui.card()
-            val activeMark = if (sub.id == activeId) "【当前】" else if (!sub.enabled) "【已禁用】" else ""
-            val rule = ruleLabel(sub.ruleMode, sub.preserveProviderRules)
-            val extra = if (sub.quotaLimited) " · 省流量模式" else ""
-            card.add(Ui.label("$activeMark${sub.name} · $rule$extra", 16, if (sub.id == activeId) Ui.ACCENT else Ui.TEXT, true))
-            card.add(Ui.label(DesktopController.maskUrl(sub.url), 12, Ui.MUTED))
-            val row1 = JPanel(FlowLayout(FlowLayout.LEFT, 6, 4)).apply { isOpaque = false; alignmentX = Component.LEFT_ALIGNMENT }
-            row1.add(Ui.smallButton(if (sub.id == activeId) "当前订阅" else "设为当前") {
-                if (!sub.enabled) {
-                    JOptionPane.showMessageDialog(this, "请先启用该订阅")
-                } else {
-                    DesktopController.setActiveSubscription(sub.id)
-                    reloadSubscriptions()
-                    reloadNodes()
+            val nameColor = if (sub.id == activeId) Ui.ACCENT else Ui.TEXT
+            card.add(Ui.wrapText(sub.name, 16, nameColor, bold = true, selectable = true))
+            val badges = Ui.flowRow(6)
+            if (sub.id == activeId) badges.add(Ui.badge("当前订阅", Ui.GREEN))
+            if (!sub.enabled) badges.add(Ui.badge("已禁用", Ui.DANGER))
+            if (sub.quotaLimited) badges.add(Ui.badge("省流量", Ui.WARNING))
+            badges.add(Ui.badge(ruleLabel(sub.ruleMode, sub.preserveProviderRules), Ui.ACCENT))
+            card.add(Ui.spacer(4))
+            card.add(badges)
+
+            val masked = DesktopController.maskUrl(sub.url)
+            val shown = Ui.truncateMiddle(masked, 72)
+            val urlArea = Ui.wrapText(shown, 12, Ui.MUTED, selectable = true)
+            urlArea.toolTipText = masked
+            card.add(Ui.spacer(4))
+            card.add(urlArea)
+            card.add(Ui.spacer(6))
+
+            val ops = Ui.flowRow(6)
+            val currentButton = Ui.smallButton(if (sub.id == activeId) "当前订阅" else "设为当前") {
+                if (sub.id != activeId) {
+                    if (!sub.enabled) {
+                        Ui.showMessage(this, "请先启用该订阅", "切换订阅")
+                    } else {
+                        DesktopController.setActiveSubscription(sub.id)
+                        reloadSubscriptions()
+                        reloadNodes()
+                    }
                 }
-            })
-            row1.add(Ui.smallButton("刷新节点") {
+            }.apply {
+                if (sub.id == activeId) isEnabled = false
+            }
+            val refreshButton = Ui.smallButton("刷新节点") {
                 DesktopController.refreshSubscription(sub.id, notifyIfRunning = true)
-            })
-            row1.add(Ui.smallButton("全量刷新") {
-                DesktopController.refreshSubscription(sub.id, notifyIfRunning = true, fullScan = true)
-            })
-            row1.add(Ui.smallButton("编辑") { showSubscriptionDialog(sub) })
-            row1.add(Ui.smallButton(if (sub.enabled) "禁用" else "启用") {
-                DesktopController.setSubscriptionEnabled(sub, !sub.enabled)
-                reloadSubscriptions()
-                reloadNodes()
-            })
-            row1.add(Ui.smallButton("删除") {
-                val confirm = JOptionPane.showConfirmDialog(this, "确定删除 ${sub.name} 吗？", "删除订阅", JOptionPane.OK_CANCEL_OPTION)
-                if (confirm == JOptionPane.OK_OPTION) {
-                    DesktopController.deleteSubscription(sub.id)
+            }
+            val popup = JPopupMenu()
+            val fullItem = JMenuItem("全量刷新").apply {
+                addActionListener {
+                    DesktopController.refreshSubscription(sub.id, notifyIfRunning = true, fullScan = true)
+                }
+            }
+            val editItem = JMenuItem("编辑").apply {
+                addActionListener { showSubscriptionDialog(sub) }
+            }
+            val toggleEnabledItem = JMenuItem(if (sub.enabled) "禁用" else "启用").apply {
+                addActionListener {
+                    DesktopController.setSubscriptionEnabled(sub, !sub.enabled)
                     reloadSubscriptions()
                     reloadNodes()
                 }
-            })
-            card.add(row1)
-            card.maximumSize = Dimension(Int.MAX_VALUE, card.preferredSize.height)
+            }
+            val deleteItem = JMenuItem("删除").apply {
+                foreground = Ui.DANGER
+                addActionListener {
+                    if (Ui.showConfirm(this@MainWindow, "确定删除订阅“${sub.name}”吗？此操作不可撤销。", "删除订阅")) {
+                        DesktopController.deleteSubscription(sub.id)
+                        reloadSubscriptions()
+                        reloadNodes()
+                    }
+                }
+            }
+            popup.add(fullItem)
+            popup.add(editItem)
+            popup.add(toggleEnabledItem)
+            popup.addSeparator()
+            popup.add(deleteItem)
+            val moreButton = Ui.smallButton("更多 ▾") {}
+            moreButton.addActionListener { popup.show(moreButton, 0, moreButton.height) }
+            ops.add(currentButton)
+            ops.add(refreshButton)
+            ops.add(moreButton)
+            card.add(ops)
             subsListPanel.add(card)
             subsListPanel.add(Ui.spacer(10))
         }
@@ -653,27 +1073,26 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
 
     private fun ruleLabel(mode: RuleMode, preserve: Boolean): String = when {
         mode == RuleMode.GFWLIST_GEOSITE -> "智能分流"
-        preserve -> "订阅规则"
+        preserve -> "订阅自带规则"
         else -> "全部走代理"
     }
 
-    private fun showSubscriptionDialog(existing: com.vapk.core.model.SubscriptionConfig?) {
-        val dialog = JDialog(this, if (existing == null) "添加订阅" else "编辑订阅", true)
-        dialog.defaultCloseOperation = JDialog.DISPOSE_ON_CLOSE
-        val form = Ui.panel().apply { border = EmptyBorder(16, 18, 8, 18) }
-        form.add(Ui.hint("不知道选什么就保持默认，填好订阅链接后点“保存”即可。"))
+    private fun showSubscriptionDialog(existing: SubscriptionConfig?) {
+        val form = Ui.panel()
+        form.add(Ui.hintBlock("不知道选什么就保持默认，填好订阅链接后点“保存”即可。"))
+        form.add(Ui.spacer(6))
 
         val nameField = Ui.field(existing?.name ?: "")
-        val urlField = Ui.field(existing?.url ?: "")
-        form.add(Ui.label("名称", 13, Ui.TEXT, true))
         nameField.toolTipText = "给订阅起个名字，例如：我的订阅"
-        form.add(nameField)
-        form.add(Ui.label("订阅链接", 13, Ui.TEXT, true))
+        val urlField = Ui.field(existing?.url ?: "")
         urlField.toolTipText = "把服务商提供的订阅链接粘贴到这里"
-        form.add(urlField)
-        form.add(Ui.hint("保存后会自动刷新并连接，无需再手动测速。"))
+        val basicCard = Ui.card("基础信息")
+        basicCard.add(Ui.fieldBlock("名称", nameField, "给订阅起个名字，例如：我的订阅"))
+        basicCard.add(Ui.spacer(6))
+        basicCard.add(Ui.fieldBlock("订阅链接", urlField, "保存后会自动刷新并连接，无需再手动测速。"))
+        form.add(basicCard)
+        form.add(Ui.spacer(8))
 
-        form.add(Ui.label("分流规则", 13, Ui.TEXT, true))
         val ruleOptions = listOf("智能分流（推荐）", "使用订阅自带规则", "全部走代理")
         val initialRule = when {
             existing == null -> 0
@@ -682,9 +1101,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             else -> 2
         }
         val ruleCombo = Ui.combo(ruleOptions, initialRule)
-        val ruleDesc = Ui.textArea("")
-        ruleDesc.rows = 2
-        ruleDesc.maximumSize = Dimension(Int.MAX_VALUE, 56)
+        val ruleDesc = Ui.wrapText("", 12, Ui.MUTED, selectable = false)
         fun updateRuleDesc(pos: Int) {
             ruleDesc.text = when (pos) {
                 0 -> "国内网站直连，国外网站自动走代理。不知道选哪个就保持这个。"
@@ -693,53 +1110,83 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             }
         }
         updateRuleDesc(initialRule)
-        ruleCombo.addActionListener { updateRuleDesc(ruleCombo.selectedIndex) }
-        form.add(ruleCombo)
-        form.add(ruleDesc)
-        form.add(Ui.spacer(4))
+        ruleCombo.addActionListener {
+            updateRuleDesc(ruleCombo.selectedIndex)
+            form.revalidate()
+        }
+        val ruleCard = Ui.card("分流规则")
+        ruleCard.add(ruleCombo)
+        ruleCard.add(Ui.spacer(4))
+        ruleCard.add(ruleDesc)
+        form.add(ruleCard)
+        form.add(Ui.spacer(8))
 
         val advanced = Ui.panel().apply { isVisible = false }
         val refreshField = Ui.field((existing?.refreshCount ?: 1).toString())
         val quotaCheck = Ui.checkBox("这是按流量计费的订阅（省流量模式）", existing?.quotaLimited ?: false)
         val budgetField = Ui.field((existing?.dailyTestBudgetMb ?: 100).toString())
-        val quotaPanel = Ui.panel()
-        quotaPanel.add(Ui.fieldBlock("每日测速流量上限（MB）", budgetField, "省流量模式下，每天用于测速的流量上限，默认 100 MB；刷新周期以设置中的自动刷新间隔为准。"))
-        quotaPanel.isVisible = quotaCheck.isSelected
+        val quotaPanel = Ui.panel().apply { isVisible = quotaCheck.isSelected }
+        quotaPanel.add(
+            Ui.fieldBlock(
+                "每日测速流量上限（MB）",
+                budgetField,
+                "省流量模式下，每天用于测速的流量上限，默认 100 MB；刷新周期以设置中的自动刷新间隔为准。",
+            ),
+        )
         quotaCheck.addActionListener {
             quotaPanel.isVisible = quotaCheck.isSelected
             advanced.revalidate()
             advanced.repaint()
         }
-        advanced.add(Ui.fieldBlock("刷新次数", refreshField, "每轮向服务商请求的次数。优选池会保留历史最优节点并逐轮合并测试，一般保持 1 即可。"))
+        advanced.add(
+            Ui.fieldBlock(
+                "刷新次数",
+                refreshField,
+                "每轮向服务商请求的次数。优选池会保留历史最优节点并逐轮合并测试，一般保持 1 即可。",
+            ),
+        )
         advanced.add(Ui.spacer(4))
         advanced.add(quotaCheck)
-        advanced.add(Ui.hint("开启后会降低刷新/测速频率并受每日测速预算保护，更省流量；没有流量限制的订阅不要开启。拉取周期在“设置”里统一控制。"))
+        advanced.add(Ui.hintBlock("开启后会降低刷新/测速频率并受每日测速预算保护，更省流量；没有流量限制的订阅不要开启。拉取周期在“设置”里统一控制。"))
         advanced.add(quotaPanel)
-
-        val advancedToggle = Ui.checkBox("更多选项（一般不用改）")
-        advancedToggle.addActionListener {
-            advanced.isVisible = advancedToggle.isSelected
+        val advancedToggle = Ui.toggle("更多选项（一般不用改）", false) { selected ->
+            advanced.isVisible = selected
             form.revalidate()
             form.repaint()
         }
         form.add(advancedToggle)
+        form.add(Ui.spacer(4))
         form.add(advanced)
 
-        val buttons = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 8)).apply { isOpaque = false }
-        val cancel = Ui.button("取消") { dialog.dispose() }
+        val buttons = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 8)).apply {
+            isOpaque = true
+            background = Ui.BG
+            border = EmptyBorder(0, 16, 4, 16)
+        }
+        var dialogRef: JDialog? = null
+        val cancel = Ui.button("取消") { dialogRef?.dispose() }
         val save = Ui.button(if (existing == null) "保存并连接" else "保存", primary = true) {
             val name = nameField.text.trim().ifBlank { "订阅" }
             val url = urlField.text.trim()
             if (url.isBlank()) {
-                JOptionPane.showMessageDialog(dialog, "请先填写订阅链接")
+                Ui.showMessage(dialogRef ?: this@MainWindow, "请先填写订阅链接", "保存订阅")
                 return@button
             }
             val ruleMode: RuleMode
             val preserve: Boolean
             when (ruleCombo.selectedIndex) {
-                1 -> { ruleMode = RuleMode.EDGETUNNEL_BUILTIN; preserve = true }
-                2 -> { ruleMode = RuleMode.CUSTOM; preserve = false }
-                else -> { ruleMode = RuleMode.GFWLIST_GEOSITE; preserve = true }
+                1 -> {
+                    ruleMode = RuleMode.EDGETUNNEL_BUILTIN
+                    preserve = true
+                }
+                2 -> {
+                    ruleMode = RuleMode.CUSTOM
+                    preserve = false
+                }
+                else -> {
+                    ruleMode = RuleMode.GFWLIST_GEOSITE
+                    preserve = true
+                }
             }
             val config = (existing ?: DesktopStore.newSubscription(name, url)).copy(
                 name = name,
@@ -754,44 +1201,69 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                 preserveProviderRules = preserve,
             )
             DesktopController.saveSubscription(config, existing == null)
-            dialog.dispose()
+            dialogRef?.dispose()
             reloadSubscriptions()
             reloadNodes()
         }
         buttons.add(cancel)
         buttons.add(save)
 
-        val scroll = JScrollPane(form).apply {
-            border = null
-            viewport.background = Ui.BG
+        val root = JPanel(BorderLayout()).apply {
+            isOpaque = true
             background = Ui.BG
-            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         }
-        dialog.contentPane.background = Ui.BG
-        dialog.add(scroll, BorderLayout.CENTER)
-        dialog.add(buttons, BorderLayout.SOUTH)
-        dialog.setSize(620, 640)
-        dialog.setLocationRelativeTo(this)
+        root.add(Ui.paddedScroll(form, Insets(16, 18, 12, 18)), BorderLayout.CENTER)
+        root.add(buttons, BorderLayout.SOUTH)
+        val dialog = Ui.responsiveDialog(
+            this,
+            if (existing == null) "添加订阅" else "编辑订阅",
+            root,
+            resizable = true,
+            scrollable = false,
+        )
+        dialogRef = dialog
         dialog.isVisible = true
     }
 
     private fun reloadNodes() {
-        if (!::nodesListPanel.isInitialized) return
-        val sub = DesktopStore.activeSubscription()
+        scheduleNodesRefresh()
+    }
+
+    private fun scheduleNodesRefresh(delayMs: Int = 120) {
+        if (!::nodeListPanel.isInitialized) return
+        nodesRefreshTimer?.stop()
+        nodesRefreshTimer = Timer(delayMs) { _ ->
+            nodesRefreshTimer = null
+            if (isDisplayable) refreshNodesNow()
+        }.apply {
+            isRepeats = false
+            start()
+        }
+    }
+
+    private fun refreshNodesNow() {
+        if (!::nodesSummary.isInitialized) return
         val prefs = DesktopStore.loadPrefs()
-        val pool = sub?.let { DesktopStore.loadPool(it.id) }
-        val scores = sub?.let { DesktopStore.loadScores(it.id) }.orEmpty()
-        val state = DesktopRuntime.state()
-        val currentKey = state.activeNodeKey ?: DesktopStore.getManualNodeKey(sub?.id.orEmpty())
-        nodesListPanel.removeAll()
+        if (::autoButton.isInitialized) {
+            autoButton.isSelected = prefs.autoSelect
+            autoButton.text = if (prefs.autoSelect) {
+                "自动选择：开（速度优先）"
+            } else {
+                "自动选择：关（手动锁定中）"
+            }
+            nodesToolbar.revalidate()
+        }
+        val sub = DesktopStore.activeSubscription()
         if (sub == null) {
-            nodesHeader.text = "当前没有订阅"
-            autoButton.text = "自动选择：${if (prefs.autoSelect) "开" else "关"}"
-            nodesListPanel.add(Ui.hint("请先到“订阅管理”添加订阅。"))
-            nodesListPanel.revalidate()
-            nodesListPanel.repaint()
+            nodesSummary.text = "当前没有订阅\n请先到“订阅管理”添加订阅。"
+            updateCountBadges(0, 0, 0, 0, 0, 0)
+            nodeListPanel.updateData(null, System.currentTimeMillis())
             return
         }
+        val pool = DesktopStore.loadPool(sub.id)
+        val scores = DesktopStore.loadScores(sub.id).orEmpty()
+        val state = DesktopRuntime.state()
+        val currentKey = state.activeNodeKey ?: DesktopStore.getManualNodeKey(sub.id)
         val snapshot = runCatching {
             DesktopStore.schedulerStateStore().loadSchedulerSnapshot(sub.id, DesktopStore.currentProfileId())
         }.getOrNull()
@@ -808,184 +1280,170 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val summary = catalog.summary
         val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
         val currentEntry = catalog.items(NodeDisplayGroup.POOL).firstOrNull { it.active || it.nodeKey == currentKey }
-        val currentName = currentEntry?.node?.name ?: "未选择"
+        val currentName = currentEntry?.node?.name ?: state.activeNodeName.ifBlank { "未选择" }
         val healthText = when {
             !state.running -> "未连接"
             state.lastHealthHealthy -> "健康正常"
             else -> "健康异常（等待复检/回退）"
         }
-        nodesHeader.text = "<html><b>${escapeHtml(sub.name)}</b> · $modeText · 当前节点：${escapeHtml(currentName)}<br>" +
-            "进池 ${summary.poolCount} · 待测 ${summary.admittedCount} · 待筛选 ${summary.pendingCount} · " +
-            "已测候选 ${summary.testedCount} · 未测 ${summary.untestedCount} · 候选合计 ${summary.totalCandidates}<br>" +
-            "连接：${if (state.running) "已连接" else "未连接"} · 当前健康：$healthText</html>"
-        nodesHeader.font = Ui.font(13)
-        autoButton.text = if (prefs.autoSelect) "自动选择：开（速度优先）" else "自动选择：关（手动锁定中）"
+        nodesSummary.text = "订阅：${sub.name} · 模式：$modeText · 当前节点：$currentName\n" +
+            "连接：${if (state.running) "已连接" else "未连接"} · 当前健康：$healthText"
+        nodesSummary.parent?.revalidate()
+        updateCountBadges(
+            summary.poolCount,
+            summary.admittedCount,
+            summary.pendingCount,
+            summary.testedCount,
+            summary.untestedCount,
+            summary.totalCandidates,
+        )
+        nodeListPanel.updateData(catalog, nowMs)
+
         val poolItems = catalog.items(NodeDisplayGroup.POOL)
-        if (poolItems.isEmpty() && summary.totalCandidates == 0) {
-            nodesListPanel.add(Ui.hint("暂无节点，请先刷新订阅。"))
-        } else {
-            val pendingGeoIps = LinkedHashSet<String>()
-            for (group in NodeDisplayGroup.values()) {
-                val items = catalog.items(group)
-                nodesListPanel.add(Ui.spacer(8))
-                nodesListPanel.add(Ui.label("${group.title}（${items.size}）", 16, Ui.ACCENT, true))
-                if (items.isEmpty()) {
-                    nodesListPanel.add(Ui.hint("暂无"))
-                    continue
-                }
-                items.forEach { item ->
-                    val isPool = group == NodeDisplayGroup.POOL
-                    val quarantined = item.quarantineUntilMs > nowMs
-                    val grade = item.label.ifBlank { if (item.lastTestedAtMs > 0L) "--" else "未测" }
-                    val title = buildString {
-                        if (item.active) append("● ")
-                        else if (isPool) append("#${item.poolRank ?: 0} ")
-                        else append("· ")
-                        if (item.active) append("[当前] ")
-                        else if (isPool) append("[优选池] ")
-                        append("[$grade]  ")
-                        append(item.node.name)
-                        if (item.stable) append(" [稳定]")
-                        if (item.manualLocked) append(" [手动]")
-                    }
-                    val decisionAt = item.lastDecisionAtMs.takeIf { it > 0L } ?: item.sampledAtMs
-                    val statusLine = buildString {
-                        append("状态：${item.status}")
-                        if (item.detail.isNotBlank()) append("（${item.detail}）")
-                        append(" · 测速时间：${formatNodeTime(decisionAt)}")
-                        if (quarantined) append(" · 隔离至 ${formatNodeTime(item.quarantineUntilMs)}")
-                        if (item.retestAfterMs > nowMs) append(" · 复测等待至 ${formatNodeTime(item.retestAfterMs)}")
-                    }
-                    val rankingLine = when {
-                        item.rankingSampleCount > 0 -> {
-                            val rankSpeed = if (item.rankingSpeedMbps > 0.0) {
-                                "${formatSpeedMbps(item.rankingSpeedMbps)} Mbps"
-                            } else {
-                                "--"
-                            }
-                            "调度排名：$rankSpeed（${item.rankingSampleCount} 样本，更新 ${formatNodeTime(item.rankingUpdatedAtMs)}）"
-                        }
-                        item.rankingSpeedMbps > 0.0 ->
-                            "历史速度 ${formatSpeedMbps(item.rankingSpeedMbps)} Mbps（无有效排名样本）"
-                        else -> "调度排名：--（无有效排名样本）"
-                    }
-                    val decisionSpeed = item.lastDecisionSpeedMbps.takeIf { it > 0.0 } ?: item.speedMbps
-                    val decisionLatency = item.lastDecisionLatencyMs.takeIf { it > 0L } ?: item.latencyMs
-                    val decisionLabel = item.lastDecisionLabel.ifBlank { item.label }.ifBlank { "--" }
-                    val decisionLine = buildString {
-                        append("最近决策：[$decisionLabel] ")
-                        append(if (decisionSpeed > 0.0) "${formatSpeedMbps(decisionSpeed)} Mbps" else "--")
-                        append(" · ${if (decisionLatency > 0L) "${decisionLatency} ms" else "--"}")
-                        append("（${sampleKindLabel(item.lastDecisionKind)} · ${formatSampleBytes(item.lastDecisionSampleBytes)}")
-                        append(" · ${formatNodeTime(decisionAt)}）")
-                        if (item.lastDecisionStale) append(" [历史样本]")
-                    }
-                    val sourceLabel = nodeSourceLabel(item.source)
-                    val metricLines = ArrayList<String>()
-                    metricLines.add(statusLine)
-                    metricLines.add(rankingLine)
-                    metricLines.add(decisionLine)
-                    if (item.active && item.activeRefSpeedMbps != null) {
-                        metricLines.add(
-                            "当前基准：${formatSpeedMbps(item.activeRefSpeedMbps ?: 0.0)} Mbps" +
-                                "（${activeRefSourceLabel(item.activeRefSource)} · ${formatNodeTime(item.activeRefMeasuredAtMs)}）",
-                        )
-                    }
-                    metricLines.add(
-                        "绝对评分参考：${item.label.ifBlank { "-" }} ${formatScore(item.scoreValue)}（仅展示，不参与调度）",
-                    )
-                    val endpoint = "${item.node.server}:${item.node.port}"
-                    val detailLine = if (isPool) {
-                        val cachedRegion = DesktopLocationServices.ipLocation.cached(item.node.server)
-                        if (cachedRegion == null) pendingGeoIps.add(item.node.server)
-                        val region = cachedRegion ?: "查询中..."
-                        val exitCached = DesktopLocationServices.exitRegion.cached(item.node)
-                        val regionExit = exitCached?.label
-                            ?: if (DesktopLocationServices.exitRegion.isRunning()) "检测中..." else "未检测"
-                        "出口：$regionExit | 节点IP：$region · $endpoint · 来源：$sourceLabel"
-                    } else {
-                        "节点：$endpoint · 来源：$sourceLabel"
-                    }
-                    metricLines.add(detailLine)
-                    val titleColor = when {
-                        item.active -> "#7ADFA0"
-                        quarantined -> "#E06C75"
-                        else -> "#F2F5F8"
-                    }
-                    val detailHtml = metricLines.joinToString("<br>") { escapeHtml(it) }
-                    val html = "<html><b><span style='font-size:15px;color:$titleColor;'>${escapeHtml(title)}</span></b><br>" +
-                        "<span style='font-size:11px;color:#AAB6C3;'>$detailHtml</span></html>"
-                    val card = Ui.nodeCard(html, onClick = if (isPool) {
-                        {
-                            DesktopController.selectNode(item.nodeKey)
-                            reloadNodes()
-                        }
-                    } else null)
-                    val cardHeight = (50 + metricLines.size * 16).coerceAtLeast(92)
-                    card.maximumSize = Dimension(Int.MAX_VALUE, cardHeight)
-                    card.preferredSize = Dimension(0, cardHeight)
-                    nodesListPanel.add(card)
-                    nodesListPanel.add(Ui.spacer(6))
-                }
-            }
-            val poolNodes = poolItems.map { it.node }
-            if (pendingGeoIps.isNotEmpty()) {
-                DesktopLocationServices.ipLocation.resolveAsync(pendingGeoIps) {
-                    SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
-                }
-            }
-            if (poolNodes.isNotEmpty()) {
-                DesktopLocationServices.exitRegion.detectAsync(poolNodes, forceRefresh = false) {
-                    SwingUtilities.invokeLater { if (isDisplayable) reloadNodes() }
-                }
+        val pendingGeoIps = LinkedHashSet<String>()
+        for (item in poolItems) {
+            if (DesktopLocationServices.ipLocation.cached(item.node.server) == null) {
+                pendingGeoIps.add(item.node.server)
             }
         }
-        nodesListPanel.revalidate()
-        nodesListPanel.repaint()
+        if (pendingGeoIps.isNotEmpty()) {
+            DesktopLocationServices.ipLocation.resolveAsync(pendingGeoIps) {
+                SwingUtilities.invokeLater { if (isDisplayable) scheduleNodesRefresh() }
+            }
+        }
+        val poolNodes = poolItems.map { it.node }
+        if (poolNodes.isNotEmpty()) {
+            DesktopLocationServices.exitRegion.detectAsync(poolNodes, forceRefresh = false) {
+                SwingUtilities.invokeLater { if (isDisplayable) scheduleNodesRefresh() }
+            }
+        }
     }
 
-    private fun formatNodeTime(ms: Long): String {
-        if (ms <= 0L) return "--"
-        val now = java.util.Calendar.getInstance()
-        val then = java.util.Calendar.getInstance().apply { timeInMillis = ms }
-        val sameDay = now.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
-            now.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
-        val pattern = if (sameDay) "HH:mm:ss" else "MM-dd HH:mm"
-        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms))
+    private fun updateCountBadges(
+        pool: Int,
+        admitted: Int,
+        pending: Int,
+        tested: Int,
+        untested: Int,
+        total: Int,
+    ) {
+        poolBadge.text = "进池 $pool"
+        admittedBadge.text = "待测 $admitted"
+        pendingBadge.text = "待筛选 $pending"
+        testedBadge.text = "已测 $tested"
+        untestedBadge.text = "未测 $untested"
+        totalBadge.text = "合计 $total"
+        nodesCountsRow.revalidate()
+        nodesCountsRow.repaint()
     }
 
-    private fun formatSpeedMbps(value: Double): String = String.format(Locale.US, "%.1f", value)
+    private fun showNodeDetailDialog(item: NodeDisplayItem) {
+        val now = System.currentTimeMillis()
+        val extra = NodeDisplayText.detailExtra(item)
+        val decisionAt = item.lastDecisionAtMs.takeIf { it > 0L } ?: item.sampledAtMs
+        val decisionSpeed = item.lastDecisionSpeedMbps.takeIf { it > 0.0 } ?: item.speedMbps
+        val decisionLatency = item.lastDecisionLatencyMs.takeIf { it > 0L } ?: item.latencyMs
+        val decisionLabel = item.lastDecisionLabel.ifBlank { item.label }.ifBlank { "--" }
+        val rankingUpdated = item.rankingUpdatedAtMs.takeIf { it > 0L }
+            ?: item.lastTestedAtMs.takeIf { it > 0L }
+            ?: item.sampledAtMs
+        val speedText = if (item.rankingSpeedMbps > 0.0) "${NodeUiFormat.speedMbps(item.rankingSpeedMbps)} Mbps" else "--"
+        val rankingText = if (item.rankingSampleCount > 0) {
+            "$speedText（${item.rankingSampleCount} 样本，更新 ${NodeUiFormat.nodeTime(rankingUpdated)}）"
+        } else if (item.rankingSpeedMbps > 0.0) {
+            "历史速度 $speedText（无有效排名样本，更新 ${NodeUiFormat.nodeTime(rankingUpdated)}）"
+        } else {
+            "无有效排名样本"
+        }
+        val decisionText = buildString {
+            append("[$decisionLabel] ")
+            append(if (decisionSpeed > 0.0) "${NodeUiFormat.speedMbps(decisionSpeed)} Mbps" else "--")
+            append(" · ${if (decisionLatency > 0L) "$decisionLatency ms" else "--"}")
+            append("（${NodeUiFormat.sampleKindLabel(item.lastDecisionKind)}")
+            append(" · ${NodeUiFormat.sampleBytes(item.lastDecisionSampleBytes)}")
+            append(" · ${NodeUiFormat.nodeTime(decisionAt)}）")
+            if (item.lastDecisionStale) append(" [历史样本]")
+        }
+        val activeRefText = item.activeRefSpeedMbps?.let { refSpeed ->
+            "${NodeUiFormat.speedMbps(refSpeed)} Mbps（${NodeUiFormat.activeRefSourceLabel(item.activeRefSource)}" +
+                " · ${NodeUiFormat.nodeTime(item.activeRefMeasuredAtMs)}）"
+        } ?: if (item.active) "暂无当前基准" else "无（仅当前节点提供）"
+        val exitCached = DesktopLocationServices.exitRegion.cached(item.node)
+        val ipCached = DesktopLocationServices.ipLocation.cached(item.node.server)
+        val exitText = buildString {
+            append("出口：")
+            append(exitCached?.label ?: if (DesktopLocationServices.exitRegion.isRunning()) "检测中..." else "未检测")
+            if (!exitCached?.ip.isNullOrBlank()) append("（${exitCached?.ip}）")
+            append(" · 节点 IP 归属：")
+            append(ipCached ?: "查询中...")
+        }
+        val quarantineParts = ArrayList<String>()
+        if (item.quarantineUntilMs > now) {
+            quarantineParts.add("隔离至 ${NodeUiFormat.nodeTime(item.quarantineUntilMs)}")
+        } else if (item.quarantineUntilMs > 0L) {
+            quarantineParts.add("隔离已结束")
+        }
+        if (item.retestAfterMs > now) {
+            quarantineParts.add("复测等待至 ${NodeUiFormat.nodeTime(item.retestAfterMs)}")
+        }
+        if (item.screenedLatencyMs != null) {
+            quarantineParts.add("延迟筛选 ${item.screenedLatencyMs} ms")
+        }
+        val quarantineText = quarantineParts.joinToString(" · ").ifBlank { "无" }
+        val endpoint = "${item.node.server}:${item.node.port}"
 
-    private fun formatScore(value: Double): String = String.format(Locale.US, "%.1f", value)
+        val fields = listOf(
+            "节点名称" to item.node.name.ifBlank { endpoint },
+            "状态" to item.status,
+            "附加详情" to extra.ifBlank { "—" },
+            "所属分组" to item.group.title,
+            "调度排名" to rankingText,
+            "最近决策" to decisionText,
+            "当前基准（activeRef）" to activeRefText,
+            "绝对评分参考" to "${item.label.ifBlank { "-" }} ${NodeUiFormat.score(item.scoreValue)}（仅展示，不参与调度）",
+            "端点 / 来源" to "$endpoint · 来源：${NodeUiFormat.nodeSourceLabel(item.source)}",
+            "出口 / 节点 IP（如可得）" to exitText,
+            "隔离 / 复测" to quarantineText,
+        )
 
-    private fun formatSampleBytes(bytes: Long): String = when {
-        bytes <= 0L -> "--"
-        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MiB", bytes / (1024.0 * 1024.0))
-        bytes >= 1024L -> "${bytes / 1024L} KB"
-        else -> "$bytes B"
+        val content = Ui.panel()
+        val copyText = buildString {
+            fields.forEach { (title, value) -> append("$title：$value\n") }
+        }
+        var dialogRef: JDialog? = null
+        val copyRow = Ui.flowRow(8)
+        var copyButtonRef: JButton? = null
+        val copyButton = Ui.button("复制全部详情") {
+            runCatching {
+                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(copyText), null)
+                copyButtonRef?.text = "已复制"
+            }
+        }
+        copyButtonRef = copyButton
+        val closeButton = Ui.button("关闭") { dialogRef?.dispose() }
+        copyRow.add(copyButton)
+        copyRow.add(closeButton)
+        content.add(copyRow)
+        content.add(Ui.spacer(8))
+        fields.forEach { (title, value) ->
+            content.add(Ui.label(title, 13, Ui.MUTED, true))
+            content.add(Ui.wrapText(value, 13, Ui.TEXT, selectable = true))
+            content.add(Ui.spacer(8))
+        }
+        val dialog = Ui.responsiveDialog(this, "节点详情", content)
+        dialogRef = dialog
+        dialog.isVisible = true
     }
 
-    private fun sampleKindLabel(kind: SampleKind?): String = when (kind) {
-        null -> "历史记录"
-        SampleKind.ROUTINE -> "ROUTINE 256KB"
-        SampleKind.CONFIRM -> "CONFIRM 1MiB"
-        SampleKind.ACTIVE_CALIBRATION -> "CALIBRATION"
-        SampleKind.DEEP_DIAGNOSTIC -> "DEEP_DIAGNOSTIC"
-        SampleKind.LATENCY_SCREEN -> "LATENCY_SCREEN"
-        SampleKind.LATENCY_SLOT -> "LATENCY_SLOT"
-    }
-
-    private fun activeRefSourceLabel(source: ActiveRefSource?): String = source?.name ?: "--"
-
-    private fun nodeSourceLabel(source: NodeSource?): String = when (source) {
-        NodeSource.FRESH -> "新订阅"
-        NodeSource.ACTIVE -> "历史活跃"
-        NodeSource.LEGACY -> "历史"
-        NodeSource.SCREENED_PENDING -> "延迟筛选"
-        NodeSource.HISTORICAL -> "历史候选"
-        NodeSource.CATALOG -> "节点目录"
-        NodeSource.SEED -> "种子"
-        null -> "未知"
+    private fun taskStatusText(state: DesktopState): String {
+        val current = if (state.updateRunning) {
+            state.updateCurrent.ifBlank { state.updateStatus }.ifBlank { "执行中..." }
+        } else {
+            "空闲"
+        }
+        val previous = state.updatePrevious.ifBlank { "暂无已完成任务" }
+        val detail = state.updateDetail.ifBlank { "调度：等待任务" }
+        return "后台任务：$current\n上一条：$previous\n$detail"
     }
 
     override fun onStateChanged(state: DesktopState) {
@@ -993,6 +1451,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             renderState(state)
             val structureChanged = (lastUpdateRunning && !state.updateRunning) ||
                 lastNodeKey != state.activeNodeKey || lastRunning != state.running || lastSubId != state.subscriptionId
+            val healthChanged = lastHealthHealthy != state.lastHealthHealthy
             val activeMetricsChanged = lastActiveLabel != state.activeLabel ||
                 lastActiveSpeedMbps != state.activeSpeedMbps ||
                 lastActiveLatencyMs != state.activeLatencyMs ||
@@ -1004,6 +1463,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             lastUpdateRunning = state.updateRunning
             lastNodeKey = state.activeNodeKey
             lastRunning = state.running
+            lastHealthHealthy = state.lastHealthHealthy
             lastSubId = state.subscriptionId
             lastActiveLabel = state.activeLabel
             lastActiveSpeedMbps = state.activeSpeedMbps
@@ -1016,40 +1476,58 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             if (structureChanged) {
                 reloadSubscriptions()
                 reloadNodes()
-            } else if (activeMetricsChanged) {
+            } else if (activeMetricsChanged || healthChanged) {
                 reloadNodes()
             }
         }
     }
 
-    private fun renderState(state: DesktopState) {        if (!::statusLabel.isInitialized) return
+    private fun renderState(state: DesktopState) {
+        if (!::statusLabel.isInitialized) return
         statusLabel.text = when {
             state.running -> "● 已连接"
             state.connecting -> "◌ 连接中..."
             else -> "○ ${state.statusText}"
         }
-        statusLabel.foreground = if (state.running) Ui.GREEN else Ui.ACCENT
+        statusLabel.foreground = when {
+            state.running -> Ui.GREEN
+            state.connecting -> Ui.WARNING
+            else -> Ui.ACCENT
+        }
         subLabel.text = "当前订阅：${state.subscriptionName.ifBlank { "无" }}"
         val endpoint = if (state.activeServer.isNotBlank()) "（${state.activeServer}:${state.activePort}）" else ""
         nodeLabel.text = if (state.activeNodeName.isBlank()) "当前节点：未选择" else "当前节点：${state.activeNodeName}$endpoint"
-        val speed = if (state.activeSpeedMbps > 0) String.format(Locale.US, "%.1f Mbps", state.activeSpeedMbps) else "--"
-        val latency = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
-        val rankingText = when {
-            state.activeRankingSpeedMbps <= 0.0 && state.activeRankingSampleCount <= 0 -> "--"
-            state.activeRankingSampleCount > 0 -> {
-                val rankSpeed = if (state.activeRankingSpeedMbps > 0.0) {
-                    "${formatSpeedMbps(state.activeRankingSpeedMbps)} Mbps"
-                } else "--"
-                "$rankSpeed（${state.activeRankingSampleCount} 样本）"
-            }
-            else -> "${formatSpeedMbps(state.activeRankingSpeedMbps)} Mbps（无有效排名样本）"
+
+        val prefs = DesktopStore.loadPrefs()
+        val mode = if (prefs.autoSelect) "自动选择" else "手动锁定"
+        homeNodeNameLabel.text = if (state.activeNodeName.isBlank()) "未选择" else state.activeNodeName
+        homeNodeEndpointLabel.text = if (state.activeServer.isBlank()) "端点：--" else "端点：${state.activeServer}:${state.activePort}"
+        homeNodeModeLabel.text = "模式：$mode"
+
+        val rankSpeed = state.activeRankingSpeedMbps
+        val rankSamples = state.activeRankingSampleCount
+        rankingSpeedLabel.text = when {
+            rankSpeed > 0.0 -> "${NodeUiFormat.speedMbps(rankSpeed)} Mbps"
+            rankSamples > 0 -> "--"
+            else -> "--"
         }
+        rankingSpeedLabel.foreground = if (rankSpeed > 0.0 && rankSamples > 0) Ui.TEXT else Ui.MUTED
+        rankingSampleLabel.text = when {
+            rankSamples > 0 -> "样本数：$rankSamples"
+            rankSpeed > 0.0 -> "无有效排名样本"
+            else -> "样本数：0"
+        }
+
         val refText = state.activeRefSpeedMbps?.let { refSpeed ->
-            "${formatSpeedMbps(refSpeed)} Mbps（${activeRefSourceLabel(state.activeRefSource)} · ${formatNodeTime(state.activeRefMeasuredAtMs)}）"
+            "${NodeUiFormat.speedMbps(refSpeed)} Mbps（${NodeUiFormat.activeRefSourceLabel(state.activeRefSource)}" +
+                " · ${NodeUiFormat.nodeTime(state.activeRefMeasuredAtMs)}）"
         } ?: "--"
-        scoreLabel.text = "<html>综合等级：${escapeHtml(state.activeLabel)}   下载：$speed   延迟：$latency<br>" +
-            "调度排名：$rankingText<br>" +
-            "当前基准：$refText</html>"
+        activeRefLabel.text = "当前基准：$refText"
+        val speedText = if (state.activeSpeedMbps > 0) "${NodeUiFormat.speedMbps(state.activeSpeedMbps)} Mbps" else "--"
+        val latencyText = if (state.activeLatencyMs > 0) "${state.activeLatencyMs} ms" else "--"
+        recentDecisionLabel.text = "最近决策：[${state.activeLabel}] $speedText · $latencyText"
+        scoreLabel.text = "辅助参考：综合等级 ${state.activeLabel} · 下载 $speedText · 延迟 $latencyText"
+
         val activeSub = DesktopStore.activeSubscription()
         val activePool = activeSub?.let { DesktopStore.loadPool(it.id) }
         val activeNode = activePool?.nodes?.firstOrNull { it.uniqueKey() == state.activeNodeKey }
@@ -1064,10 +1542,16 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
                 SwingUtilities.invokeLater { if (isDisplayable) renderState(DesktopRuntime.state()) }
             }
         }
-        updateLabel.text = taskStatusHtml(state)
+        updateLabel.text = taskStatusText(state)
         errorLabel.text = state.lastError?.let { "提示：$it" } ?: ""
-        val prefs = DesktopStore.loadPrefs()
+        val showError = errorLabel.text.isNotBlank()
+        if (errorLabel.isVisible != showError) {
+            errorLabel.isVisible = showError
+            errorLabel.parent?.revalidate()
+            errorLabel.parent?.repaint()
+        }
         localProxyLabel.text = "本地代理：SOCKS5 127.0.0.1:${prefs.socksPort} · HTTP 127.0.0.1:${prefs.httpPort}"
+        systemProxyStatusLabel.text = if (state.systemProxyEnabled) "系统代理：已开启" else "系统代理：未开启"
         connectButton.text = if (state.running) "断开连接" else "连接"
         connectButton.isEnabled = !state.connecting
         refreshButton.isEnabled = !state.updateRunning
@@ -1080,24 +1564,9 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         } else {
             "默认关闭。Chrome 插件管理代理时不用打开；偶尔需要系统代理时再勾选。"
         }
-        if (::subsStatus.isInitialized) subsStatus.text = taskStatusHtml(state)
-        if (::nodesHeader.isInitialized && lastStatusText != state.updateStatus) {
-            // Node list header is refreshed by transitions; keep a light hint in the update label.
-        }
+        if (::subsStatus.isInitialized) subsStatus.text = taskStatusText(state)
         lastStatusText = state.updateStatus
-    }
-
-    private fun taskStatusHtml(state: DesktopState): String {
-        val current = if (state.updateRunning) {
-            state.updateCurrent.ifBlank { state.updateStatus }.ifBlank { "执行中..." }
-        } else {
-            "空闲"
-        }
-        val previous = state.updatePrevious.ifBlank { "暂无已完成任务" }
-        val detail = state.updateDetail.ifBlank { "调度：等待任务" }
-        return "<html><b>后台任务：${escapeHtml(current)}</b><br>" +
-            "上一条：${escapeHtml(previous)}<br>" +
-            "${escapeHtml(detail)}</html>"
+        if (::homeRoot.isInitialized) homeRoot.revalidate()
     }
 
     private fun setupTray() {
@@ -1115,7 +1584,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             popup.add(toggleItem)
             popup.addSeparator()
             popup.add(exitItem)
-            val icon = TrayIcon(createTrayImage(32), "Vapk", popup).apply {
+            val icon = TrayIcon(Ui.brandIconImage(32), "Vapk", popup).apply {
                 isImageAutoSize = true
                 addActionListener { showFromTray() }
             }
@@ -1127,13 +1596,16 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private fun showFromTray() {
         SwingUtilities.invokeLater {
             isVisible = true
-            extendedState = java.awt.Frame.NORMAL
+            if ((extendedState and Frame.ICONIFIED) != 0) {
+                extendedState = extendedState and Frame.ICONIFIED.inv()
+            }
             toFront()
             requestFocus()
         }
     }
 
     private fun onCloseRequest() {
+        saveWindowBoundsNow()
         val prefs = DesktopStore.loadPrefs()
         if (trayIcon != null && prefs.minimizeToTray) {
             isVisible = false
@@ -1143,32 +1615,14 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     }
 
     private fun exitApp() {
+        nodesRefreshTimer?.stop()
+        nodeFeedbackTimer?.stop()
+        saveWindowBoundsNow()
         runCatching { DesktopController.shutdown() }
         trayIcon?.let { runCatching { SystemTray.getSystemTray().remove(it) } }
         dispose()
         System.exit(0)
     }
-
-    private fun createTrayImage(size: Int): BufferedImage {
-        val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
-        val g = img.createGraphics() as Graphics2D
-        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-        g.color = Ui.ACCENT
-        g.fillRoundRect(1, 1, size - 2, size - 2, size / 4, size / 4)
-        g.color = Color.WHITE
-        g.font = Ui.font((size * 0.62).toInt(), true)
-        val fm = g.fontMetrics
-        val x = (size - fm.stringWidth("V")) / 2
-        val y = (size - fm.height) / 2 + fm.ascent
-        g.drawString("V", x, y)
-        g.dispose()
-        return img
-    }
-
-    private fun escapeHtml(s: String): String = s
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
 }
 
 /** Headless end-to-end check used by `--selftest`. */

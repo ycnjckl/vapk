@@ -211,4 +211,70 @@ class XrayConfigBuilderTest {
         assertEquals(mapOf(realityNode.uniqueKey() to 39000), pool.portsByNodeKey)
         assertEquals("AsIs", root.getJSONObject("routing").getString("domainStrategy"))
     }
+    @Test
+    fun customDirectDomainsAddRealDnsServerAndRouteBeforeGfwProxy() {
+        val builder = XrayConfigBuilder()
+        val gfw = GfwListParser.parse("||youtube.com\n||xiang1tech.com")
+        val result = builder.build(
+            XrayBuildRequest(
+                nodes = listOf(edgeNode),
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                gfwRules = gfw,
+                tunEnabled = true,
+                directDomains = "xiang1tech.com\nfull:mail.private.example",
+                directDnsServer = "192.168.1.1",
+            )
+        )
+        val root = JSONObject(result.json)
+        val routingRules = root.getJSONObject("routing").getJSONArray("rules")
+        // dns hijack, domestic-dns direct, custom-dns direct, quic block, private, custom direct, gfw proxy...
+        val customDnsRule = routingRules.getJSONObject(2)
+        assertEquals("vapk-direct-dns", customDnsRule.getJSONArray("inboundTag").getString(0))
+        assertEquals("direct", customDnsRule.getString("outboundTag"))
+        val customRoute = routingRules.getJSONObject(5)
+        assertEquals("direct", customRoute.getString("outboundTag"))
+        assertEquals(
+            listOf("domain:xiang1tech.com", "full:mail.private.example"),
+            (0 until customRoute.getJSONArray("domain").length())
+                .map { customRoute.getJSONArray("domain").getString(it) },
+        )
+        val proxyRoute = routingRules.getJSONObject(6)
+        assertEquals("active", proxyRoute.getString("balancerTag"))
+        assertTrue(proxyRoute.getJSONArray("domain").toString().contains("youtube.com"))
+
+        val servers = root.getJSONObject("dns").getJSONArray("servers")
+        assertEquals(3, servers.length())
+        assertEquals("fakedns", servers.getJSONObject(0).getString("address"))
+        val directServer = servers.getJSONObject(1)
+        assertEquals("192.168.1.1", directServer.getString("address"))
+        assertEquals(53, directServer.getInt("port"))
+        assertEquals("vapk-direct-dns", directServer.getString("tag"))
+        assertEquals("domain:xiang1tech.com", directServer.getJSONArray("domains").getString(0))
+        assertTrue(!directServer.has("expectIPs"))
+        assertEquals("223.5.5.5", servers.getJSONObject(2).getString("address"))
+    }
+
+    @Test
+    fun desktopCustomDirectDomainsUseDirectDnsServer() {
+        val result = XrayConfigBuilder().buildDesktop(
+            DesktopXrayBuildRequest(
+                node = edgeNode,
+                ruleMode = RuleMode.GFWLIST_GEOSITE,
+                gfwRules = GfwListParser.parse("||youtube.com"),
+                directDomains = "xiang1tech.com",
+                directDnsServer = "192.168.1.1",
+            )
+        )
+        val root = JSONObject(result.json)
+        val servers = root.getJSONObject("dns").getJSONArray("servers")
+        assertEquals(2, servers.length())
+        assertEquals("192.168.1.1", servers.getJSONObject(0).getString("address"))
+        assertEquals("vapk-direct-dns", servers.getJSONObject(0).getString("tag"))
+        assertEquals("domain:xiang1tech.com", servers.getJSONObject(0).getJSONArray("domains").getString(0))
+        assertEquals("223.5.5.5", servers.getJSONObject(1).getString("address"))
+        val rules = root.getJSONObject("routing").getJSONArray("rules")
+        assertEquals("vapk-direct-dns", rules.getJSONObject(1).getJSONArray("inboundTag").getString(0))
+        assertEquals("direct", rules.getJSONObject(1).getString("outboundTag"))
+    }
+
 }

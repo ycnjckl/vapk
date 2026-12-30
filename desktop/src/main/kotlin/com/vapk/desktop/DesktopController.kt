@@ -1043,6 +1043,8 @@ object DesktopController {
                 httpPort = prefs.httpPort,
                 accessLogPath = File(DesktopStore.dataDir(), "xray-access.log").absolutePath,
                 errorLogPath = File(DesktopStore.dataDir(), "xray-error.log").absolutePath,
+                directDomains = prefs.directDomains,
+                directDnsServer = prefs.directDnsServer,
             )
         )
         val configFile = File(DesktopStore.dataDir(), "runtime-config.json")
@@ -2210,6 +2212,8 @@ object DesktopController {
         if (old.gfwlistUrl != newPrefs.gfwlistUrl) changedKeys.add("gfwlistUrl")
         if (old.geositeUrl != newPrefs.geositeUrl) changedKeys.add("geositeUrl")
         if (old.geoipUrl != newPrefs.geoipUrl) changedKeys.add("geoipUrl")
+        if (old.directDomains != newPrefs.directDomains) changedKeys.add("directDomains")
+        if (old.directDnsServer != newPrefs.directDnsServer) changedKeys.add("directDnsServer")
         if (old.diagnosticsEnabled != newPrefs.diagnosticsEnabled) changedKeys.add("diagnosticsEnabled")
         if (old.diagnosticsDeepEnabled != newPrefs.diagnosticsDeepEnabled) changedKeys.add("diagnosticsDeepEnabled")
         if (old.allowActiveCalibration != newPrefs.allowActiveCalibration) changedKeys.add("allowActiveCalibration")
@@ -2228,10 +2232,18 @@ object DesktopController {
         }
         val wasSystemProxy = DesktopRuntime.state().systemProxyEnabled
         val running = DesktopRuntime.state().running
-        if (old.socksPort != newPrefs.socksPort || old.httpPort != newPrefs.httpPort) {
-            if (wasSystemProxy) runCatching { WindowsProxyManager.disable() }
+        val portsChanged = old.socksPort != newPrefs.socksPort || old.httpPort != newPrefs.httpPort
+        val directRulesChanged = old.directDomains != newPrefs.directDomains ||
+            old.directDnsServer != newPrefs.directDnsServer
+        if (portsChanged || directRulesChanged) {
+            if (portsChanged && wasSystemProxy) runCatching { WindowsProxyManager.disable() }
             if (running) {
-                DesktopRuntime.update { it.copy(systemProxyEnabled = false, statusText = "应用新端口...") }
+                DesktopRuntime.update {
+                    it.copy(
+                        systemProxyEnabled = if (portsChanged) false else it.systemProxyEnabled,
+                        statusText = if (portsChanged) "应用新端口..." else "应用新分流设置...",
+                    )
+                }
                 controlExecutor.execute {
                     val sub = DesktopStore.activeSubscription()
                     val profileId = DesktopStore.currentProfileId()
@@ -2245,7 +2257,7 @@ object DesktopController {
                             key,
                             updateManualKey = false,
                         )
-                        if (ok && wasSystemProxy) setSystemProxyEnabled(true)
+                        if (ok && wasSystemProxy && portsChanged) setSystemProxyEnabled(true)
                     }
                 }
             }

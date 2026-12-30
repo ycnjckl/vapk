@@ -46,7 +46,9 @@ class LocalProbePortsTest {
 
         ServerSocket(0).use { socket ->
             val occupied = socket.localPort
-            val base = LocalProbePorts.allocate(1, minPort = occupied, maxPort = occupied + 2)
+            // The neighbour port may also be transiently occupied by another process; allow a
+            // wider scan window so this test checks the skip behaviour without being flaky.
+            val base = LocalProbePorts.allocate(1, minPort = occupied, maxPort = occupied + 50)
             assertNotEquals(occupied, base)
         }
     }

@@ -515,6 +515,7 @@ class VapkVpnService : VpnService() {
         val gfwRules = if (sub.ruleMode == RuleMode.GFWLIST_GEOSITE) {
             GfwListParser.parse(AppRepository.readGfwlist())
         } else emptyList()
+        val prefs = AppRepository.loadPreferences()
         return XrayConfigBuilderHolder.builder.build(
             XrayBuildRequest(
                 nodes = pool.nodes,
@@ -530,6 +531,8 @@ class VapkVpnService : VpnService() {
                 logLevel = "info",
                 accessLogPath = java.io.File(filesDir, "xray-access.log").absolutePath,
                 errorLogPath = java.io.File(filesDir, "xray-error.log").absolutePath,
+                directDomains = prefs.directDomains,
+                directDnsServer = prefs.directDnsServer,
             )
         )
     }

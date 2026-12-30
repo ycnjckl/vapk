@@ -14,6 +14,7 @@ import android.widget.Toast
 import com.vapk.tv.data.AppRepository
 import com.vapk.core.config.AboutInfo
 import com.vapk.core.config.PreferenceMigrations
+import com.vapk.core.rules.DirectDomainRules
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.xray.XrayNative
 import java.text.SimpleDateFormat
@@ -31,6 +32,8 @@ class SettingsActivity : Activity() {
     private lateinit var speedUrl: EditText
     private lateinit var gfwUrl: EditText
     private lateinit var geositeUrl: EditText
+    private lateinit var directDomains: EditText
+    private lateinit var directDns: EditText
     private lateinit var diagnosticsEnabled: CheckBox
     private lateinit var diagnosticsDeepEnabled: CheckBox
 
@@ -112,6 +115,16 @@ class SettingsActivity : Activity() {
         geositeUrl = edit("默认即可", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         advancedContainer.addView(geositeUrl)
         advancedContainer.addView(helper("用来识别国内/国外网站，默认即可。"))
+
+        advancedContainer.addView(advancedFieldLabel("直连域名/后缀（多个用逗号分隔）"))
+        directDomains = edit("例如 xiang1tech.com, full:mail.example.com", InputType.TYPE_CLASS_TEXT)
+        advancedContainer.addView(directDomains)
+        advancedContainer.addView(helper("这些域名始终直连并绕过 FakeDNS：默认后缀匹配子域名，*.example.com 同样按后缀处理，full: 前缀仅匹配完整域名。"))
+
+        advancedContainer.addView(advancedFieldLabel("直连域名解析 DNS"))
+        directDns = edit("默认 223.5.5.5，可填路由器 DNS", InputType.TYPE_CLASS_TEXT)
+        advancedContainer.addView(directDns)
+        advancedContainer.addView(helper("用于解析上面的直连域名；局域网自建服务可填路由器 DNS（如 192.168.1.1）。保存后重新连接生效。"))
 
         advancedContainer.addView(UiKit.dividerSpace(this, 8))
         diagnosticsEnabled = checkBox("启用诊断日志（本地 JSONL，默认关闭）")
@@ -276,6 +289,8 @@ class SettingsActivity : Activity() {
         speedUrl.setText(p.speedTestUrl)
         gfwUrl.setText(p.gfwlistUrl)
         geositeUrl.setText(p.geositeUrl)
+        directDomains.setText(DirectDomainRules.formatInline(p.directDomains))
+        directDns.setText(p.directDnsServer)
         diagnosticsEnabled.isChecked = p.diagnosticsEnabled
         diagnosticsDeepEnabled.isChecked = p.diagnosticsDeepEnabled
     }
@@ -299,6 +314,8 @@ class SettingsActivity : Activity() {
             speedTestUrl = speedUrl.text.toString().trim().ifBlank { old.speedTestUrl },
             gfwlistUrl = gfwUrl.text.toString().trim().ifBlank { old.gfwlistUrl },
             geositeUrl = geositeUrl.text.toString().trim().ifBlank { old.geositeUrl },
+            directDomains = DirectDomainRules.sanitize(directDomains.text.toString()),
+            directDnsServer = DirectDomainRules.normalizeDnsServer(directDns.text.toString()),
             diagnosticsEnabled = diagnosticsEnabled.isChecked,
             diagnosticsDeepEnabled = diagnosticsDeepEnabled.isChecked,
             allowActiveCalibration = old.allowActiveCalibration,
@@ -331,6 +348,8 @@ class SettingsActivity : Activity() {
         if (old.speedTestUrl != p.speedTestUrl) changedKeys.add("speedTestUrl")
         if (old.gfwlistUrl != p.gfwlistUrl) changedKeys.add("gfwlistUrl")
         if (old.geositeUrl != p.geositeUrl) changedKeys.add("geositeUrl")
+        if (old.directDomains != p.directDomains) changedKeys.add("directDomains")
+        if (old.directDnsServer != p.directDnsServer) changedKeys.add("directDnsServer")
         if (old.diagnosticsEnabled != p.diagnosticsEnabled) changedKeys.add("diagnosticsEnabled")
         if (old.diagnosticsDeepEnabled != p.diagnosticsDeepEnabled) changedKeys.add("diagnosticsDeepEnabled")
         com.vapk.tv.update.BackgroundUpdateManager.emitDiagnostic(

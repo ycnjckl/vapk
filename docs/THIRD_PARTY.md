@@ -8,6 +8,7 @@
 | 2dust/AndroidLibXrayLite | Android 预编译 AAR `libv2ray.aar`（v26.12.22） | https://github.com/2dust/AndroidLibXrayLite | LGPL-3.0；内置 Xray-core、geosite.dat、geoip.dat |
 | 2dust/v2rayNG | 参考 VpnService、CoreController 生命周期、Xray TUN 配置模板与路由映射思路 | https://github.com/2dust/v2rayNG | GPL-3.0（仅参考架构与公开配置格式，未直接复制其源码文件） |
 | SnakeYAML | Clash YAML 解析（core） | https://bitbucket.org/snakeyaml/snakeyaml | Apache-2.0 |
+| FormDev FlatLaf | Windows 桌面端 Swing 深色主题基座（`com.formdev:flatlaf` 3.5.4，统一控件/弹窗/菜单样式与深色窗口装饰） | https://github.com/JFormDesigner/flatlaf | Apache-2.0 |
 | gfwlist/gfwlist | gfwlist 规则源 | https://github.com/gfwlist/gfwlist | 规则列表，按其仓库说明使用 |
 | v2fly/domain-list-community | geosite 规则源（dlc.dat） | https://github.com/v2fly/domain-list-community | 规则列表 |
 | v2fly/geoip | geoip 规则源 | https://github.com/v2fly/geoip | 规则列表 |

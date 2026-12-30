@@ -455,4 +455,24 @@ class DesktopStoreTest {
         assertEquals(contentAfterMigration, settingsFile.readText())
         assertEquals(fixedMtime, settingsFile.lastModified())
     }
+    @Test
+    fun directDomainPreferencesRoundTripAndNormalize() {
+        val defaults = DesktopStore.loadPrefs()
+        assertEquals("", defaults.directDomains)
+        assertEquals("223.5.5.5", defaults.directDnsServer)
+
+        DesktopStore.savePrefs(
+            defaults.copy(
+                directDomains = "xiang1tech.com\n*.mail.example.com, full:api.example.com\nbad/path",
+                directDnsServer = "192.168.1.1",
+            ),
+        )
+        val loaded = DesktopStore.loadPrefs()
+        assertEquals("xiang1tech.com\nmail.example.com\nfull:api.example.com", loaded.directDomains)
+        assertEquals("192.168.1.1", loaded.directDnsServer)
+
+        DesktopStore.savePrefs(loaded.copy(directDnsServer = "not-an-ip"))
+        assertEquals("223.5.5.5", DesktopStore.loadPrefs().directDnsServer)
+    }
+
 }

@@ -13,7 +13,12 @@ application {
 
 dependencies {
     implementation(project(":core"))
+    implementation("com.formdev:flatlaf:3.5.4")
     testImplementation("junit:junit:4.13.2")
+}
+
+tasks.test {
+    systemProperty("java.awt.headless", "true")
 }
 
 tasks.register<Jar>("fatJar") {

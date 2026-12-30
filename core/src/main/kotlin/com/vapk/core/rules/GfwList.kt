@@ -257,12 +257,16 @@ object RuleCompiler {
     }
 
     /**
-     * Builds the generic APK ruleset: LAN direct, gfwlist proxy (plus exceptions), geosite:cn and
-     * geoip:cn direct, everything else proxy.
+     * Builds the generic APK ruleset: LAN direct, user direct domains, gfwlist proxy (plus
+     * exceptions), geosite:cn and geoip:cn direct, everything else proxy.
      */
-    fun compileGenericRules(gfwRules: List<GfwRule>): RuleCompileResult {
+    fun compileGenericRules(gfwRules: List<GfwRule>, directDomains: String = ""): RuleCompileResult {
         val compiled = ArrayList<XrayRouteRule>()
         compiled.add(XrayRouteRule(ips = listOf("geoip:private"), outboundTag = TAG_DIRECT))
+        val directEntries = DirectDomainRules.xrayEntries(directDomains)
+        if (directEntries.isNotEmpty()) {
+            compiled.add(XrayRouteRule(domains = directEntries, outboundTag = TAG_DIRECT))
+        }
         val gfw = compileGfwRules(gfwRules)
         compiled.addAll(gfw.rules)
         compiled.add(XrayRouteRule(domains = listOf("geosite:cn"), outboundTag = TAG_DIRECT))
@@ -272,18 +276,32 @@ object RuleCompiler {
 
     /**
      * Converts provider rules and/or generic rules according to the selected rule mode.
+     * User-supplied direct domains always win over provider rules and the proxy fallback.
      */
     fun compileForMode(
         mode: com.vapk.core.model.RuleMode,
         providerRules: List<RoutingRule>,
         gfwRules: List<GfwRule>,
         preserveProviderRules: Boolean = true,
+        directDomains: String = "",
     ): RuleCompileResult {
+        val directEntries = DirectDomainRules.xrayEntries(directDomains)
         val provider = if (preserveProviderRules) compileClashRules(providerRules) else RuleCompileResult(emptyList(), TAG_PROXY, emptyList())
         return when (mode) {
-            com.vapk.core.model.RuleMode.EDGETUNNEL_BUILTIN -> provider
-            com.vapk.core.model.RuleMode.GFWLIST_GEOSITE -> compileGenericRules(gfwRules)
-            com.vapk.core.model.RuleMode.CUSTOM -> provider
+            com.vapk.core.model.RuleMode.EDGETUNNEL_BUILTIN ->
+                prependDirect(provider, directEntries)
+            com.vapk.core.model.RuleMode.GFWLIST_GEOSITE ->
+                compileGenericRules(gfwRules, directDomains)
+            com.vapk.core.model.RuleMode.CUSTOM ->
+                prependDirect(provider, directEntries)
         }
+    }
+
+    private fun prependDirect(result: RuleCompileResult, directEntries: List<String>): RuleCompileResult {
+        if (directEntries.isEmpty()) return result
+        val rules = ArrayList<XrayRouteRule>(result.rules.size + 1)
+        rules.add(XrayRouteRule(domains = directEntries, outboundTag = TAG_DIRECT))
+        rules.addAll(result.rules)
+        return result.copy(rules = rules)
     }
 }

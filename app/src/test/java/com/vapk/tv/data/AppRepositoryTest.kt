@@ -454,4 +454,24 @@ class AppRepositoryTest {
         assertEquals(rawAfterMigration, prefs.getString("app_preferences", null))
         assertEquals(editsAfterMigration, prefs.applyCount)
     }
+    @Test
+    fun directDomainPreferencesRoundTripAndNormalize() {
+        val defaults = AppRepository.loadPreferences()
+        assertEquals("", defaults.directDomains)
+        assertEquals("223.5.5.5", defaults.directDnsServer)
+
+        AppRepository.savePreferences(
+            defaults.copy(
+                directDomains = "xiang1tech.com\n*.mail.example.com, full:api.example.com\nbad/path",
+                directDnsServer = "192.168.1.1",
+            ),
+        )
+        val loaded = AppRepository.loadPreferences()
+        assertEquals("xiang1tech.com\nmail.example.com\nfull:api.example.com", loaded.directDomains)
+        assertEquals("192.168.1.1", loaded.directDnsServer)
+
+        AppRepository.savePreferences(loaded.copy(directDnsServer = "not-an-ip"))
+        assertEquals("223.5.5.5", AppRepository.loadPreferences().directDnsServer)
+    }
+
 }

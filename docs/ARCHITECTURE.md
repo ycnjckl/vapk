@@ -1,6 +1,6 @@
 # Vapk 架构说明
 
-版本：1.0（2026-12-29，对齐当前 2.0.3 代码）
+版本：1.0（2026-12-29，对齐当前 2.0.4 代码）
 
 ## 1. 模块划分
 
@@ -12,7 +12,7 @@ core (纯 Kotlin/JVM，Android / Windows 共用)
   profile/      NetworkProfile ID/子网工具、ProfileResolution、ProfileRetention（每订阅最多 12 个 profile LRU）、
                 ProfileRefreshCooldown
   scoring/      下载速度优先评分、等级、迟滞切换（NodeSelector）、稳定性评估（旧 RefreshEngine 使用）
-  rules/        gfwlist 解析、Clash 规则到 Xray 路由转换、RuleAssetUpdater 下载校验与原子替换
+  rules/        gfwlist 解析、DirectDomainRules 直连域名解析、Clash 规则到 Xray 路由转换、RuleAssetUpdater 下载校验与原子替换
   config/       Xray JSON 配置生成（Android TUN/SOCKS/FakeDNS/API、Windows HTTP/SOCKS、探针池）、
                 AppDefaults、PreferenceMigrations、SimpleJson、XudpKey
   probe/        SharedProbeSession、ProbeCalculator、CancellationSignal、ProbeCoreMutex、LocalProbePorts、
@@ -134,13 +134,14 @@ probe-results.log / probe-xray.log / xray-run.log（排障日志）
 ## 4. 规则系统与 Xray 配置
 
 - 订阅规则模式：
-  - `GFWLIST_GEOSITE`：gfwlist 代理 + geosite:cn / geoip:cn / 私网直连 + MATCH 代理；
-  - `EDGETUNNEL_BUILTIN` + `preserveProviderRules=true`：转换订阅自带 Clash 规则；
-  - `CUSTOM` + `preserveProviderRules=false`：全部走代理（保留必要本地直连）。
+  - `GFWLIST_GEOSITE`：私网直连 + 自定义直连域名 + gfwlist 代理（含例外直连）+ geosite:cn / geoip:cn 直连 + MATCH 代理；
+  - `EDGETUNNEL_BUILTIN` + `preserveProviderRules=true`：自定义直连域名优先，其后转换订阅自带 Clash 规则；
+  - `CUSTOM` + `preserveProviderRules=false`：自定义直连域名优先，其余走代理（保留必要本地直连）。
+- 自定义直连域名/后缀（`directDomains`）与直连 DNS（`directDnsServer`，默认 `223.5.5.5`）：`core/rules/DirectDomainRules` 统一解析校验；路由层优先直连，Android FakeDNS 下同时生成独立 `vapk-direct-dns` DNS 组（`domains` 命中自定义直连域名，不加 `geoip:cn` 期望过滤以兼容私网地址）并让该 DNS 查询直连；Windows 无 FakeDNS 时同样为该组配置直连 DNS 与路由。详见 [DIRECT_DOMAIN_DESIGN.md](DIRECT_DOMAIN_DESIGN.md)。
 - 规则编译支持连续域名批处理、`DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/GEOIP/GEOSITE/MATCH`，`PROCESS-NAME` 在 TUN 下降级并告警。
 - gfwlist / geosite / geoip 由 `RuleAssetUpdater` 通过当前本地 SOCKS 代理下载（未连接时 Android 明确提示先连接），临时文件 + 大小/文件头校验后原子替换；失败保留旧文件或内置回退。
 - 订阅拉取完全直连、IPv4-only、不读取系统代理；节点归属地查询直连按 IP 查 API；出口地区检测通过临时 Xray/每节点本地 SOCKS 端口查询真实出口。
-- Android 配置：原生 TUN + 本地 SOCKS(10808) + 各节点 outbound + direct/block/dns-out + `active` balancer + gRPC API(10815)；默认启用 FakeDNS（198.18.0.0/15）+ 国内 DNS 223.5.5.5，block UDP/443 强制 QUIC 回落 TCP。
+- Android 配置：原生 TUN + 本地 SOCKS(10808) + 各节点 outbound + direct/block/dns-out + `active` balancer + gRPC API(10815)；默认启用 FakeDNS（198.18.0.0/15）+ 国内 DNS 223.5.5.5，配置自定义直连域名时额外加入 `vapk-direct-dns` 真实解析组；block UDP/443 强制 QUIC 回落 TCP。
 - Windows 配置：本地 SOCKS(12808)/HTTP(12809) inbound，无 TUN/FakeDNS/API；`domainStrategy=AsIs`，代理域名为出口远程解析，本地 DNS 仅使用共享 223.5.5.5 并显式直连。
 - 热切换：Android 已加载节点通过 gRPC `OverrideBalancerTarget`，新节点/池变化通过保留 TUN fd 的受控核心重载；Windows 重写配置并重启本地 Xray 进程；两端切换后都做 3s 健康校验，失败回滚。
 

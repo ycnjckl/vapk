@@ -80,6 +80,28 @@ data class NodeDisplayCatalog(
         sections.firstOrNull { it.group == group }?.items.orEmpty()
 }
 
+/** Shared display helpers so Android and Windows render the same node-card text. */
+object NodeDisplayText {
+    private val primaryMetricPrefixes = listOf(
+        "排名速度",
+        "历史速度",
+        "当前基准",
+        "绝对评分参考",
+        "优选池排名",
+    )
+
+    /**
+     * Returns the non-duplicated portion of [NodeDisplayItem.detail]. Primary metrics are rendered
+     * explicitly from dedicated fields by both clients; keeping only extra status reasons avoids
+     * duplicating them on cards.
+     */
+    fun detailExtra(item: NodeDisplayItem): String =
+        item.detail.split(" · ").filter { segment ->
+            val s = segment.trim()
+            s.isNotEmpty() && primaryMetricPrefixes.none { s.startsWith(it) }
+        }.joinToString(" · ")
+}
+
 /**
  * Shared pure classifier for the "节点与评分" page so Android and Windows show the same
  * scheduler categories, status reasons, and test timestamps.

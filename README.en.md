@@ -7,7 +7,7 @@ A proxy client for Android TV / Android phones (including the Zhuoyitong compati
 - Speed-first automatic node selection: low-disturbance background probing, two-stage speed tests, stability and hysteresis protection before hot switching
 - Android and Windows share a pure Kotlin/JVM `core` module; platform layers are thin adapters
 
-Current version: **2.0.4** (Android `versionCode 52`, Windows `2.0.4`)
+Current version: **2.0.5** (Android `versionCode 53`, Windows `2.0.5`)
 
 [中文 README](README.md)
 

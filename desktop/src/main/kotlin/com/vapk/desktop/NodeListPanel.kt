@@ -3,44 +3,51 @@ package com.vapk.desktop
 import com.vapk.core.scheduler.NodeDisplayCatalog
 import com.vapk.core.scheduler.NodeDisplayGroup
 import com.vapk.core.scheduler.NodeDisplayItem
+import java.awt.BasicStroke
 import java.awt.BorderLayout
+import java.awt.Color
 import java.awt.Component
 import java.awt.Dimension
-import java.awt.event.ComponentAdapter
-import java.awt.event.ComponentEvent
+import java.awt.FlowLayout
+import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.RenderingHints
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.geom.RoundRectangle2D
 import javax.swing.BorderFactory
 import javax.swing.BoxLayout
+import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.JScrollPane
 import javax.swing.ListCellRenderer
 import javax.swing.ListSelectionModel
 import javax.swing.ScrollPaneConstants
+import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.border.EmptyBorder
-import javax.swing.border.LineBorder
 
 /**
- * Virtualized, model-driven node list with search/filter/group-collapse support.
- * Only the visible cell renderers are painted by JList; background refreshes update the model
- * instead of rebuilding Swing component trees.
+ * Virtualized node list following the design spec:
+ * 72px rows with rank marker, name/badges + endpoint, right-aligned ranking metric;
+ * 36px collapsible group headers. Click selects, double-click / Enter opens detail.
  */
 class NodeListPanel : JPanel(BorderLayout()) {
     val model = NodeListModel()
-    val list: JList<NodeListRow> = JList<NodeListRow>(model)
+    val list: JList<NodeListRow> = JList(model)
     private val scroll = JScrollPane(list)
 
-    var onPoolNodeActivated: ((NodeDisplayItem) -> Unit)? = null
+    var onSelectionChanged: ((NodeDisplayItem?) -> Unit)? = null
     var onOpenDetail: ((NodeDisplayItem) -> Unit)? = null
+    private var suppressSelection = false
 
     init {
         isOpaque = true
         background = Ui.BG
-        border = EmptyBorder(0, 24, 16, 24)
+        border = EmptyBorder(0, Ui.SPACE_24, Ui.SPACE_16, Ui.SPACE_24)
 
         list.apply {
             isOpaque = true
@@ -52,6 +59,7 @@ class NodeListPanel : JPanel(BorderLayout()) {
             cellRenderer = NodeCellRenderer()
             border = null
             isFocusable = true
+            putClientProperty("JList.focusWidth", 1)
         }
         scroll.apply {
             border = null
@@ -63,12 +71,12 @@ class NodeListPanel : JPanel(BorderLayout()) {
             verticalScrollBar.unitIncrement = 18
         }
         add(scroll, BorderLayout.CENTER)
-        list.addComponentListener(object : ComponentAdapter() {
-            override fun componentResized(e: ComponentEvent?) {
-                list.revalidate()
-            }
-        })
 
+        list.addListSelectionListener { e ->
+            if (!e.valueIsAdjusting && !suppressSelection) {
+                onSelectionChanged?.invoke(selectedItem())
+            }
+        }
         list.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
                 if (!SwingUtilities.isLeftMouseButton(e)) return
@@ -77,44 +85,29 @@ class NodeListPanel : JPanel(BorderLayout()) {
                 val bounds = list.getCellBounds(index, index) ?: return
                 if (!bounds.contains(e.point)) return
                 val row = model.rowAt(index) ?: return
-                when (row) {
-                    is NodeListRow.Header -> {
-                        preserveView { model.toggleGroup(row.group) }
-                        list.clearSelection()
-                    }
-                    is NodeListRow.Item -> {
-                        list.selectedIndex = index
-                        if (e.clickCount >= 2) {
-                            onOpenDetail?.invoke(row.item)
-                        } else if (row.group == NodeDisplayGroup.POOL) {
-                            onPoolNodeActivated?.invoke(row.item)
-                        }
-                    }
-                    is NodeListRow.Empty -> {
-                        list.clearSelection()
-                    }
+                if (row is NodeListRow.Header) {
+                    preserveView { model.toggleGroup(row.group) }
+                    list.clearSelection()
+                    onSelectionChanged?.invoke(null)
+                } else if (row is NodeListRow.Item && e.clickCount >= 2) {
+                    onOpenDetail?.invoke(row.item)
                 }
             }
         })
-
         list.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
                 val row = model.rowAt(list.selectedIndex)
-                when (e.keyCode) {
-                    KeyEvent.VK_ENTER -> {
-                        when (row) {
-                            is NodeListRow.Item -> onOpenDetail?.invoke(row.item)
-                            is NodeListRow.Header -> preserveView { model.toggleGroup(row.group) }
-                            else -> return
+                if (e.keyCode == KeyEvent.VK_ENTER) {
+                    when (row) {
+                        is NodeListRow.Item -> onOpenDetail?.invoke(row.item)
+                        is NodeListRow.Header -> {
+                            preserveView { model.toggleGroup(row.group) }
+                            list.clearSelection()
+                            onSelectionChanged?.invoke(null)
                         }
-                        e.consume()
+                        else -> return
                     }
-                    KeyEvent.VK_SPACE -> {
-                        if (row is NodeListRow.Item && row.group == NodeDisplayGroup.POOL) {
-                            onPoolNodeActivated?.invoke(row.item)
-                            e.consume()
-                        }
-                    }
+                    e.consume()
                 }
             }
         })
@@ -122,17 +115,25 @@ class NodeListPanel : JPanel(BorderLayout()) {
 
     fun updateData(catalog: NodeDisplayCatalog?, nowMs: Long) {
         preserveView { model.updateCatalog(catalog, nowMs) }
+        onSelectionChanged?.invoke(selectedItem())
     }
 
     fun setQuery(query: String) {
         preserveView { model.setQuery(query) }
+        onSelectionChanged?.invoke(selectedItem())
     }
 
     fun setFilter(filter: NodeStatusFilter) {
         preserveView { model.setFilter(filter) }
+        onSelectionChanged?.invoke(selectedItem())
     }
 
     fun selectedItem(): NodeDisplayItem? = model.itemAt(list.selectedIndex)
+
+    fun clearSelection() {
+        list.clearSelection()
+        onSelectionChanged?.invoke(null)
+    }
 
     fun refreshViewport() {
         list.revalidate()
@@ -140,6 +141,7 @@ class NodeListPanel : JPanel(BorderLayout()) {
     }
 
     private fun preserveView(update: () -> Unit) {
+        suppressSelection = true
         val selectedKey = selectedItem()?.nodeKey
         val scrollValue = scroll.verticalScrollBar.value
         update()
@@ -149,6 +151,7 @@ class NodeListPanel : JPanel(BorderLayout()) {
         } else if (list.selectedIndex >= model.rowCount) {
             list.clearSelection()
         }
+        suppressSelection = false
         SwingUtilities.invokeLater {
             val bar = scroll.verticalScrollBar
             val max = (bar.maximum - bar.visibleAmount).coerceAtLeast(0)
@@ -169,7 +172,7 @@ private class NodeCellRenderer : ListCellRenderer<NodeListRow> {
         isSelected: Boolean,
         cellHasFocus: Boolean,
     ): Component {
-        val width = (list?.width ?: 0).let { if (it > 0) it else 480 }
+        val width = (list?.width ?: 0).let { if (it > 0) it else 760 }
         return when (value) {
             is NodeListRow.Item -> itemRenderer.render(value, isSelected, cellHasFocus, width)
             is NodeListRow.Header -> headerRenderer.render(value, width)
@@ -179,123 +182,216 @@ private class NodeCellRenderer : ListCellRenderer<NodeListRow> {
     }
 }
 
-private abstract class WidthAwareRenderer : JPanel() {
-    var availableWidth: Int = 480
+private class NodeItemRenderer : JPanel(BorderLayout(12, 0)) {
+    private var availableWidth = 760
+    private var selectedState = false
+    private var focusState = false
 
-    override fun getPreferredSize(): Dimension {
-        val targetWidth = availableWidth.coerceAtLeast(120)
-        if (width != targetWidth) setSize(targetWidth, height.coerceAtLeast(0))
-        val preferred = super.getPreferredSize()
-        return Dimension(targetWidth, preferred.height.coerceAtLeast(1))
+    private val rankLabel = JLabel("", SwingConstants.CENTER).apply {
+        font = Ui.font(12, true)
+        foreground = Ui.TEXT_TERTIARY
+    }
+    private val nameLabel = JLabel("").apply {
+        font = Ui.font(14, true)
+        foreground = Ui.TEXT
+        iconTextGap = 6
+    }
+    private val badgesRow = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+        isOpaque = false
+        alignmentX = Component.LEFT_ALIGNMENT
+    }
+    private val topLine = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+        isOpaque = false
+        alignmentX = Component.LEFT_ALIGNMENT
+        add(nameLabel)
+    }
+    private val endpointLabel = JLabel("").apply {
+        font = Ui.monoFont(12)
+        foreground = Ui.TEXT_TERTIARY
+        alignmentX = Component.LEFT_ALIGNMENT
+    }
+    private val leftPanel = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        preferredSize = Dimension(32, 0)
+        add(rankLabel, BorderLayout.CENTER)
+    }
+    private val middlePanel = JPanel().apply {
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        isOpaque = false
+        add(topLine)
+        add(Ui.spacer(2))
+        add(endpointLabel)
+    }
+    private val metricLabel = JLabel("").apply {
+        font = Ui.font(18, true)
+        foreground = Ui.TEXT
+        horizontalAlignment = SwingConstants.RIGHT
+        alignmentX = Component.RIGHT_ALIGNMENT
+    }
+    private val metricSub = JLabel("").apply {
+        font = Ui.font(12)
+        foreground = Ui.TEXT_TERTIARY
+        horizontalAlignment = SwingConstants.RIGHT
+        alignmentX = Component.RIGHT_ALIGNMENT
+    }
+    private val rightPanel = JPanel().apply {
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        isOpaque = false
+        preferredSize = Dimension(156, 0)
+        add(metricLabel)
+        add(Ui.spacer(2))
+        add(metricSub)
     }
 
-    override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
-}
-
-private class NodeItemRenderer : WidthAwareRenderer() {
-    private val titleArea = Ui.wrapText("", 15, Ui.TEXT, bold = true, selectable = false)
-    private val metricArea = Ui.wrapText("", 18, Ui.TEXT, bold = true, selectable = false)
-    private val subArea = Ui.wrapText("", 12, Ui.MUTED, selectable = false)
-
     init {
-        layout = BoxLayout(this, BoxLayout.Y_AXIS)
-        isOpaque = true
-        background = Ui.CARD
-        titleArea.font = Ui.font(15, true)
-        metricArea.font = Ui.font(18, true)
-        subArea.font = Ui.font(12)
-        add(titleArea)
-        add(metricArea)
-        add(subArea)
+        isOpaque = false
+        border = EmptyBorder(10, 12, 10, 12)
+        add(leftPanel, BorderLayout.WEST)
+        add(middlePanel, BorderLayout.CENTER)
+        add(rightPanel, BorderLayout.EAST)
+        // Keep topLine aligned to left; badges are shown inline by rebuilding its child list.
+        topLine.removeAll()
     }
 
     fun render(row: NodeListRow.Item, isSelected: Boolean, hasFocus: Boolean, width: Int): NodeItemRenderer {
         availableWidth = width
+        selectedState = isSelected
+        focusState = hasFocus
         val item = row.item
         val now = System.currentTimeMillis()
         val quarantined = item.quarantineUntilMs > now
-        background = if (isSelected) Ui.CARD_HOVER else Ui.CARD
-        val borderColor = when {
-            hasFocus -> Ui.FOCUS_RING
-            isSelected -> Ui.ACCENT
-            else -> Ui.BORDER
-        }
-        border = BorderFactory.createCompoundBorder(
-            LineBorder(borderColor, 1, true),
-            EmptyBorder(10, 12, 10, 12),
-        )
-
-        val tags = ArrayList<String>()
-        if (item.active) tags.add("当前")
-        if (row.group == NodeDisplayGroup.POOL) tags.add("优选池")
-        if (item.stable) tags.add("稳定")
-        if (item.manualLocked) tags.add("手动")
-        if (quarantined) tags.add("隔离")
-        if (item.inFlight) tags.add("测速中") else if (item.retestAfterMs > now) tags.add("待复测")
 
         val name = item.node.name.ifBlank { "${item.node.server}:${item.node.port}" }
-        val prefix = when {
-            item.active -> "● "
-            row.group == NodeDisplayGroup.POOL && item.poolRank != null -> "#${item.poolRank} "
-            else -> ""
-        }
-        val tagText = if (tags.isEmpty()) "" else "  " + tags.joinToString(" ") { "[$it]" }
-        titleArea.text = "$prefix$name$tagText"
-        titleArea.foreground = when {
-            item.active -> Ui.GREEN
-            quarantined -> Ui.DANGER
-            else -> Ui.TEXT
-        }
+        val endpoint = "${item.node.server}:${item.node.port}"
 
-        val speed = item.rankingSpeedMbps
+        // Rank marker; active state is shown by the green dot before the node name.
+        rankLabel.icon = null
+        rankLabel.text = if (row.group == NodeDisplayGroup.POOL && item.poolRank != null) "#${item.poolRank}" else "·"
+        rankLabel.foreground = if (item.active) Ui.SUCCESS else Ui.TEXT_TERTIARY
+
+        val tagSpecs = ArrayList<Pair<String, Ui.Tone>>()
+        if (item.active) tagSpecs.add("当前" to Ui.Tone.SUCCESS)
+        if (row.group == NodeDisplayGroup.POOL && !item.active) tagSpecs.add("优选池" to Ui.Tone.ACCENT)
+        if (item.manualLocked) tagSpecs.add("手动" to Ui.Tone.ACCENT)
+        if (item.stable) tagSpecs.add("稳定" to Ui.Tone.NEUTRAL)
+        if (quarantined) tagSpecs.add("隔离" to Ui.Tone.DANGER)
+        if (item.inFlight) tagSpecs.add("测速中" to Ui.Tone.ACCENT)
+        else if (item.retestAfterMs > now) tagSpecs.add("待复测" to Ui.Tone.WARNING)
+
+        val shownTags = tagSpecs.take(3)
+        topLine.removeAll()
+        val badgesWidth = shownTags.size * 54 + shownTags.size * 6 + 12
+        val textWidth = ((width - 24 - 32 - 156 - 24 - badgesWidth).coerceAtLeast(80))
+        val fm = nameLabel.getFontMetrics(nameLabel.font)
+        val nameText = Ui.ellipsizeToWidth(name, fm, textWidth, middle = false)
+        nameLabel.text = nameText
+        nameLabel.toolTipText = name
+        nameLabel.icon = if (item.active) Ui.dotIcon(Ui.SUCCESS, 8) else null
+        nameLabel.foreground = if (quarantined) Ui.TEXT_SECONDARY else Ui.TEXT
+        topLine.add(nameLabel)
+        shownTags.forEach { (text, tone) ->
+            topLine.add(Ui.badge(text, tone))
+        }
+        if (tagSpecs.size > 3) topLine.add(Ui.badge("+${tagSpecs.size - 3}", Ui.Tone.NEUTRAL))
+
+        val efm = endpointLabel.getFontMetrics(endpointLabel.font)
+        val endpointText = Ui.ellipsizeToWidth(endpoint, efm, (width - 24 - 32 - 156 - 24).coerceAtLeast(100), middle = true)
+        endpointLabel.text = endpointText
+        endpointLabel.toolTipText = endpoint
+
         val hasSamples = item.rankingSampleCount > 0
-        val speedText = if (speed > 0.0) "${NodeUiFormat.speedMbps(speed)} Mbps" else "--"
-        val sampleText = if (hasSamples) "${item.rankingSampleCount} 样本" else "无有效排名样本"
-        val updatedAt = item.rankingUpdatedAtMs.takeIf { it > 0L }
-            ?: item.lastTestedAtMs.takeIf { it > 0L }
-            ?: item.sampledAtMs
-        val updateText = if (updatedAt > 0L) "更新 ${NodeUiFormat.nodeTime(updatedAt)}" else "更新 --"
-        metricArea.text = "$speedText · $sampleText · $updateText"
-        metricArea.foreground = if (hasSamples && speed > 0.0) Ui.TEXT else Ui.MUTED
-
-        subArea.text = "状态：${item.status}"
+        val speedText = if (item.rankingSpeedMbps > 0.0) {
+            "${NodeUiFormat.speedMbps(item.rankingSpeedMbps)} Mbps"
+        } else "--"
+        metricLabel.text = speedText
+        metricLabel.foreground = if (hasSamples && item.rankingSpeedMbps > 0.0) Ui.TEXT else Ui.TEXT_TERTIARY
+        val updatedAt = item.rankingUpdatedAtMs.takeIf { it > 0L } ?: item.lastTestedAtMs.takeIf { it > 0L }
+        val sub = when {
+            hasSamples && updatedAt != null -> "${item.rankingSampleCount} 个样本 · 更新 ${NodeUiFormat.nodeTime(updatedAt, seconds = false)}"
+            item.rankingSpeedMbps > 0.0 -> "无有效排名样本"
+            else -> "暂无有效排名样本"
+        }
+        metricSub.text = Ui.ellipsizeToWidth(sub, metricSub.getFontMetrics(metricSub.font), 156, middle = false)
+        metricSub.toolTipText = sub
+        toolTipText = "$name · $endpoint"
         return this
+    }
+
+    override fun getPreferredSize(): Dimension = Dimension(availableWidth.coerceAtLeast(200), 72)
+
+    override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, 72)
+
+    override fun paintComponent(g: Graphics) {
+        val g2 = g.create() as Graphics2D
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+        val bg = if (selectedState) Ui.SURFACE_HOVER else Ui.SURFACE
+        g2.color = bg
+        g2.fill(RoundRectangle2D.Float(0f, 1f, width.toFloat(), (height - 2).toFloat(), 12f, 12f))
+        g2.color = when {
+            focusState -> Ui.FOCUS_RING
+            selectedState -> Ui.ACCENT
+            else -> Ui.BORDER
+        }
+        g2.stroke = BasicStroke(if (selectedState || focusState) 1.5f else 1f)
+        g2.draw(RoundRectangle2D.Float(0.5f, 1.5f, width - 1f, height - 3f, 11f, 11f))
+        if (selectedState) {
+            g2.color = Ui.ACCENT
+            g2.fillRoundRect(0, 6, 3, height - 12, 3, 3)
+        }
+        g2.dispose()
     }
 }
 
-private class NodeHeaderRenderer : WidthAwareRenderer() {
-    private val headerArea = Ui.wrapText("", 14, Ui.ACCENT, bold = true, selectable = false)
+private class NodeHeaderRenderer : JPanel(BorderLayout()) {
+    private var availableWidth = 760
+    private val iconLabel = JLabel()
+    private val titleLabel = JLabel().apply { font = Ui.font(14, true) }
+    private val countLabel = JLabel().apply { font = Ui.font(12); foreground = Ui.TEXT_TERTIARY }
 
     init {
-        layout = BoxLayout(this, BoxLayout.Y_AXIS)
         isOpaque = false
-        border = EmptyBorder(8, 2, 4, 2)
-        headerArea.font = Ui.font(14, true)
-        add(headerArea)
+        border = EmptyBorder(8, 4, 4, 4)
+        val row = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
+            isOpaque = false
+            add(iconLabel)
+            add(titleLabel)
+            add(countLabel)
+        }
+        add(row, BorderLayout.CENTER)
     }
 
     fun render(row: NodeListRow.Header, width: Int): NodeHeaderRenderer {
         availableWidth = width
-        val arrow = if (row.expanded) "▾" else "▸"
-        headerArea.text = "$arrow ${row.group.title}（${row.count}）"
-        headerArea.foreground = if (row.expanded) Ui.ACCENT else Ui.MUTED
+        iconLabel.icon = Ui.icon(if (row.expanded) "chevron_down" else "chevron_right", 16, Ui.TEXT_TERTIARY)
+        titleLabel.text = row.group.title
+        titleLabel.foreground = if (row.expanded) Ui.TEXT else Ui.TEXT_SECONDARY
+        countLabel.text = row.count.toString()
         return this
     }
+
+    override fun getPreferredSize(): Dimension = Dimension(availableWidth.coerceAtLeast(200), 38)
+    override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, 38)
 }
 
-private class NodeEmptyRenderer : WidthAwareRenderer() {
-    private val messageArea = Ui.wrapText("", 13, Ui.MUTED, selectable = false)
+private class NodeEmptyRenderer : JPanel(BorderLayout()) {
+    private var availableWidth = 760
+    private val messageLabel = JLabel("").apply {
+        font = Ui.font(13)
+        foreground = Ui.TEXT_TERTIARY
+    }
 
     init {
-        layout = BoxLayout(this, BoxLayout.Y_AXIS)
         isOpaque = false
-        border = EmptyBorder(12, 4, 12, 4)
-        add(messageArea)
+        border = EmptyBorder(24, 8, 24, 8)
+        add(messageLabel, BorderLayout.CENTER)
     }
 
     fun render(row: NodeListRow.Empty, width: Int): NodeEmptyRenderer {
         availableWidth = width
-        messageArea.text = row.message
+        messageLabel.text = row.message
         return this
     }
+
+    override fun getPreferredSize(): Dimension = Dimension(availableWidth.coerceAtLeast(200), 56)
+    override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, 56)
 }

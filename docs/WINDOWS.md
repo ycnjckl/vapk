@@ -1,6 +1,6 @@
 # Vapk Windows 桌面版
 
-Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.4`（`DesktopStore.APP_VERSION`，与 Android 同步）。
+Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.5`（`DesktopStore.APP_VERSION`，与 Android 同步）。
 
 ## 功能
 
@@ -13,10 +13,11 @@ Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 
 - 本地 SOCKS5（默认 `127.0.0.1:12808`）与 HTTP（默认 `127.0.0.1:12809`）代理；
 - 节点测速与 Android 共用 `core` 的 `SharedProbeSession`（相同请求/超时/body 计时/诊断），Windows 只管理临时 Xray 进程与 `probe-results.log`；
 - 界面采用 FlatLaf 3.5.4 深色主题（`FlatDarkLaf`）统一按钮/开关/复选框/下拉框/输入框/滚动条/弹窗/菜单外观，并启用 FlatLaf 深色窗口装饰；窗口、任务栏与托盘图标统一使用从 `desktop/installer/Vapk.ico` 提取的正式 `Vapk` PNG 图标资源（`vapk-icon.png`），不再使用运行时生成的字母图标；
-- 布局自适应与窗口状态：内容滚动容器宽度跟随视口（仅纵向滚动），工具条使用可折行布局（`WrapLayout`），侧栏可折叠，弹窗按屏幕与父窗口约束并支持纵向滚动；窗口位置、大小与最大化状态持久化到 `state.properties` 的 `windowX` / `windowY` / `windowWidth` / `windowHeight` / `windowMaximized`；
-- 首页改为状态与指标卡片布局：当前连接状态、当前订阅/节点与端点、调度排名（主指标）、当前基准/最近决策、出口与代理、系统代理开关、可折叠使用说明以及后台任务状态条；长说明与错误提示自动换行、可复制；
-- 节点与评分页：模型驱动的虚拟化节点列表（`JList` 渲染可见行）+ 搜索/状态筛选 + 分组折叠（默认展开优选池，其余可折叠）+ 按需详情弹窗 + “口径说明”帮助入口；节点标题统一为“节点名 + 当前/优选池/稳定/手动等状态”（与 Android 一致），共享 `NodeDisplayText.detailExtra` 过滤重复指标片段；点击优选池节点才触发手动锁定切换，非池节点仅查看详情；
-- 订阅管理与设置页：订阅卡片区分信息区与操作区（长地址省略/换行并提供完整提示，次要操作收进“更多”菜单）；设置页按常规/测速与刷新/本地代理/分流规则/诊断/关于分区，宽屏两列、窄屏单列，高级选项折叠，底部固定保存操作栏；关于与许可协议使用独立深色弹窗；
+- 布局自适应与窗口状态（按 `docs/WINDOWS_UI_DESIGN_SPEC_2026-12-30.md`）：默认窗口 960–1120×640–720 按屏幕计算，最小 920×600；侧栏展开 200px / 折叠 64px（窗口 <1000 默认收起，可手动切换），导航使用真实 PNG 图标；页面内容宽度跟随视口（仅纵向滚动），等宽栅格（GridLayout）与可折行工具条；窗口位置、大小与最大化状态持久化到 `state.properties` 的 `windowX` / `windowY` / `windowWidth` / `windowHeight` / `windowMaximized`；
+- 首页：页头状态胶囊 + 使用说明入口；连接概览卡（状态、订阅、当前节点与端点、连接/立即刷新）；2×2 等宽 KPI 卡（调度排名主指标、当前基准 activeRef、最近决策、出口与本地代理）；系统代理卡；紧凑后台任务条；不重复展示当前节点/综合等级；
+- 节点与评分页：固定头部（标题+健康徽标、自动选择开关与状态、重新测速、更多菜单；订阅/当前节点摘要；搜索框、状态筛选 chip、口径说明入口；固定 40px 选中操作条：设为当前/查看详情）+ 占满剩余高度的虚拟化 `JList` 列表（72px 行：排名标记、节点名+最多 3 个徽标、端点、右侧调度排名指标；分组头 36px 可折叠，默认仅展开进池，搜索/筛选时自动展开匹配分组）；单击只选中，双击/Enter 打开详情；详情弹窗分核心指标与连接信息、可复制；共享 `NodeDisplayText.detailExtra` 过滤重复指标片段；
+- 订阅管理页：页头添加订阅主按钮；单列订阅卡片（信息区：状态圆点/名称/徽标、脱敏地址+复制、最近刷新；操作区：刷新节点、设为当前，全量刷新/编辑/启停/删除收进更多菜单并二次确认）；编辑弹窗分区、滚动、底部固定、URL 校验就地显示；
+- 设置页：页内页签（常规/测速与刷新/本地代理/分流规则/诊断/关于），宽屏两列表单、窄屏单列，底部固定保存栏（关于页隐藏）；常规/诊断使用 40×22 开关行；分流规则包含直连域名与直连 DNS；关于与许可协议独立深色弹窗；
 - 节点页/首页与 Android 共享 `core` 的 `NodeDisplayClassifier` 与同一套 UI 指标口径：节点页按分组展示调度排名速度（含样本数与更新时间）、最近决策样本（类型/字节/时间，过期标“历史样本”）、当前基准 `activeRef`（来源/测量时间）与绝对评分参考；绝对评分仅作参考，健康延迟与下载测速延迟分开标注；旧记录无样本类型时显示“历史记录”；Windows 节点页已补分组与口径说明；
 - 当前基准 `activeRef` 在首页与节点页均有展示（首页显示当前节点对应的来源/时间，节点页对 active 节点显示）；active 指标与切换结果通过 `DesktopController` 的 `updateActiveMetrics` 同源原子更新；
 - Windows 与 Android 各自按本机时机拉取订阅，订阅端点可能轮换，两端候选集合/端点可能不同；跨端对比前请核对节点的 `server:port` 与测速时间（页面口径说明中亦有提示），不要仅凭节点名称判断；
@@ -73,12 +74,12 @@ bash scripts/fetch-xray-windows.sh
 bash scripts/build-windows-stage.sh
 
 # 4. 在 Windows 上安装 Inno Setup 后编译安装包
-ISCC.exe /DAppVersion=2.0.4 desktop\installer\vapk.iss
+ISCC.exe /DAppVersion=2.0.5 desktop\installer\vapk.iss
 ```
 
 也可以直接触发 GitHub Actions 工作流 `Release Windows Installer`（推送 `v*` tag 或手动 `workflow_dispatch`）。产物位于 `dist/Vapk-Setup-<版本>-win64.exe`。
 
-注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.4`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
+注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.5`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
 
 ## 当前限制
 

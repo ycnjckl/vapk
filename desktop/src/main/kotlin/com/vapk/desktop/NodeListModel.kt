@@ -13,14 +13,13 @@ import java.util.Locale
 import javax.swing.AbstractListModel
 
 enum class NodeStatusFilter(val label: String) {
-    ALL("全部状态"),
+    ALL("全部"),
     POOL("进池"),
     ADMITTED("待测"),
     PENDING("待筛选"),
     TESTED("已测"),
     UNTESTED("未测"),
     ABNORMAL("异常"),
-    CURRENT("当前节点"),
 }
 
 sealed class NodeListRow {
@@ -38,7 +37,6 @@ sealed class NodeListRow {
     data class Empty(val message: String) : NodeListRow()
 }
 
-/** Pure row-building logic for the virtualized node list. Kept free of Swing components for tests. */
 object NodeListRows {
     fun matchesQuery(item: NodeDisplayItem, query: String): Boolean {
         val q = query.trim().lowercase(Locale.ROOT)
@@ -61,7 +59,6 @@ object NodeListRows {
                 item.status.contains("异常") ||
                 item.status.contains("失败") ||
                 item.status.contains("未达标")
-        NodeStatusFilter.CURRENT -> item.active
     }
 
     fun build(
@@ -72,7 +69,7 @@ object NodeListRows {
         nowMs: Long,
     ): List<NodeListRow> {
         if (catalog == null) {
-            return listOf(NodeListRow.Empty("请先到“订阅管理”添加订阅。"))
+            return listOf(NodeListRow.Empty("还没有订阅，请先到“订阅管理”添加订阅。"))
         }
         val filteredByGroup = ArrayList<Pair<NodeDisplayGroup, List<NodeDisplayItem>>>()
         var total = 0
@@ -112,12 +109,15 @@ class NodeListModel : AbstractListModel<NodeListRow>() {
         private set
     var nowMs: Long = 0L
         private set
-    val expandedGroups: MutableSet<NodeDisplayGroup> = linkedSetOf(NodeDisplayGroup.POOL)
+    private val manuallyExpandedGroups: MutableSet<NodeDisplayGroup> = linkedSetOf(NodeDisplayGroup.POOL)
 
     private var rows: List<NodeListRow> = emptyList()
     private var itemsByKey: Map<String, NodeDisplayItem> = emptyMap()
 
     val rowCount: Int get() = rows.size
+
+    private val autoExpandAll: Boolean
+        get() = query.isNotBlank() || filter != NodeStatusFilter.ALL
 
     override fun getSize(): Int = rows.size
 
@@ -133,7 +133,8 @@ class NodeListModel : AbstractListModel<NodeListRow>() {
         row is NodeListRow.Item && row.item.nodeKey == key
     }
 
-    fun isExpanded(group: NodeDisplayGroup): Boolean = group in expandedGroups
+    fun isExpanded(group: NodeDisplayGroup): Boolean =
+        if (autoExpandAll) true else group in manuallyExpandedGroups
 
     fun updateCatalog(catalog: NodeDisplayCatalog?, nowMs: Long) {
         this.catalog = catalog
@@ -149,24 +150,25 @@ class NodeListModel : AbstractListModel<NodeListRow>() {
     fun setQuery(value: String) {
         if (query == value) return
         query = value
-        if (value.isNotBlank()) expandedGroups.addAll(NodeDisplayGroup.values().toList())
         rebuild()
     }
 
     fun setFilter(value: NodeStatusFilter) {
         if (filter == value) return
         filter = value
-        if (value != NodeStatusFilter.ALL) expandedGroups.addAll(NodeDisplayGroup.values().toList())
         rebuild()
     }
 
     fun toggleGroup(group: NodeDisplayGroup) {
-        if (!expandedGroups.add(group)) expandedGroups.remove(group)
+        // During search/filter all groups are force-expanded; keep manual state untouched.
+        if (autoExpandAll) return
+        if (!manuallyExpandedGroups.add(group)) manuallyExpandedGroups.remove(group)
         rebuild()
     }
 
     private fun rebuild() {
-        val newRows = NodeListRows.build(catalog, query, filter, expandedGroups, nowMs)
+        val expanded = if (autoExpandAll) NodeDisplayGroup.values().toSet() else manuallyExpandedGroups.toSet()
+        val newRows = NodeListRows.build(catalog, query, filter, expanded, nowMs)
         val oldCount = rows.size
         rows = emptyList()
         itemsByKey = newRows.filterIsInstance<NodeListRow.Item>().associate { it.item.nodeKey to it.item }
@@ -178,17 +180,23 @@ class NodeListModel : AbstractListModel<NodeListRow>() {
 
 /** Shared display formatting used by home, node list and node detail dialog. */
 object NodeUiFormat {
-    fun nodeTime(ms: Long): String {
+    fun nodeTime(ms: Long, seconds: Boolean = true): String {
         if (ms <= 0L) return "--"
         val now = Calendar.getInstance()
         val then = Calendar.getInstance().apply { timeInMillis = ms }
         val sameDay = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
-        val pattern = if (sameDay) "HH:mm:ss" else "MM-dd HH:mm"
+        val pattern = when {
+            !sameDay -> "MM-dd HH:mm"
+            seconds -> "HH:mm:ss"
+            else -> "HH:mm"
+        }
         return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ms))
     }
 
     fun speedMbps(value: Double): String = String.format(Locale.US, "%.1f", value)
+
+    fun speedMbps2(value: Double): String = String.format(Locale.US, "%.2f", value)
 
     fun score(value: Double): String = String.format(Locale.US, "%.1f", value)
 

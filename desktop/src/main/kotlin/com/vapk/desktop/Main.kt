@@ -116,6 +116,32 @@ private class EqualGridPanel(
     override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
 }
 
+/** Simple vertical stack: full container width per child, content-driven heights. */
+private class VerticalStackLayout : java.awt.LayoutManager {
+    override fun addLayoutComponent(name: String?, comp: Component?) {}
+    override fun removeLayoutComponent(comp: Component?) {}
+    private fun visibleChildren(parent: java.awt.Container): List<Component> =
+        (0 until parent.componentCount).map { parent.getComponent(it) }.filter { it.isVisible }
+    override fun preferredLayoutSize(parent: java.awt.Container): Dimension {
+        val insets = parent.insets
+        val kids = visibleChildren(parent)
+        val w = kids.maxOfOrNull { it.preferredSize.width } ?: 0
+        val h = kids.sumOf { it.preferredSize.height }
+        return Dimension(w + insets.left + insets.right, h + insets.top + insets.bottom)
+    }
+    override fun minimumLayoutSize(parent: java.awt.Container): Dimension = preferredLayoutSize(parent)
+    override fun layoutContainer(parent: java.awt.Container) {
+        val insets = parent.insets
+        val w = (parent.width - insets.left - insets.right).coerceAtLeast(0)
+        var y = insets.top
+        for (child in visibleChildren(parent)) {
+            val ph = child.preferredSize.height
+            child.setBounds(insets.left, y, w, ph)
+            y += ph
+        }
+    }
+}
+
 private class SidebarNavItem(
     pageName: String,
     val iconName: String,
@@ -144,8 +170,8 @@ private class SidebarNavItem(
     init {
         isOpaque = false
         preferredSize = Dimension(176, 40)
-        maximumSize = Dimension(Int.MAX_VALUE, 40)
-        minimumSize = Dimension(40, 40)
+        maximumSize = Dimension(176, 40)
+        minimumSize = Dimension(176, 40)
         alignmentX = Component.LEFT_ALIGNMENT
         add(indicator, BorderLayout.WEST)
         add(content, BorderLayout.CENTER)
@@ -175,8 +201,10 @@ private class SidebarNavItem(
     fun setCollapsed(value: Boolean) {
         collapsed = value
         textLabel.isVisible = !value
-        preferredSize = Dimension(if (value) 40 else 176, 40)
-        maximumSize = Dimension(Int.MAX_VALUE, 40)
+        val itemWidth = if (value) 40 else 176
+        preferredSize = Dimension(itemWidth, 40)
+        maximumSize = Dimension(itemWidth, 40)
+        minimumSize = Dimension(itemWidth, 40)
         content.layout = if (value) FlowLayout(FlowLayout.CENTER, 0, 0) else FlowLayout(FlowLayout.LEFT, 10, 0)
         content.border = if (value) EmptyBorder(0, 0, 0, 0) else EmptyBorder(0, 12, 0, 8)
         revalidate()
@@ -199,10 +227,10 @@ private class SidebarNavItem(
         textLabel.foreground = if (selected) Ui.TEXT else Ui.TEXT_SECONDARY
         textLabel.font = Ui.font(14, selected)
         super.paintComponent(g)
-        if (hasFocus()) {
+        if (isFocusOwner) {
             val g3 = g.create() as java.awt.Graphics2D
             g3.color = Ui.FOCUS_RING
-            g3.stroke = java.awt.BasicStroke(2f)
+            g3.stroke = java.awt.BasicStroke(1f)
             g3.drawRoundRect(1, 1, width - 2, height - 2, 8, 8)
             g3.dispose()
         }
@@ -335,6 +363,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         }
         val root = JPanel(BorderLayout()).apply { background = Ui.BG; isOpaque = true }
         contentPane = root
+        root.isFocusable = true
         sidebarPanel = buildSidebar()
         root.add(sidebarPanel, BorderLayout.WEST)
         centerPanel.add(Ui.paddedScroll(buildHomePage()), "首页")
@@ -366,6 +395,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         showCard("首页")
         if (startMinimized && trayIcon != null) isVisible = false else { isVisible = true; toFront() }
         adaptSidebar()
+        SwingUtilities.invokeLater { contentPane.requestFocusInWindow() }
     }
 
     private fun applyInitialWindowBounds() {
@@ -433,14 +463,14 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             preferredSize = Dimension(200, 0)
         }
         val top = JPanel().apply {
-            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            layout = VerticalStackLayout()
             isOpaque = false
-            alignmentX = Component.LEFT_ALIGNMENT
         }
         val brand = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
             isOpaque = false
             preferredSize = Dimension(176, 56)
-            maximumSize = Dimension(Int.MAX_VALUE, 56)
+            minimumSize = Dimension(176, 56)
+            maximumSize = Dimension(176, 56)
             border = EmptyBorder(10, 4, 0, 0)
         }
         brandIconLabel = JLabel(javax.swing.ImageIcon(Ui.brandIconImage(32)))
@@ -586,7 +616,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         homeSubLine = Ui.label("订阅：无 · 当前节点：未选择", 13, Ui.TEXT_SECONDARY)
         homeNodeLine = Ui.label("", 13, Ui.TEXT_SECONDARY)
         homeNodeLine.isVisible = false
-        homeEndpointLine = Ui.label("", 12, Ui.TEXT_TERTIARY).apply { font = Ui.monoFont(12) }
+        homeEndpointLine = Ui.label("", 12, Ui.TEXT_TERTIARY)
         left.add(homeSubLine)
         left.add(Ui.spacer(2))
         left.add(homeEndpointLine)
@@ -651,7 +681,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         return EqualGridPanel(
             cards = listOf(rankCard, refCard, decisionCard, exitCard),
             gap = 12,
-            columnsFor = { width -> if (width >= 1040) 4 else if (width >= 760) 2 else 1 },
+            columnsFor = { width -> if (width >= 1040) 4 else if (width >= 620) 2 else 1 },
         ).apply {
             alignmentX = Component.LEFT_ALIGNMENT
             maximumSize = Dimension(Int.MAX_VALUE, preferredSize.height)

@@ -1,6 +1,6 @@
 # Vapk Windows 桌面版
 
-Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.5`（`DesktopStore.APP_VERSION`，与 Android 同步）。
+Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.6`（`DesktopStore.APP_VERSION`，与 Android 同步）。
 
 ## 功能
 
@@ -74,12 +74,12 @@ bash scripts/fetch-xray-windows.sh
 bash scripts/build-windows-stage.sh
 
 # 4. 在 Windows 上安装 Inno Setup 后编译安装包
-ISCC.exe /DAppVersion=2.0.5 desktop\installer\vapk.iss
+ISCC.exe /DAppVersion=2.0.6 desktop\installer\vapk.iss
 ```
 
 也可以直接触发 GitHub Actions 工作流 `Release Windows Installer`（推送 `v*` tag 或手动 `workflow_dispatch`）。产物位于 `dist/Vapk-Setup-<版本>-win64.exe`。
 
-注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.5`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
+注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.6`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
 
 ## 当前限制
 

@@ -12,6 +12,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.vapk.tv.data.AppRepository
+import com.vapk.core.config.AboutInfo
 import com.vapk.core.config.PreferenceMigrations
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.xray.XrayNative
@@ -171,6 +172,13 @@ class SettingsActivity : Activity() {
         })
         advancedContainer.addView(UiKit.actionButton(this, "查看诊断日志") { showXrayLogs() })
 
+        val (versionName, versionCode) = packageVersion()
+        root.addView(UiKit.dividerSpace(this, 12))
+        root.addView(UiKit.textView(this, "关于", 20f, UiKit.TEXT, bold = true))
+        root.addView(UiKit.textView(this, AboutInfo.aboutSummary(versionName, versionCode), 14f, UiKit.TEXT))
+        root.addView(UiKit.actionButton(this, "查看许可协议与第三方声明") {
+            showAboutDialog(versionName, versionCode)
+        })
         root.addView(UiKit.dividerSpace(this, 12))
         root.addView(UiKit.actionButton(this, "保存设置") {
             save()
@@ -185,6 +193,28 @@ class SettingsActivity : Activity() {
     }
 
     private fun helper(text: String): TextView = UiKit.textView(this, text, 13f, UiKit.MUTED)
+
+    private fun packageVersion(): Pair<String, Int?> {
+        val info = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+        val name = info?.versionName?.takeIf { it.isNotBlank() } ?: "unknown"
+        @Suppress("DEPRECATION")
+        val code = info?.versionCode
+        return name to code
+    }
+
+    private fun showAboutDialog(versionName: String, versionCode: Int?) {
+        val view = TextView(this).apply {
+            text = AboutInfo.licenseDialogText(versionName, versionCode)
+            textSize = 13f
+            setTextColor(UiKit.TEXT)
+            setPadding(32, 24, 32, 24)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("许可协议与第三方声明")
+            .setView(ScrollView(this).apply { addView(view) })
+            .setPositiveButton("关闭", null)
+            .show()
+    }
 
     private fun advancedFieldLabel(text: String): TextView =
         UiKit.textView(this, text, 15f, UiKit.TEXT, bold = true).apply {

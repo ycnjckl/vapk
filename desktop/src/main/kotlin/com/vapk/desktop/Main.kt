@@ -1,5 +1,6 @@
 package com.vapk.desktop
 
+import com.vapk.core.config.AboutInfo
 import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.model.RuleMode
 import com.vapk.core.net.SocksHttpClient
@@ -479,6 +480,13 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         }
         root.add(advancedToggle)
         root.add(Ui.spacer(10))
+        root.add(Ui.label("关于", 20, Ui.TEXT, true))
+        root.add(Ui.label("${AboutInfo.APP_NAME} 版本 ${DesktopStore.APP_VERSION}", 13, Ui.TEXT))
+        root.add(Ui.label("开发者：${AboutInfo.DEVELOPER}", 12, Ui.MUTED))
+        root.add(Ui.label("许可证：${AboutInfo.LICENSE_NAME}", 12, Ui.MUTED))
+        root.add(Ui.label("项目主页：${AboutInfo.PROJECT_URL}", 12, Ui.MUTED))
+        root.add(Ui.fullButton("查看许可协议与第三方声明") { showAboutDialog() })
+        root.add(Ui.spacer(8))
         settingsMessage = Ui.label("", 13, Ui.MUTED)
         settingsMessage.alignmentX = Component.LEFT_ALIGNMENT
         root.add(settingsMessage)
@@ -488,6 +496,21 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             preferredSize = Dimension(160, 42)
         })
         return root
+    }
+
+    private fun showAboutDialog() {
+        val area = JTextArea(AboutInfo.licenseDialogText(DesktopStore.APP_VERSION), 22, 76).apply {
+            isEditable = false
+            lineWrap = true
+            wrapStyleWord = true
+            caretPosition = 0
+        }
+        val scroll = JScrollPane(area).apply {
+            preferredSize = Dimension(760, 460)
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_ALWAYS
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        }
+        JOptionPane.showMessageDialog(this, scroll, "许可协议与第三方声明", JOptionPane.INFORMATION_MESSAGE)
     }
 
     private fun showCard(name: String) {

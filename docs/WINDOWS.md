@@ -1,6 +1,6 @@
 # Vapk Windows 桌面版
 
-Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.2`（`DesktopStore.APP_VERSION`，与 Android 同步）。
+Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 `2.0.3`（`DesktopStore.APP_VERSION`，与 Android 同步）。
 
 ## 功能
 
@@ -18,6 +18,7 @@ Windows 版本与 Android 共用 `core` 业务逻辑与调度器。当前版本 
 - DNS 行为与 Android 对齐：Windows 无 TUN/FakeDNS，分流采用 `AsIs` 按域名匹配，代理流量交给出口节点远程解析；本地直连/Nodes 解析使用共享 `223.5.5.5`（`SharedDns`，UseIPv4）并显式直连，不依赖系统 DNS；
 - 系统代理开关默认关闭（关闭软件/断开连接恢复原设置）；默认启动显示主窗口，仅传 `--minimized`（安装时可选的开机自动启动项）时最小化到托盘；关闭窗口默认最小化到托盘；若系统托盘不可用，`--minimized` 仍会显示主窗口；
 - 可选本地诊断：默认关闭；开启后 JSONL（4MiB 分片/20MiB/7 天）、脱敏导出、清除、15 分钟深度诊断窗口（每 2 分钟当前节点 256KB，受预算/计量/漫游约束）；
+- 设置页提供“关于”信息：开发者、版本号、MIT + NO CLAUDE License (MITNC-1.0)、项目主页、隐私说明与第三方组件声明；
 - 安装包内置 Temurin 17 JRE、Xray Windows x64 内核、geosite/geoip 与 gfwlist。
 
 ## 安装与使用
@@ -66,12 +67,12 @@ bash scripts/fetch-xray-windows.sh
 bash scripts/build-windows-stage.sh
 
 # 4. 在 Windows 上安装 Inno Setup 后编译安装包
-ISCC.exe /DAppVersion=2.0.2 desktop\installer\vapk.iss
+ISCC.exe /DAppVersion=2.0.3 desktop\installer\vapk.iss
 ```
 
 也可以直接触发 GitHub Actions 工作流 `Release Windows Installer`（推送 `v*` tag 或手动 `workflow_dispatch`）。产物位于 `dist/Vapk-Setup-<版本>-win64.exe`。
 
-注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.2`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
+注意：仓库内 `desktop/installer/vapk.iss` 的默认 `AppVersion` 为当前 `2.0.3`；CI 发布工作流仍通过 `-DAppVersion` 注入实际版本，本地构建建议显式传入 `/DAppVersion=<版本>`。
 
 ## 当前限制
 

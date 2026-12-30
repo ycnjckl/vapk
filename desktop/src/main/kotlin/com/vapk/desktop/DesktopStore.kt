@@ -66,7 +66,7 @@ data class WindowBounds(
 
 /** Desktop-local persistence: settings/subscriptions in properties files, pool/scores in compact binary. */
 object DesktopStore {
-    const val APP_VERSION = "2.0.6"
+    const val APP_VERSION = "2.0.7"
 
     private const val MIN_WINDOW_WIDTH = 640
     private const val MIN_WINDOW_HEIGHT = 480

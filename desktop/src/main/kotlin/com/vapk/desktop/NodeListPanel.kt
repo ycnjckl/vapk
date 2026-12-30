@@ -183,7 +183,6 @@ private class NodeCellRenderer : ListCellRenderer<NodeListRow> {
 }
 
 private class NodeItemRenderer : JPanel(BorderLayout(12, 0)) {
-    private var availableWidth = 760
     private var selectedState = false
     private var focusState = false
 
@@ -254,7 +253,6 @@ private class NodeItemRenderer : JPanel(BorderLayout(12, 0)) {
     }
 
     fun render(row: NodeListRow.Item, isSelected: Boolean, hasFocus: Boolean, width: Int): NodeItemRenderer {
-        availableWidth = width
         selectedState = isSelected
         focusState = hasFocus
         val item = row.item
@@ -275,6 +273,9 @@ private class NodeItemRenderer : JPanel(BorderLayout(12, 0)) {
         if (item.manualLocked) tagSpecs.add("手动" to Ui.Tone.ACCENT)
         if (item.stable) tagSpecs.add("稳定" to Ui.Tone.NEUTRAL)
         if (quarantined) tagSpecs.add("隔离" to Ui.Tone.DANGER)
+        if (row.group == NodeDisplayGroup.TESTED && item.status.contains("未达标")) {
+            tagSpecs.add("未达标" to Ui.Tone.DANGER)
+        }
         if (item.inFlight) tagSpecs.add("测速中" to Ui.Tone.ACCENT)
         else if (item.retestAfterMs > now) tagSpecs.add("待复测" to Ui.Tone.WARNING)
 
@@ -317,7 +318,10 @@ private class NodeItemRenderer : JPanel(BorderLayout(12, 0)) {
         return this
     }
 
-    override fun getPreferredSize(): Dimension = Dimension(availableWidth.coerceAtLeast(200), 72)
+    // Fixed preferred width: returning the current list width here makes JList's preferred width
+    // follow its own width, so after the window shrinks the list stays wider than the viewport
+    // and the right-hand metric column is clipped off-screen.
+    override fun getPreferredSize(): Dimension = Dimension(320, 72)
 
     override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, 72)
 
@@ -343,7 +347,6 @@ private class NodeItemRenderer : JPanel(BorderLayout(12, 0)) {
 }
 
 private class NodeHeaderRenderer : JPanel(BorderLayout()) {
-    private var availableWidth = 760
     private val iconLabel = JLabel()
     private val titleLabel = JLabel().apply { font = Ui.font(14, true) }
     private val countLabel = JLabel().apply { font = Ui.font(12); foreground = Ui.TEXT_TERTIARY }
@@ -361,20 +364,18 @@ private class NodeHeaderRenderer : JPanel(BorderLayout()) {
     }
 
     fun render(row: NodeListRow.Header, width: Int): NodeHeaderRenderer {
-        availableWidth = width
         iconLabel.icon = Ui.icon(if (row.expanded) "chevron_down" else "chevron_right", 16, Ui.TEXT_TERTIARY)
         titleLabel.text = row.group.title
         titleLabel.foreground = if (row.expanded) Ui.TEXT else Ui.TEXT_SECONDARY
-        countLabel.text = row.count.toString()
+        countLabel.text = if (row.count != row.totalCount) "${row.count}/${row.totalCount}" else row.count.toString()
         return this
     }
 
-    override fun getPreferredSize(): Dimension = Dimension(availableWidth.coerceAtLeast(200), 38)
+    override fun getPreferredSize(): Dimension = Dimension(240, 38)
     override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, 38)
 }
 
 private class NodeEmptyRenderer : JPanel(BorderLayout()) {
-    private var availableWidth = 760
     private val messageLabel = JLabel("").apply {
         font = Ui.font(13)
         foreground = Ui.TEXT_TERTIARY
@@ -387,11 +388,10 @@ private class NodeEmptyRenderer : JPanel(BorderLayout()) {
     }
 
     fun render(row: NodeListRow.Empty, width: Int): NodeEmptyRenderer {
-        availableWidth = width
         messageLabel.text = row.message
         return this
     }
 
-    override fun getPreferredSize(): Dimension = Dimension(availableWidth.coerceAtLeast(200), 56)
+    override fun getPreferredSize(): Dimension = Dimension(240, 56)
     override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, 56)
 }

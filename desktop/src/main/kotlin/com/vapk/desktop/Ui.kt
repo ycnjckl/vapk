@@ -407,6 +407,62 @@ object Ui {
             alignmentX = Component.LEFT_ALIGNMENT
         }
 
+    /**
+     * Single-row container that centers its children vertically (and optionally horizontally).
+     * Swing's FlowLayout pins children to the top when the row is taller than its content, which
+     * makes nav items / toolbar buttons look off-center in fixed-height rows.
+     */
+    private class CenterRowLayout(
+        private val hgap: Int,
+        private val center: Boolean,
+    ) : LayoutManager {
+        override fun addLayoutComponent(name: String?, comp: Component?) {}
+        override fun removeLayoutComponent(comp: Component?) {}
+
+        private fun visible(parent: java.awt.Container): List<Component> =
+            (0 until parent.componentCount).map { parent.getComponent(it) }.filter { it.isVisible }
+
+        override fun preferredLayoutSize(parent: java.awt.Container): Dimension {
+            val insets = parent.insets
+            val kids = visible(parent)
+            val contentW = kids.sumOf { it.preferredSize.width } + hgap * (kids.size - 1).coerceAtLeast(0)
+            val contentH = kids.maxOfOrNull { it.preferredSize.height } ?: 0
+            return Dimension(contentW + insets.left + insets.right, contentH + insets.top + insets.bottom)
+        }
+
+        override fun minimumLayoutSize(parent: java.awt.Container): Dimension = preferredLayoutSize(parent)
+
+        override fun layoutContainer(parent: java.awt.Container) {
+            val insets = parent.insets
+            val kids = visible(parent)
+            if (kids.isEmpty()) return
+            val dims = kids.map { it.preferredSize }
+            val totalW = dims.sumOf { it.width } + hgap * (kids.size - 1).coerceAtLeast(0)
+            val maxH = dims.maxOf { it.height }
+            val availW = (parent.width - insets.left - insets.right).coerceAtLeast(0)
+            var x = if (center) insets.left + (availW - totalW) / 2 else insets.left
+            val availH = (parent.height - insets.top - insets.bottom).coerceAtLeast(0)
+            val top = insets.top + (availH - maxH) / 2
+            for (i in kids.indices) {
+                val d = dims[i]
+                kids[i].setBounds(x, top + (maxH - d.height) / 2, d.width, d.height)
+                x += d.width + hgap
+            }
+        }
+    }
+
+    fun centerRowLayout(hgap: Int = SPACE_8, center: Boolean = false): LayoutManager =
+        CenterRowLayout(hgap, center)
+
+    /** Stretching single-row container with vertical centering; [center] also centers horizontally. */
+    fun centerRow(hgap: Int = SPACE_8, center: Boolean = false): JPanel =
+        object : JPanel(CenterRowLayout(hgap, center)) {
+            override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
+        }.apply {
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
+
     /** Rounded surface container with configurable layout (Surface + 1px Border + radius 10). */
     fun surfacePanel(layout: LayoutManager): JPanel = SurfacePanel().apply {
         this.layout = layout

@@ -120,7 +120,7 @@ class WrapLayout(
                 for (i in index until rowEnd) {
                     val c = components[i]
                     val d = dimensions[i]
-                    c.setBounds(x, y, d.width, d.height)
+                    c.setBounds(x, y + (rowHeight - d.height) / 2, d.width, d.height)
                     x += d.width + hgap
                 }
                 y += rowHeight + vgap

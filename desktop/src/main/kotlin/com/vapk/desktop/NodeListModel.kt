@@ -27,6 +27,8 @@ sealed class NodeListRow {
         val group: NodeDisplayGroup,
         val count: Int,
         val expanded: Boolean,
+        /** Total items in this group before the active query/filter is applied. */
+        val totalCount: Int = count,
     ) : NodeListRow()
 
     data class Item(
@@ -71,19 +73,31 @@ object NodeListRows {
         if (catalog == null) {
             return listOf(NodeListRow.Empty("还没有订阅，请先到“订阅管理”添加订阅。"))
         }
-        val filteredByGroup = ArrayList<Pair<NodeDisplayGroup, List<NodeDisplayItem>>>()
+        val filteredByGroup = ArrayList<Triple<NodeDisplayGroup, List<NodeDisplayItem>, Int>>()
         var total = 0
         for (group in NodeDisplayGroup.values()) {
-            val items = catalog.items(group).filter { item ->
+            val allItems = catalog.items(group)
+            val items = allItems.filter { item ->
                 matchesQuery(item, query) && matchesFilter(item, filter, nowMs)
             }
-            filteredByGroup.add(group to items)
+            filteredByGroup.add(Triple(group, items, allItems.size))
             total += items.size
         }
         val rows = ArrayList<NodeListRow>()
-        for ((group, items) in filteredByGroup) {
+        val filtering = query.isNotBlank() || filter != NodeStatusFilter.ALL
+        for ((group, items, totalInGroup) in filteredByGroup) {
+            // When searching/filtering, hide groups with no matches instead of showing a stack of
+            // "0" headers that contradict the filter-chip counts and waste vertical space.
+            if (filtering && items.isEmpty()) continue
             val expanded = group in expandedGroups
-            rows.add(NodeListRow.Header(group = group, count = items.size, expanded = expanded))
+            rows.add(
+                NodeListRow.Header(
+                    group = group,
+                    count = items.size,
+                    expanded = expanded,
+                    totalCount = totalInGroup,
+                ),
+            )
             if (expanded) {
                 items.forEach { item -> rows.add(NodeListRow.Item(item = item, group = group)) }
             }

@@ -160,7 +160,7 @@ private class SidebarNavItem(
         font = Ui.font(14)
         foreground = Ui.TEXT_SECONDARY
     }
-    private val content = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
+    private val content = JPanel(Ui.centerRowLayout(10)).apply {
         isOpaque = false
         border = EmptyBorder(0, 12, 0, 8)
         add(iconLabel)
@@ -205,7 +205,7 @@ private class SidebarNavItem(
         preferredSize = Dimension(itemWidth, 40)
         maximumSize = Dimension(itemWidth, 40)
         minimumSize = Dimension(itemWidth, 40)
-        content.layout = if (value) FlowLayout(FlowLayout.CENTER, 0, 0) else FlowLayout(FlowLayout.LEFT, 10, 0)
+        content.layout = if (value) Ui.centerRowLayout(0, center = true) else Ui.centerRowLayout(10)
         content.border = if (value) EmptyBorder(0, 0, 0, 0) else EmptyBorder(0, 12, 0, 8)
         revalidate()
         repaint()
@@ -466,12 +466,11 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             layout = VerticalStackLayout()
             isOpaque = false
         }
-        val brand = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
-            isOpaque = false
+        val brand = Ui.centerRow(8).apply {
             preferredSize = Dimension(176, 56)
             minimumSize = Dimension(176, 56)
             maximumSize = Dimension(176, 56)
-            border = EmptyBorder(10, 4, 0, 0)
+            border = EmptyBorder(0, 4, 0, 4)
         }
         brandIconLabel = JLabel(javax.swing.ImageIcon(Ui.brandIconImage(32)))
         brandTitle = Ui.label("Vapk", 18, Ui.TEXT, true)
@@ -563,8 +562,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         }
         header.add(left, BorderLayout.CENTER)
         if (right != null) {
-            val rightPanel = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply {
-                isOpaque = false
+            val rightPanel = Ui.centerRow(8).apply {
                 add(right)
             }
             header.add(rightPanel, BorderLayout.EAST)
@@ -621,7 +619,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         left.add(Ui.spacer(2))
         left.add(homeEndpointLine)
         card.add(left, BorderLayout.CENTER)
-        val actions = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply { isOpaque = false }
+        val actions = Ui.centerRow(8)
         refreshButton = Ui.button("立即刷新", iconName = "refresh") { DesktopController.refreshActive() }
         connectButton = Ui.button("连接", primary = true) { DesktopController.toggleConnection() }
         actions.add(refreshButton)
@@ -763,14 +761,12 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             border = EmptyBorder(20, 24, 8, 24)
         }
         val row1 = Ui.row(BorderLayout())
-        val left = JPanel(FlowLayout(FlowLayout.LEFT, 10, 0)).apply {
-            isOpaque = false
+        val left = Ui.centerRow(10).apply {
             add(Ui.label("节点与评分", 22, Ui.TEXT, true))
             nodesHealthBadge = Ui.badge("未连接", Ui.Tone.NEUTRAL)
             add(nodesHealthBadge)
         }
-        val right = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply {
-            isOpaque = false
+        val right = Ui.centerRow(8).apply {
             autoStatusLabel = Ui.label("自动选择 · 开（速度优先）", 12, Ui.TEXT_SECONDARY)
             add(autoStatusLabel)
             autoSwitch = Ui.switch(true) { enabled ->
@@ -869,6 +865,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val q = nodeSearchField.text.orEmpty()
         nodeSearchClear.isVisible = q.isNotEmpty()
         if (::nodeListPanel.isInitialized) nodeListPanel.setQuery(q)
+        if (::nodesFilterChips.isInitialized) updateFilterChipStyles()
     }
 
     private fun updateFilterChipStyles() {
@@ -886,6 +883,8 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private fun filterCount(filter: NodeStatusFilter): Int {
         val catalog = lastNodeCatalog ?: return 0
         val now = System.currentTimeMillis()
+        // Filter chips show stable category totals; active query/filter matches are shown in
+        // group headers as visible/total so both numbers reconcile.
         return catalog.sections.sumOf { section ->
             section.items.count { item -> NodeListRows.matchesFilter(item, filter, now) }
         }
@@ -908,7 +907,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             foreground = Ui.TEXT_TERTIARY
         }
         bar.add(nodeSelectionLabel, BorderLayout.CENTER)
-        val actions = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply { isOpaque = false }
+        val actions = Ui.centerRow(8)
         nodeSetCurrentButton = Ui.button("设为当前", primary = true) {
             val item = selectedNodeItem ?: return@button
             if (item.group != NodeDisplayGroup.POOL) return@button
@@ -1231,8 +1230,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
         val card = Ui.card()
         card.maximumSize = Dimension(880, card.preferredSize.height)
         val row1 = Ui.row(BorderLayout(8, 0))
-        val left = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply {
-            isOpaque = false
+        val left = Ui.centerRow(8).apply {
             add(Ui.dot(if (active) Ui.SUCCESS else if (!sub.enabled) Ui.DISABLED else Ui.TEXT_TERTIARY, 8))
             add(Ui.label(sub.name, 15, if (!sub.enabled) Ui.TEXT_TERTIARY else Ui.TEXT, true))
             if (active) add(Ui.badge("当前", Ui.Tone.SUCCESS))
@@ -1267,7 +1265,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
             "最近刷新：${SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(it))}"
         } ?: "尚未刷新"
         row3.add(Ui.label(meta, 12, Ui.TEXT_TERTIARY), BorderLayout.CENTER)
-        val actions = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply { isOpaque = false }
+        val actions = Ui.centerRow(8)
         actions.add(Ui.smallButton("刷新节点") { DesktopController.refreshSubscription(sub.id, notifyIfRunning = true) })
         if (!active) {
             actions.add(Ui.smallButton("设为当前") {
@@ -1716,9 +1714,7 @@ private class MainWindow(private val startMinimized: Boolean) : JFrame(), Deskto
     private fun buildSettingsAboutTab(): JPanel {
         val root = settingsContent()
         val card = Ui.card()
-        val head = JPanel(FlowLayout(FlowLayout.LEFT, 12, 0)).apply {
-            isOpaque = false
-            alignmentX = Component.LEFT_ALIGNMENT
+        val head = Ui.centerRow(12).apply {
             add(JLabel(javax.swing.ImageIcon(Ui.brandIconImage(48))))
             val text = JPanel().apply {
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)

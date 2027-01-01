@@ -1,7 +1,7 @@
 # 相对 Top 8 调度实现说明
 
 日期：2026-12-29  
-状态：已实现的默认调度策略，对齐当前 2.0.8 代码；平台设置不再暴露 Top 8/自动校准开关，参数以 `core/config/AppDefaults.kt` 为准。
+状态：已实现的默认调度策略，对齐当前 2.0.9 代码；平台设置不再暴露 Top 8/自动校准开关，参数以 `core/config/AppDefaults.kt` 为准。
 
 ## 1. 默认策略与兼容
 
@@ -51,6 +51,7 @@ v1 fallback：缺失新字段时从 `validSamples/routineMedianSpeedMbps/recentO
 - `buildRelativeTop8Pool`：active 占 1 席置顶；其他席位优先 quality，不足补 degraded 展示，再保留旧 pool/seed 作为 fallback 展示；隔离/隔离标记非零成员排除。
 - 满池 fresh 时：stale 成员不参与滞回、可被 fresh 合格候选直接替换；stale 替换后剩余 challenger 继续与最弱 fresh 成员比较：多样本 `1.10×`、单样本 `1.15×`；平局 `stable desc -> latency asc -> lastDecisionAtMs desc -> nodeKey asc`。
 - 全量刷新与普通筛选/调度覆盖 CandidateScope（含 seed 池）；历史 catalog 不在 CandidateScope 不参与筛选/复测/切换。
+- 非 CandidateScope 的历史候选状态在 tick / fetch / bootstrap / 全量刷新后裁剪：仅保留最近测过的至多 `AppDefaults.HISTORICAL_CANDIDATES_MAX = 100` 条用于“已测候选”展示（未测且出域的旧候选直接丢弃；active/manual/lastGood/latestFetched/队列/inFlight 保护键始终保留），避免订阅端点轮换导致 `snapshot.candidates` 与节点页无限累积。
 - 队列不变量（相对模式）：`screenedPending ⊆ CandidateScope`、`admittedKeys ⊆ screenedPending ∩ CandidateScope`；scope 收缩（`latestFetchedKeys` 覆盖、pool 重建、seed → 自有 pool 切换）时裁剪 scope 外的 pending/admitted；`promoteNewQueue`、`applyScreening`、`planNextSlot` 全链路受 CandidateScope 约束。
 - 相对模式 `planNextSlot` 按 CandidateScope 过滤并消费 `retestAfterMs/retestReason/recheckPriority`。
 - pool 文件顺序是构建时快照（只在离散构建事件写入，不随 ranking 刷新重建）；UI 展示按当前有效 `rankingSpeedMbps` 重排且 active 置顶（同速时按原 pool 顺序稳定排序），`poolRank` 按最终展示顺序从 1 递增分配；`StartupPlanner` 仍以 curated pool 顺序作为冷启动回退顺序（该契约保持不变）。

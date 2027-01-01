@@ -1,6 +1,6 @@
 # Vapk 架构说明
 
-版本：1.0（2026-12-29，对齐当前 2.0.8 代码）
+版本：1.0（2026-12-29，对齐当前 2.0.9 代码）
 
 ## 1. 模块划分
 
@@ -146,6 +146,7 @@ probe-results.log / probe-xray.log / xray-run.log（排障日志）
   - `ALL_APPS_EXCEPT_BYPASS`（默认）：所有 App 走 VPN，仅 `vpnBypassPackages`（`VpnBypassRules` 校验、默认推荐 `com.dangbei.screencast` / `com.tv.filemanager.os` / `app.orchard.tv`）加自身包逐个 `addDisallowedApplication`；被排除 App 的监听与应答回到物理网卡，其互联网流量也直接走底层网络。
   - `ONLY_SELECTED`（高级）：仅 `vpnProxyPackages` 逐个 `addAllowedApplication` 走 VPN，其余 App（含其局域网服务）直连；列表为空或没有已安装的有效应用时连接报错，自身包永不加入允许列表。
   - 设置页高级选项“VPN 应用范围”切换模式并显示当前列表数量；`VpnAppPickerActivity` 按模式复用应用选择页（列出可启动或已选且 uid>=10000 的应用；共享系统 UID 的 uid 1000 等应用不可选；`ONLY_SELECTED` 提供全选/清空），保存后重连生效。
+- 候选裁剪与节点页性能：非 CandidateScope 的历史候选在 tick/fetch/bootstrap/全量刷新后裁剪，仅保留最近测过的至多 `AppDefaults.HISTORICAL_CANDIDATES_MAX = 100` 条（未测且出域的旧候选直接丢弃），避免订阅端点轮换导致 `snapshot.candidates` 无限增长；Android `NodeListActivity` 在后台线程读取快照并运行 `NodeDisplayClassifier`，仅池/队列全量展示，已测/未测历史候选默认各显示前 10 条并可按 30 条分页加载，打开页面不再阻塞主线程渲染上千卡片。
 - Windows 配置：本地 SOCKS(12808)/HTTP(12809) inbound，无 TUN/FakeDNS/API；`domainStrategy=AsIs`，代理域名为出口远程解析，本地 DNS 仅使用共享 223.5.5.5 并显式直连。
 - 热切换：Android 已加载节点通过 gRPC `OverrideBalancerTarget`，新节点/池变化通过保留 TUN fd 的受控核心重载；Windows 重写配置并重启本地 Xray 进程；两端切换后都做 3s 健康校验，失败回滚。
 

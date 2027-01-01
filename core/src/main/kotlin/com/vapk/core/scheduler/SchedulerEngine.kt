@@ -60,6 +60,46 @@ class SchedulerEngine(private val policy: SchedulerPolicy = SchedulerPolicy()) {
             .toList()
     }
 
+    /**
+     * Drops accumulated candidate states outside CandidateScope. Historical endpoints from
+     * rotated subscriptions are not used for scheduling once they leave scope; keep only the
+     * most recently tested ones (bounded by [SchedulerPolicy.historicalCandidatesMax]) so the
+     * snapshot and node list do not grow without bound. Returns the number of removed states.
+     */
+    fun pruneHistoricalCandidates(
+        snapshot: SchedulerSnapshot,
+        scopeKeys: Set<String>,
+        maxHistorical: Int = policy.historicalCandidatesMax,
+    ): Int {
+        val keep = HashSet<String>(scopeKeys)
+        keep.addAll(snapshot.latestFetchedKeys)
+        keep.addAll(snapshot.admittedKeys)
+        keep.addAll(snapshot.screenedPending)
+        snapshot.inFlight?.nodeKey?.let { keep.add(it) }
+        snapshot.pendingRelativeRecheck.forEach { keep.add(it.nodeKey) }
+        listOfNotNull(
+            snapshot.activeNodeKey,
+            snapshot.manualNodeKey,
+            snapshot.autoSelectedNodeKey,
+            snapshot.lastGoodNodeKey,
+        ).forEach { keep.add(it) }
+        val historical = snapshot.candidates.values.filter { it.nodeKey !in keep }
+        if (historical.isEmpty()) return 0
+        val limit = maxHistorical.coerceAtLeast(0)
+        val keptHistorical = historical.asSequence()
+            .filter { it.lastTestedAtMs > 0L || it.lastDecisionAtMs > 0L }
+            .sortedWith(
+                compareByDescending<NodeCandidateState> { maxOf(it.lastTestedAtMs, it.lastDecisionAtMs) }
+                    .thenBy { it.nodeKey },
+            )
+            .take(limit)
+            .map { it.nodeKey }
+            .toHashSet()
+        val before = snapshot.candidates.size
+        snapshot.candidates.keys.removeAll { it !in keep && it !in keptHistorical }
+        return before - snapshot.candidates.size
+    }
+
     /** Removes pending/admitted keys outside CandidateScope and re-syncs admittedInCycle. */
     fun pruneOutOfScopeQueues(
         snapshot: SchedulerSnapshot,

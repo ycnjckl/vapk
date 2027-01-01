@@ -7,14 +7,19 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.vapk.core.model.ProxyNode
+import com.vapk.core.model.SubscriptionConfig
+import com.vapk.core.scheduler.NodeDisplayCatalog
 import com.vapk.core.scheduler.NodeDisplayClassifier
 import com.vapk.core.scheduler.NodeDisplayGroup
 import com.vapk.core.scheduler.NodeDisplayItem
 import com.vapk.core.scheduler.NodeSource
 import com.vapk.core.scheduler.SampleKind
+import com.vapk.tv.data.AppPreferences
 import com.vapk.tv.data.AppRepository
 import com.vapk.tv.net.ExitRegionResolver
 import com.vapk.tv.net.IpLocationResolver
+import com.vapk.tv.service.RuntimeState
 import com.vapk.tv.service.VapkRuntime
 import com.vapk.tv.update.BackgroundUpdateManager
 import java.text.SimpleDateFormat
@@ -23,17 +28,28 @@ import java.util.Date
 import java.util.Locale
 
 class NodeListActivity : Activity() {
+    private data class NodeListData(
+        val sub: SubscriptionConfig?,
+        val prefs: AppPreferences,
+        val runtime: RuntimeState,
+        val catalog: NodeDisplayCatalog?,
+        val poolNodes: List<ProxyNode>,
+        val nowMs: Long,
+    )
+
     private lateinit var listContainer: LinearLayout
     private lateinit var header: TextView
     private lateinit var autoButton: Button
     private lateinit var exitButton: Button
     private val timeOnly = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTime = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    private var loadSeq = 0L
+    private var lastData: NodeListData? = null
+    private val expandedLimits = HashMap<NodeDisplayGroup, Int>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
-        reload()
     }
 
     override fun onResume() {
@@ -68,10 +84,76 @@ class NodeListActivity : Activity() {
         }
     }
 
+    /**
+     * Loads/classifies the node list off the UI thread. Snapshot JSON and the classifier can be
+     * expensive when historical candidates are numerous; rendering is additionally chunked in
+     * [renderList] so opening the page never blocks on thousands of card views.
+     */
     private fun reload() {
+        val quickPrefs = AppRepository.loadPreferences()
+        autoButton.text = if (quickPrefs.autoSelect) {
+            "自动选择：开（速度优先；点进池节点可手动锁定地区）"
+        } else {
+            "自动选择：关（手动锁定中；点击恢复自动选择）"
+        }
+        exitButton.text = if (ExitRegionResolver.isRunning()) {
+            "正在检测出口IP/地区..."
+        } else {
+            "检测全部节点出口IP/地区（重新探测）"
+        }
+        if (lastData == null) header.text = "正在加载节点列表..."
+        val seq = ++loadSeq
+        Thread({
+            val data = runCatching { loadNodeListData(quickPrefs) }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed || seq != loadSeq) return@runOnUiThread
+                if (data == null) {
+                    header.text = "加载节点列表失败，请返回重试"
+                    return@runOnUiThread
+                }
+                lastData = data
+                bindData(data)
+            }
+        }, "vapk-nodelist-load").apply { isDaemon = true }.start()
+    }
+
+    private fun loadNodeListData(prefs: AppPreferences): NodeListData {
         val sub = AppRepository.activeSubscription()
-        val prefs = AppRepository.loadPreferences()
         val runtime = VapkRuntime.state()
+        val nowMs = System.currentTimeMillis()
+        if (sub == null) {
+            return NodeListData(null, prefs, runtime, null, emptyList(), nowMs)
+        }
+        val profileId = AppRepository.currentProfileId()
+        val pool = AppRepository.loadPool(sub.id)
+        val poolNodes = pool?.nodes.orEmpty()
+        val scores = AppRepository.loadScores(sub.id)
+        val snapshot = runCatching {
+            AppRepository.schedulerStateStore().loadSchedulerSnapshot(sub.id, profileId)
+        }.getOrNull()
+        val manualKey = AppRepository.getManualNodeKey(sub.id)
+        val currentKey = runtime.activeNodeKey ?: manualKey
+        val catalog = NodeDisplayClassifier.classify(
+            snapshot = snapshot,
+            pool = pool,
+            scores = scores,
+            activeKey = currentKey,
+            manualKey = manualKey,
+            autoSelect = prefs.autoSelect,
+            nowMs = nowMs,
+        )
+        return NodeListData(sub, prefs, runtime, catalog, poolNodes, nowMs)
+    }
+
+    private fun bindData(data: NodeListData) {
+        val sub = data.sub
+        val catalog = data.catalog
+        if (sub == null || catalog == null) {
+            header.text = "当前没有订阅"
+            listContainer.removeAllViews()
+            return
+        }
+        val prefs = data.prefs
         autoButton.text = if (prefs.autoSelect) {
             "自动选择：开（速度优先；点进池节点可手动锁定地区）"
         } else {
@@ -83,18 +165,16 @@ class NodeListActivity : Activity() {
                 // Freeze the current active node as the manual lock target.
                 val activeKey = VapkRuntime.state().activeNodeKey
                 AppRepository.savePreferences(p.copy(autoSelect = false))
-                if (sub != null && activeKey != null) {
+                if (activeKey != null) {
                     AppRepository.setManualNodeKey(sub.id, activeKey)
                     BackgroundUpdateManager.recordManualSwitch(sub.id, activeKey)
                 }
                 Toast.makeText(this, "已切换为手动锁定模式", Toast.LENGTH_SHORT).show()
             } else {
                 AppRepository.savePreferences(p.copy(autoSelect = true))
-                if (sub != null) {
-                    AppRepository.setManualNodeKey(sub.id, null)
-                    VapkRuntime.state().activeNodeKey?.let { key ->
-                        BackgroundUpdateManager.recordManualSwitch(sub.id, key)
-                    }
+                AppRepository.setManualNodeKey(sub.id, null)
+                VapkRuntime.state().activeNodeKey?.let { key ->
+                    BackgroundUpdateManager.recordManualSwitch(sub.id, key)
                 }
                 Toast.makeText(this, "已恢复自动选择，刷新/重连后按测速结果自动切换", Toast.LENGTH_SHORT).show()
             }
@@ -112,40 +192,21 @@ class NodeListActivity : Activity() {
                 return@setOnClickListener
             }
             val started = ExitRegionResolver.detectAsync(nodes, forceRefresh = true) {
-                runOnUiThread { if (!isFinishing) reload() }
+                runOnUiThread { if (!isFinishing && !isDestroyed) reload() }
             }
             Toast.makeText(
                 this,
                 if (started) "后台检测出口IP/地区中..." else "检测已在进行或暂不可用",
-                Toast.LENGTH_SHORT
+                Toast.LENGTH_LONG
             ).show()
             reload()
         }
-        listContainer.removeAllViews()
-        if (sub == null) {
-            header.text = "当前没有订阅"
-            return
-        }
-        val pool = AppRepository.loadPool(sub.id)
-        val poolNodes = pool?.nodes.orEmpty()
-        val scores = AppRepository.loadScores(sub.id)
-        val snapshot = runCatching {
-            AppRepository.schedulerStateStore().loadSchedulerSnapshot(sub.id, AppRepository.currentProfileId())
-        }.getOrNull()
-        val currentKey = runtime.activeNodeKey ?: AppRepository.getManualNodeKey(sub.id)
-        val nowMs = System.currentTimeMillis()
-        val catalog = NodeDisplayClassifier.classify(
-            snapshot = snapshot,
-            pool = pool,
-            scores = scores,
-            activeKey = currentKey,
-            manualKey = AppRepository.getManualNodeKey(sub.id),
-            autoSelect = prefs.autoSelect,
-            nowMs = nowMs,
-        )
+        val runtime = data.runtime
         val summary = catalog.summary
         val modeText = if (prefs.autoSelect) "自动选择" else "手动锁定"
-        val currentEntry = catalog.items(NodeDisplayGroup.POOL).firstOrNull { it.active || it.nodeKey == currentKey }
+        val poolItems = catalog.items(NodeDisplayGroup.POOL)
+        val currentKey = runtime.activeNodeKey ?: AppRepository.getManualNodeKey(sub.id)
+        val currentEntry = poolItems.firstOrNull { it.active || it.nodeKey == currentKey }
         val healthText = when {
             !runtime.connected -> "未连接"
             runtime.lastHealthHealthy -> "健康正常"
@@ -156,12 +217,20 @@ class NodeListActivity : Activity() {
             append("进池 ${summary.poolCount} · 待测 ${summary.admittedCount} · 待筛选 ${summary.pendingCount} · 已测候选 ${summary.testedCount} · 未测 ${summary.untestedCount} · 候选合计 ${summary.totalCandidates}\n")
             append("连接：${if (runtime.connected) "已连接" else "未连接"} · 当前健康：$healthText")
         }
-        val poolItems = catalog.items(NodeDisplayGroup.POOL)
-        val pendingGeoIps = LinkedHashSet<String>()
-        if (poolNodes.isEmpty() && poolItems.isEmpty()) {
+        if (data.poolNodes.isEmpty() && poolItems.isEmpty()) {
+            listContainer.removeAllViews()
             listContainer.addView(UiKit.textView(this, "暂无节点，请到订阅管理执行“刷新测试”。", 17f, UiKit.MUTED))
             return
         }
+        renderList(data)
+    }
+
+    private fun renderList(data: NodeListData) {
+        val sub = data.sub ?: return
+        val catalog = data.catalog ?: return
+        listContainer.removeAllViews()
+        val nowMs = data.nowMs
+        val pendingGeoIps = LinkedHashSet<String>()
         for (group in NodeDisplayGroup.values()) {
             val items = catalog.items(group)
             listContainer.addView(UiKit.textView(
@@ -175,7 +244,13 @@ class NodeListActivity : Activity() {
                 listContainer.addView(UiKit.textView(this, "暂无", 15f, UiKit.MUTED))
                 continue
             }
-            items.forEach { item ->
+            val defaultLimit = when (group) {
+                NodeDisplayGroup.TESTED, NodeDisplayGroup.UNTESTED -> DEFAULT_GROUP_VISIBLE
+                else -> Int.MAX_VALUE
+            }
+            val limit = expandedLimits[group] ?: defaultLimit
+            val shownItems = if (items.size > limit) items.take(limit) else items
+            shownItems.forEach { item ->
                 val isPool = group == NodeDisplayGroup.POOL
                 val quarantined = item.quarantineUntilMs > nowMs
                 val titleColor = when {
@@ -302,7 +377,7 @@ class NodeListActivity : Activity() {
                             Toast.makeText(
                                 this,
                                 if (switched) "${prefix}已热切换到 ${item.node.name} · 出口：$exitNow · 节点：$regionNow · $endpoint"
-                                else "${prefix}已锁定 ${item.node.name} · 出口：$exitNow · 节点：$regionNow · $endpoint，连接/重连后生效",
+                                else "${prefix}已锁定 ${item.node.name} · 出口：$exitNow · 节点：${regionNow}，连接/重连后生效",
                                 Toast.LENGTH_LONG
                             ).show()
                             reload()
@@ -310,6 +385,16 @@ class NodeListActivity : Activity() {
                     } else null,
                 )
                 listContainer.addView(card)
+            }
+            if (items.size > shownItems.size) {
+                val remaining = items.size - shownItems.size
+                listContainer.addView(UiKit.actionButton(
+                    this,
+                    "显示更多（剩余 $remaining 个，已显示 ${shownItems.size}/${items.size}）",
+                ) {
+                    expandedLimits[group] = (shownItems.size + GROUP_PAGE_SIZE).coerceAtMost(items.size)
+                    lastData?.let { renderList(it) }
+                })
             }
         }
         listContainer.addView(UiKit.textView(
@@ -326,14 +411,15 @@ class NodeListActivity : Activity() {
         ).apply { setPadding(0, UiKit.dp(this@NodeListActivity, 10), 0, 0) })
         if (pendingGeoIps.isNotEmpty()) {
             IpLocationResolver.resolveAsync(pendingGeoIps) {
-                runOnUiThread { if (!isFinishing) reload() }
+                runOnUiThread { if (!isFinishing && !isDestroyed) reload() }
             }
         }
         // Auto-detect egress regions for pool nodes while connected; avoids probing all historical
-        // candidates (which can be 100+ rotated endpoints).
+        // candidates (which can be rotated endpoints).
+        val poolItems = catalog.items(NodeDisplayGroup.POOL)
         if (poolItems.isNotEmpty()) {
             ExitRegionResolver.detectAsync(poolItems.map { it.node }, forceRefresh = false) {
-                runOnUiThread { if (!isFinishing) reload() }
+                runOnUiThread { if (!isFinishing && !isDestroyed) reload() }
             }
         }
     }
@@ -377,5 +463,10 @@ class NodeListActivity : Activity() {
         val sameDay = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
             now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
         return (if (sameDay) timeOnly else dateTime).format(Date(ms))
+    }
+
+    companion object {
+        private const val DEFAULT_GROUP_VISIBLE = 10
+        private const val GROUP_PAGE_SIZE = 30
     }
 }

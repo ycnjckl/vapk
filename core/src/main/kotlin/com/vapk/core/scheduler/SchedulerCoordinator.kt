@@ -720,6 +720,7 @@ public class SchedulerCoordinator(
         val fullRefreshScopeKeys = scanNodes.map { it.uniqueKey() }.toSet()
         val fullRefreshScope = if (policy.relativeTop8Enabled) fullRefreshScopeKeys else null
         val fullRefreshPrune = fullRefreshScope?.let { engine.pruneOutOfScopeQueues(snapshot, it) }
+        engine.pruneHistoricalCandidates(snapshot, fullRefreshScopeKeys)
         for (node in scanNodes) {
             val key = node.uniqueKey()
             if (snapshot.candidates[key] == null) {
@@ -1456,6 +1457,7 @@ public class SchedulerCoordinator(
         val bootstrapScope = if (policy.relativeTop8Enabled) {
             resolveCandidateScope(snapshot, input.subscriptionId, input.profileId, fetched.pool.nodes)
         } else null
+        bootstrapScope?.let { engine.pruneHistoricalCandidates(snapshot, it.keys) }
         val bootstrapUniverse = if (bootstrapScope != null) {
             (fetched.pool.nodes + bootstrapScope.nodes).distinctBy { it.uniqueKey() }
         } else {
@@ -2070,7 +2072,8 @@ public class SchedulerCoordinator(
             hydrateFromLegacySnapshot(snapshot, input.subscriptionId, input.profileId)
         }
         if (policy.relativeTop8Enabled) {
-            resolveCandidateScope(snapshot, input.subscriptionId, input.profileId)
+            val scope = resolveCandidateScope(snapshot, input.subscriptionId, input.profileId)
+            engine.pruneHistoricalCandidates(snapshot, scope.keys)
             for (c in snapshot.candidates.values) {
                 engine.refreshCandidateQuality(c, input.nowWallMs)
             }
@@ -2950,6 +2953,7 @@ public class SchedulerCoordinator(
             merged.nodes
         }
         val scopeKeys = candidateScope?.keys
+        scopeKeys?.let { engine.pruneHistoricalCandidates(snapshot, it) }
         val candidates = engine.selectCandidatesForScreening(
             snapshot, screeningUniverse, input.nowWallMs, policy.batchFetchMaxNodes,
             forceRefresh = input.manualRefresh,

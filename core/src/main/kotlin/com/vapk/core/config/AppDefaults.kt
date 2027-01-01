@@ -129,6 +129,8 @@ object AppDefaults {
     const val MAX_VALID_SAMPLES = 3
     const val RECENT_OUTCOMES_WINDOW = 5
     const val POOL_MAX = 8
+    /** Recent tested historical candidates kept outside CandidateScope for UI history. */
+    const val HISTORICAL_CANDIDATES_MAX = 100
     const val METERED_SLOT_INTERVAL_MS = 900_000L
     const val DEEP_WINDOW_MINUTES = 15
     const val DEEP_WINDOW_RESERVE_BYTES = 8L * (ROUTINE_SAMPLE_BYTES + 4_096L)

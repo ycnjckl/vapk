@@ -941,6 +941,54 @@ class RelativeTop8EngineTest {
         assertEquals(SchedulerState.IDLE_NO_CANDIDATES, s.state)
     }
 
+    @Test
+    fun pruneHistoricalCandidatesKeepsScopeAndBoundedRecentTestedOnly() {
+        val engine = SchedulerEngine(SchedulerPolicy(relativeTop8Enabled = true))
+        val scopeNode = node("scope")
+        val protectedFresh = node("fresh-protected")
+        val untestedHistorical = node("old-untested")
+        val s = SchedulerSnapshot.create("sub", "p", 1L)
+        s.candidates[scopeNode.uniqueKey()] = NodeCandidateState(
+            node = scopeNode,
+            nodeKey = scopeNode.uniqueKey(),
+            lastTestedAtMs = 1L,
+        )
+        s.candidates[protectedFresh.uniqueKey()] = NodeCandidateState(
+            node = protectedFresh,
+            nodeKey = protectedFresh.uniqueKey(),
+        )
+        s.latestFetchedKeys.add(protectedFresh.uniqueKey())
+        s.candidates[untestedHistorical.uniqueKey()] = NodeCandidateState(
+            node = untestedHistorical,
+            nodeKey = untestedHistorical.uniqueKey(),
+        )
+        for (i in 1..150) {
+            val n = node("hist$i")
+            s.candidates[n.uniqueKey()] = NodeCandidateState(
+                node = n,
+                nodeKey = n.uniqueKey(),
+                lastTestedAtMs = 1_000L + i,
+            )
+        }
+        s.activeNodeKey = scopeNode.uniqueKey()
+
+        val removed = engine.pruneHistoricalCandidates(
+            s,
+            scopeKeys = setOf(scopeNode.uniqueKey()),
+            maxHistorical = 100,
+        )
+
+        // 151 untested/tested out-of-scope entries minus 100 kept recent tested.
+        assertEquals(51, removed)
+        assertEquals(102, s.candidates.size)
+        assertTrue(scopeNode.uniqueKey() in s.candidates)
+        assertTrue(protectedFresh.uniqueKey() in s.candidates)
+        assertFalse(untestedHistorical.uniqueKey() in s.candidates)
+        assertTrue(node("hist150").uniqueKey() in s.candidates)
+        assertTrue(node("hist51").uniqueKey() in s.candidates)
+        assertFalse(node("hist50").uniqueKey() in s.candidates)
+    }
+
     private fun nodeKeyOf(nodeJson: String): String {
         val map = com.vapk.core.config.SimpleJson.parseObject(nodeJson)!!
         val node = ProxyNode(

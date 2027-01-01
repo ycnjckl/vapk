@@ -91,6 +91,7 @@ data class SchedulerPolicy(
     val maxValidSamples: Int = AppDefaults.MAX_VALID_SAMPLES,
     val recentOutcomesWindow: Int = AppDefaults.RECENT_OUTCOMES_WINDOW,
     val poolMax: Int = AppDefaults.POOL_MAX,
+    val historicalCandidatesMax: Int = AppDefaults.HISTORICAL_CANDIDATES_MAX,
     val meteredSlotIntervalMs: Long = AppDefaults.METERED_SLOT_INTERVAL_MS,
     val deepWindowMinutes: Int = AppDefaults.DEEP_WINDOW_MINUTES,
     val deepWindowReserveBytes: Long = AppDefaults.DEEP_WINDOW_RESERVE_BYTES,

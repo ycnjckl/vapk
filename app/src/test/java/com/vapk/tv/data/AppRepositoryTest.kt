@@ -474,4 +474,66 @@ class AppRepositoryTest {
         assertEquals("223.5.5.5", AppRepository.loadPreferences().directDnsServer)
     }
 
+    @Test
+    fun vpnBypassPackagesDefaultToRecommendedAndRoundTrip() {
+        val defaults = AppRepository.loadPreferences()
+        assertEquals(VpnAppMode.ALL_APPS_EXCEPT_BYPASS, defaults.vpnAppMode)
+        assertEquals(VpnBypassRules.RECOMMENDED_PACKAGES, defaults.vpnBypassPackages)
+        assertTrue(defaults.vpnProxyPackages.isEmpty())
+        assertTrue("com.dangbei.screencast" in defaults.vpnBypassPackages)
+
+        AppRepository.savePreferences(
+            defaults.copy(
+                vpnBypassPackages = listOf(
+                    "com.dangbei.screencast",
+                    " app.orchard.tv ",
+                    "com.dangbei.screencast",
+                    "bad/package",
+                ),
+            ),
+        )
+        val loaded = AppRepository.loadPreferences()
+        assertEquals(listOf("com.dangbei.screencast", "app.orchard.tv"), loaded.vpnBypassPackages)
+
+        // Explicit empty selection survives reload instead of falling back to the preset.
+        AppRepository.savePreferences(loaded.copy(vpnBypassPackages = emptyList()))
+        assertTrue(AppRepository.loadPreferences().vpnBypassPackages.isEmpty())
+    }
+
+    @Test
+    fun vpnAppModeOnlySelectedAndProxyPackagesRoundTrip() {
+        val defaults = AppRepository.loadPreferences()
+        AppRepository.savePreferences(
+            defaults.copy(
+                vpnAppMode = VpnAppMode.ONLY_SELECTED,
+                vpnProxyPackages = listOf(" org.smarttube.stable ", "org.smarttube.stable", "bad/pkg"),
+            ),
+        )
+        val loaded = AppRepository.loadPreferences()
+        assertEquals(VpnAppMode.ONLY_SELECTED, loaded.vpnAppMode)
+        assertEquals(listOf("org.smarttube.stable"), loaded.vpnProxyPackages)
+        // The bypass list is preserved independently while the mode is switched.
+        assertEquals(defaults.vpnBypassPackages, loaded.vpnBypassPackages)
+
+        AppRepository.savePreferences(loaded.copy(vpnAppMode = VpnAppMode.ALL_APPS_EXCEPT_BYPASS))
+        assertEquals(
+            VpnAppMode.ALL_APPS_EXCEPT_BYPASS,
+            AppRepository.loadPreferences().vpnAppMode,
+        )
+    }
+
+    @Test
+    fun legacyPreferencesWithoutBypassFieldReceiveRecommendedList() {
+        val legacy = JSONObject()
+            .put("autoStart", true)
+            .put("autoConnect", true)
+            .put("autoSelect", true)
+        prefs.edit().putString("app_preferences", legacy.toString()).apply()
+
+        val loaded = AppRepository.loadPreferences()
+        assertEquals(VpnAppMode.ALL_APPS_EXCEPT_BYPASS, loaded.vpnAppMode)
+        assertEquals(VpnBypassRules.RECOMMENDED_PACKAGES, loaded.vpnBypassPackages)
+        assertTrue(loaded.vpnProxyPackages.isEmpty())
+    }
+
 }

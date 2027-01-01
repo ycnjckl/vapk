@@ -1,6 +1,6 @@
 # Vapk 架构说明
 
-版本：1.0（2026-12-29，对齐当前 2.0.7 代码）
+版本：1.0（2026-12-29，对齐当前 2.0.8 代码）
 
 ## 1. 模块划分
 
@@ -142,6 +142,10 @@ probe-results.log / probe-xray.log / xray-run.log（排障日志）
 - gfwlist / geosite / geoip 由 `RuleAssetUpdater` 通过当前本地 SOCKS 代理下载（未连接时 Android 明确提示先连接），临时文件 + 大小/文件头校验后原子替换；失败保留旧文件或内置回退。
 - 订阅拉取完全直连、IPv4-only、不读取系统代理；节点归属地查询直连按 IP 查 API；出口地区检测通过临时 Xray/每节点本地 SOCKS 端口查询真实出口。
 - Android 配置：原生 TUN + 本地 SOCKS(10808) + 各节点 outbound + direct/block/dns-out + `active` balancer + gRPC API(10815)；默认启用 FakeDNS（198.18.0.0/15）+ 国内 DNS 223.5.5.5，配置自定义直连域名时额外加入 `vapk-direct-dns` 真实解析组；block UDP/443 强制 QUIC 回落 TCP。
+- Android 应用级 VPN 路由（局域网服务）：全量 TUN 下所有被 VPN 覆盖的 App 其局域网入站应答都会被策略路由送回 tun0，且监听地址可能绑定到 tun 地址，因此投屏接收（DLNA/AirPlay/Cast+）、文件共享（FTP/SMB）、本地遥控/HTTP 服务等普通 App 在 VPN 开启时不可达。`AppPreferences.vpnAppMode` 提供两种模式，由 `VapkVpnService.applyVpnAppSelection()` 在 `establish()` 前应用：
+  - `ALL_APPS_EXCEPT_BYPASS`（默认）：所有 App 走 VPN，仅 `vpnBypassPackages`（`VpnBypassRules` 校验、默认推荐 `com.dangbei.screencast` / `com.tv.filemanager.os` / `app.orchard.tv`）加自身包逐个 `addDisallowedApplication`；被排除 App 的监听与应答回到物理网卡，其互联网流量也直接走底层网络。
+  - `ONLY_SELECTED`（高级）：仅 `vpnProxyPackages` 逐个 `addAllowedApplication` 走 VPN，其余 App（含其局域网服务）直连；列表为空或没有已安装的有效应用时连接报错，自身包永不加入允许列表。
+  - 设置页高级选项“VPN 应用范围”切换模式并显示当前列表数量；`VpnAppPickerActivity` 按模式复用应用选择页（列出可启动或已选且 uid>=10000 的应用；共享系统 UID 的 uid 1000 等应用不可选；`ONLY_SELECTED` 提供全选/清空），保存后重连生效。
 - Windows 配置：本地 SOCKS(12808)/HTTP(12809) inbound，无 TUN/FakeDNS/API；`domainStrategy=AsIs`，代理域名为出口远程解析，本地 DNS 仅使用共享 223.5.5.5 并显式直连。
 - 热切换：Android 已加载节点通过 gRPC `OverrideBalancerTarget`，新节点/池变化通过保留 TUN fd 的受控核心重载；Windows 重写配置并重启本地 Xray 进程；两端切换后都做 3s 健康校验，失败回滚。
 
@@ -155,7 +159,7 @@ probe-results.log / probe-xray.log / xray-run.log（排障日志）
 ## 6. 已知限制
 
 - 旧 `RefreshEngine`、`StabilityPlanner`、`NodeSelector.decideWithStability` 等代码仍在 `core` 中用于兼容/测试，运行时已不调用；后续可移除。
-- 播放期间测速节流、分应用代理 UI、备份恢复、局域网配置页等仍未实现；Android Doze/系统杀进程依赖平台限制，不做补跑。
+- 播放期间测速节流、备份恢复、局域网配置页（路由器 DNS/局域网域名预设）等仍未实现；应用级路由只有“全量代理 + 绕过列表 / 仅选应用走代理”两种全局模式，不支持按应用自定义分流规则；`ALL_APPS_EXCEPT_BYPASS` 下未列入绕过列表的内部监听服务在 VPN 开启时仍不可达。Android Doze/系统杀进程依赖平台限制，不做补跑。
 - Android 探针通过临时 Libv2ray 核心启动，必须保证自身应用流量绕过 VPN/TUN 以避免自测；当前通过原生探针与互斥锁实现，仍受设备性能与 ROM 行为影响。
 - Windows 无 TUN/FakeDNS，DNS 行为通过 AsIs + 共享 DNS 与 Android 对齐，不等价于系统级全局 DNS 接管。
 - 手动锁定语义与自动选择已拆分（`manualNodeKey` / `autoSelectedNodeKey`），旧缓存数据的迁移仅覆盖升级路径，不保证降级兼容新格式。

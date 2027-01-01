@@ -48,6 +48,19 @@ data class AppPreferences(
     val directDomains: String = "",
     /** DNS resolver for direct domains; must be a reachable IP literal (default AliDNS). */
     val directDnsServer: String = SharedDns.DOMESTIC_SERVER,
+    /** Default all-apps-except-bypass; ONLY_SELECTED is an optional advanced mode. */
+    val vpnAppMode: VpnAppMode = VpnAppMode.ALL_APPS_EXCEPT_BYPASS,
+    /**
+     * Package names excluded from the VPN in ALL_APPS_EXCEPT_BYPASS mode (LAN services such as
+     * cast receivers, file sharing and local remote-control apps). Their own internet traffic
+     * bypasses the proxy as well.
+     */
+    val vpnBypassPackages: List<String> = VpnBypassRules.RECOMMENDED_PACKAGES,
+    /**
+     * Package names allowed through the VPN in ONLY_SELECTED mode. Apps not listed here
+     * (including their LAN services) connect directly to the underlying network.
+     */
+    val vpnProxyPackages: List<String> = emptyList(),
     val diagnosticsEnabled: Boolean = false,
     val diagnosticsDeepEnabled: Boolean = false,
     /** Legacy scheduler-only calibration flag; relative Top 8 is now the default behavior. */
@@ -165,6 +178,11 @@ object AppRepository {
                 directDnsServer = DirectDomainRules.normalizeDnsServer(
                     o.optString("directDnsServer", defaults.directDnsServer),
                 ),
+                vpnAppMode = VpnAppMode.fromStored(
+                    o.optString("vpnAppMode", defaults.vpnAppMode.storedValue),
+                ),
+                vpnBypassPackages = loadPackageList(o, "vpnBypassPackages", defaults.vpnBypassPackages),
+                vpnProxyPackages = loadPackageList(o, "vpnProxyPackages", defaults.vpnProxyPackages),
                 diagnosticsEnabled = o.optBoolean("diagnosticsEnabled", defaults.diagnosticsEnabled),
                 diagnosticsDeepEnabled = o.optBoolean("diagnosticsDeepEnabled", defaults.diagnosticsDeepEnabled),
                 // Direct evolution: relative Top 8 and active auto-calibration are the only
@@ -184,6 +202,19 @@ object AppRepository {
         }
     }
 
+    private fun loadPackageList(o: JSONObject, key: String, fallback: List<String>): List<String> {
+        if (!o.has(key)) return fallback
+        val arr = o.optJSONArray(key)
+        if (arr != null) {
+            val values = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                arr.optString(i).takeIf { it.isNotBlank() }?.let { values.add(it) }
+            }
+            return VpnBypassRules.sanitize(values)
+        }
+        return VpnBypassRules.parseText(o.optString(key, ""))
+    }
+
     @Synchronized
     fun savePreferences(p: AppPreferences) {
         val o = JSONObject()
@@ -199,6 +230,19 @@ object AppRepository {
             .put("geositeUrl", p.geositeUrl)
             .put("directDomains", p.directDomains)
             .put("directDnsServer", p.directDnsServer)
+            .put("vpnAppMode", p.vpnAppMode.storedValue)
+            .put(
+                "vpnBypassPackages",
+                JSONArray().apply {
+                    VpnBypassRules.sanitize(p.vpnBypassPackages).forEach { put(it) }
+                },
+            )
+            .put(
+                "vpnProxyPackages",
+                JSONArray().apply {
+                    VpnBypassRules.sanitize(p.vpnProxyPackages).forEach { put(it) }
+                },
+            )
             .put("diagnosticsEnabled", p.diagnosticsEnabled)
             .put("diagnosticsDeepEnabled", p.diagnosticsDeepEnabled)
             .put("allowActiveCalibration", p.allowActiveCalibration)

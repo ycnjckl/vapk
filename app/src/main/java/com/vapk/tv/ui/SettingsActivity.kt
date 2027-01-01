@@ -2,9 +2,11 @@ package com.vapk.tv.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -12,6 +14,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.vapk.tv.data.AppRepository
+import com.vapk.tv.data.VpnAppMode
 import com.vapk.core.config.AboutInfo
 import com.vapk.core.config.PreferenceMigrations
 import com.vapk.core.rules.DirectDomainRules
@@ -34,6 +37,9 @@ class SettingsActivity : Activity() {
     private lateinit var geositeUrl: EditText
     private lateinit var directDomains: EditText
     private lateinit var directDns: EditText
+    private lateinit var onlyProxySelected: CheckBox
+    private lateinit var appPickerButton: Button
+    private lateinit var appPickerHelper: TextView
     private lateinit var diagnosticsEnabled: CheckBox
     private lateinit var diagnosticsDeepEnabled: CheckBox
 
@@ -42,6 +48,26 @@ class SettingsActivity : Activity() {
         setContentView(buildUi())
         load()
         autoStart.post { if (!isFinishing) autoStart.requestFocus() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::onlyProxySelected.isInitialized) updateVpnAppSelectionUi()
+    }
+
+    private fun updateVpnAppSelectionUi() {
+        if (!::onlyProxySelected.isInitialized || !::appPickerButton.isInitialized) return
+        val only = onlyProxySelected.isChecked
+        val prefs = AppRepository.loadPreferences()
+        val count = if (only) prefs.vpnProxyPackages.size else prefs.vpnBypassPackages.size
+        appPickerButton.text = if (only) "走代理的应用：$count 个" else "绕过 VPN 的应用：$count 个"
+        appPickerHelper.text = if (only) {
+            "仅勾选的应用经过 Vapk 代理；其他应用（包括其局域网服务）直接走本地网络。" +
+                "需要代理的应用请全部勾选，新装应用需要回来补充。保存后重新连接 VPN 生效。"
+        } else {
+            "默认所有应用经过 Vapk 代理；仅需勾选投屏接收、文件共享、本地遥控等需要局域网访问的应用。" +
+                "这些应用不经过代理，其互联网流量也会直接走本地网络。保存后重新连接 VPN 生效。"
+        }
     }
 
     private fun buildUi(): ScrollView {
@@ -125,6 +151,26 @@ class SettingsActivity : Activity() {
         directDns = edit("默认 223.5.5.5，可填路由器 DNS", InputType.TYPE_CLASS_TEXT)
         advancedContainer.addView(directDns)
         advancedContainer.addView(helper("用于解析上面的直连域名；局域网自建服务可填路由器 DNS（如 192.168.1.1）。保存后重新连接生效。"))
+
+        advancedContainer.addView(advancedFieldLabel("VPN 应用范围"))
+        onlyProxySelected = checkBox("仅勾选应用走代理（其他应用直连）")
+        advancedContainer.addView(onlyProxySelected)
+        appPickerButton = UiKit.actionButton(this, "绕过 VPN 的应用") {
+            val mode = if (onlyProxySelected.isChecked) {
+                VpnAppMode.ONLY_SELECTED
+            } else {
+                VpnAppMode.ALL_APPS_EXCEPT_BYPASS
+            }
+            startActivity(
+                Intent(this, VpnAppPickerActivity::class.java)
+                    .putExtra(VpnAppPickerActivity.EXTRA_MODE, mode.storedValue),
+            )
+        }
+        advancedContainer.addView(appPickerButton)
+        appPickerHelper = helper("")
+        advancedContainer.addView(appPickerHelper)
+        onlyProxySelected.setOnCheckedChangeListener { _, _ -> updateVpnAppSelectionUi() }
+        updateVpnAppSelectionUi()
 
         advancedContainer.addView(UiKit.dividerSpace(this, 8))
         diagnosticsEnabled = checkBox("启用诊断日志（本地 JSONL，默认关闭）")
@@ -291,12 +337,18 @@ class SettingsActivity : Activity() {
         geositeUrl.setText(p.geositeUrl)
         directDomains.setText(DirectDomainRules.formatInline(p.directDomains))
         directDns.setText(p.directDnsServer)
+        onlyProxySelected.isChecked = p.vpnAppMode == VpnAppMode.ONLY_SELECTED
+        updateVpnAppSelectionUi()
         diagnosticsEnabled.isChecked = p.diagnosticsEnabled
         diagnosticsDeepEnabled.isChecked = p.diagnosticsDeepEnabled
     }
 
     private fun save() {
         val old = AppRepository.loadPreferences()
+        if (onlyProxySelected.isChecked && old.vpnProxyPackages.isEmpty()) {
+            Toast.makeText(this, "请先在“走代理的应用”中至少选择一个应用", Toast.LENGTH_LONG).show()
+            return
+        }
         val p = old.copy(
             autoStart = autoStart.isChecked,
             autoConnect = autoConnect.isChecked,
@@ -316,6 +368,11 @@ class SettingsActivity : Activity() {
             geositeUrl = geositeUrl.text.toString().trim().ifBlank { old.geositeUrl },
             directDomains = DirectDomainRules.sanitize(directDomains.text.toString()),
             directDnsServer = DirectDomainRules.normalizeDnsServer(directDns.text.toString()),
+            vpnAppMode = if (onlyProxySelected.isChecked) {
+                VpnAppMode.ONLY_SELECTED
+            } else {
+                VpnAppMode.ALL_APPS_EXCEPT_BYPASS
+            },
             diagnosticsEnabled = diagnosticsEnabled.isChecked,
             diagnosticsDeepEnabled = diagnosticsDeepEnabled.isChecked,
             allowActiveCalibration = old.allowActiveCalibration,
@@ -350,6 +407,7 @@ class SettingsActivity : Activity() {
         if (old.geositeUrl != p.geositeUrl) changedKeys.add("geositeUrl")
         if (old.directDomains != p.directDomains) changedKeys.add("directDomains")
         if (old.directDnsServer != p.directDnsServer) changedKeys.add("directDnsServer")
+        if (old.vpnAppMode != p.vpnAppMode) changedKeys.add("vpnAppMode")
         if (old.diagnosticsEnabled != p.diagnosticsEnabled) changedKeys.add("diagnosticsEnabled")
         if (old.diagnosticsDeepEnabled != p.diagnosticsDeepEnabled) changedKeys.add("diagnosticsDeepEnabled")
         com.vapk.tv.update.BackgroundUpdateManager.emitDiagnostic(

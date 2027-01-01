@@ -36,6 +36,7 @@
         <activity android:name=".ui.SubscriptionActivity" android:exported="false" />
         <activity android:name=".ui.NodeListActivity" android:exported="false" />
         <activity android:name=".ui.SettingsActivity" android:exported="false" />
+        <activity android:name=".ui.VpnAppPickerActivity" android:exported="false" />
 
         <service
             android:name=".service.VapkVpnService"

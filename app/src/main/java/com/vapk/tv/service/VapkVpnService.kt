@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import com.vapk.core.config.HealthDefaults
@@ -29,7 +30,9 @@ import com.vapk.core.startup.CachedNodeEntry
 import com.vapk.core.startup.StartupPlan
 import com.vapk.core.startup.StartupPlanner
 import com.vapk.tv.R
+import com.vapk.tv.data.AppPreferences
 import com.vapk.tv.data.AppRepository
+import com.vapk.tv.data.VpnAppMode
 import com.vapk.tv.net.NetworkProfileResolver
 import com.vapk.core.profile.ProfileResolution
 import com.vapk.core.probe.ProbeCoreMutex
@@ -292,7 +295,7 @@ class VapkVpnService : VpnService() {
                 .addDnsServer("1.1.1.1")
                 .addDnsServer("8.8.8.8")
                 .setSession("Vapk")
-            runCatching { builder.addDisallowedApplication(packageName) }
+            applyVpnAppSelection(builder, startupPrefs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 runCatching { builder.setMetered(false) }
             }
@@ -509,6 +512,63 @@ class VapkVpnService : VpnService() {
                 }
             }
         }, "vapk-startup-health").start()
+    }
+
+    /**
+     * Applies the selected per-app routing mode before Builder.establish().
+     *
+     * - ALL_APPS_EXCEPT_BYPASS: Vapk itself and the bypass list are excluded from the VPN.
+     *   Disallowed apps are removed from the VPN's UID ranges, so their listening sockets bind
+     *   to the physical network and replies to LAN clients no longer enter the TUN device.
+     * - ONLY_SELECTED: only packages in the proxy list use the VPN; Vapk itself must never be
+     *   added to the allowed list (its core traffic has to stay on the underlying network).
+     *   System/shared-UID packages (uid < 10000) are skipped to avoid excluding system services
+     *   or letting a single package pull in uid 1000.
+     */
+    private fun applyVpnAppSelection(builder: Builder, prefs: AppPreferences) {
+        val pm = packageManager
+        fun isSelectableUserApp(pkg: String): Boolean {
+            if (pkg.isBlank() || pkg == packageName) return false
+            val info = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull() ?: return false
+            return info.uid >= Process.FIRST_APPLICATION_UID
+        }
+        when (prefs.vpnAppMode) {
+            VpnAppMode.ALL_APPS_EXCEPT_BYPASS -> {
+                val disallowed = buildList {
+                    add(packageName)
+                    prefs.vpnBypassPackages.filterTo(this) { isSelectableUserApp(it) }
+                }.distinct()
+                var skipped = 0
+                for (pkg in disallowed) {
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                        .onFailure {
+                            skipped++
+                            Log.w(TAG, "skip VPN bypass package $pkg: ${it.message}")
+                        }
+                }
+                Log.i(TAG, "VPN app selection: all_except_bypass, disallowed=${disallowed.size - skipped}, skipped=$skipped")
+            }
+            VpnAppMode.ONLY_SELECTED -> {
+                val allowed = prefs.vpnProxyPackages.filter { isSelectableUserApp(it) }.distinct()
+                if (allowed.isEmpty()) {
+                    error("仅代理所选应用模式下至少需要一个已安装的已选应用，请到设置中选择")
+                }
+                var added = 0
+                var skipped = 0
+                for (pkg in allowed) {
+                    runCatching { builder.addAllowedApplication(pkg) }
+                        .onSuccess { added++ }
+                        .onFailure {
+                            skipped++
+                            Log.w(TAG, "skip VPN proxy package $pkg: ${it.message}")
+                        }
+                }
+                if (added == 0) {
+                    error("无法应用“走代理的应用”列表，请重新选择")
+                }
+                Log.i(TAG, "VPN app selection: only_selected, allowed=$added, skipped=$skipped")
+            }
+        }
     }
 
     private fun buildConfig(sub: SubscriptionConfig, pool: CandidatePool, selectedKey: String): XrayBuildResult {
